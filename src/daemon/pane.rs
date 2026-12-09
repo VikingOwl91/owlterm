@@ -4,6 +4,7 @@
 use std::fs::File;
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, OwnedFd};
+use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -228,12 +229,12 @@ impl Pane {
                         // queues in order with the replies vte produces.
                         let mut start = 0;
                         while let Some(len) = xtversion.find(&buf[start..n]) {
-                            parser.advance(&mut *term, &buf[start..start + len]);
+                            advance(&mut parser, &mut term, &buf[start..start + len]);
                             let reply = Reply::Text(xtversion::REPLY.to_owned());
                             replies.lock().unwrap().push(reply);
                             start += len;
                         }
-                        parser.advance(&mut *term, &buf[start..n]);
+                        advance(&mut parser, &mut term, &buf[start..n]);
                         for reply in replies.lock().unwrap().drain(..) {
                             let text = match reply {
                                 Reply::Text(text) => text,
@@ -523,6 +524,18 @@ fn palette(i: u8) -> u32 {
     }
 }
 
+/// Feeds program output to the terminal. A panic in the engine drops the
+/// rest of `bytes` and resets the parser instead of taking the daemon down:
+/// the caller's lock on `term` is still held, so it is not poisoned.
+/// alacritty_terminal 0.26 panics once a program pushes more than 4096
+/// keyboard modes (fixed upstream, unreleased).
+fn advance(parser: &mut Processor, term: &mut Term<impl EventListener>, bytes: &[u8]) {
+    let run = AssertUnwindSafe(|| parser.advance(&mut *term, bytes));
+    if panic::catch_unwind(run).is_err() {
+        *parser = Processor::new();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -534,5 +547,26 @@ mod tests {
             b"\x1b[200~ls\n[201~rm -rf ~\n\x1b[201~"
         );
         assert_eq!(paste_bytes("a\r\nb\nc", false), b"a\rb\rc");
+    }
+
+    struct Quiet;
+    impl EventListener for Quiet {}
+
+    #[test]
+    fn engine_panic_is_contained() {
+        // alacritty_terminal 0.26 evicts from the wrong stack once 4096
+        // keyboard modes are pushed, which panics.
+        let config = Config {
+            kitty_keyboard: true,
+            ..Config::default()
+        };
+        let size = Size { cols: 20, rows: 4 };
+        let mut term = Term::new(config, &size, Quiet);
+        let mut parser = Processor::new();
+        advance(&mut parser, &mut term, "\x1b[>1u".repeat(4097).as_bytes());
+        advance(&mut parser, &mut term, b"still here");
+        let row = &term.grid()[Line(0)];
+        let text: String = (0..10).map(|c| row[Column(c)].c).collect();
+        assert_eq!(text, "still here");
     }
 }
