@@ -37,14 +37,23 @@ impl Keymap {
             .copied()
     }
 
-    /// The protocol event for `event`, or `None` for a key the protocol
-    /// cannot name that types nothing (a dead key, for one).
+    /// The protocol event for `event`, or `None` for a key the program
+    /// should not see: one the protocol cannot name that types nothing, or
+    /// a press inside a compose sequence.
     pub fn input(&self, event: &KeyEvent, mods: Modifiers, action: KeyAction) -> Option<KeyInput> {
         let sym = event.keysym;
+        // sctk gives a press no text at all while a compose sequence is
+        // under way (a dead key, the keys after Compose); the composed
+        // character comes with the last key.
+        if action != KeyAction::Release && event.utf8.is_none() && !sym.is_modifier_key() {
+            return None;
+        }
         let keypad = sym.is_keypad_key();
-        // Keypad keys change with Num Lock and modifier keys are named by
-        // what was pressed; any other key by what it types unmodified.
-        let base = if keypad || sym.is_modifier_key() {
+        // Keypad keys change with Num Lock, modifier keys are named by what
+        // was pressed, and a key that gives a functional keysym (an arrow
+        // on a navigation layer) is that key; any other key is named by
+        // what it types unmodified.
+        let base = if keypad || sym.is_modifier_key() || named_key(sym).is_some() {
             sym
         } else {
             self.level(event.raw_code, 0).unwrap_or(sym)
@@ -245,6 +254,48 @@ mod tests {
             .input(&event(42, Keysym::Shift_L, ""), SHIFT, KeyAction::Release)
             .unwrap();
         assert!(!release.mods.shift);
+    }
+
+    #[test]
+    fn functional_keysyms_win_over_the_base_level() {
+        // A navigation layer putting Left on the S key (evdev 31).
+        let keymap = keymap();
+        let left = keymap
+            .input(
+                &event(31, Keysym::Left, ""),
+                Modifiers::default(),
+                KeyAction::Press,
+            )
+            .unwrap();
+        assert_eq!(left.key, Key::Named(NamedKey::Left));
+    }
+
+    #[test]
+    fn compose_sequences_are_dropped_until_composed() {
+        let keymap = keymap();
+        let mut pending = event(40, Keysym::apostrophe, "");
+        pending.utf8 = None;
+        assert!(
+            keymap
+                .input(&pending, Modifiers::default(), KeyAction::Press)
+                .is_none()
+        );
+        // The last key carries the composed text.
+        let e = keymap
+            .input(
+                &event(18, Keysym::e, "é"),
+                Modifiers::default(),
+                KeyAction::Press,
+            )
+            .unwrap();
+        assert_eq!((e.key, e.text.as_str()), (Key::Char('e'), "é"));
+        let mut shift = event(42, Keysym::Shift_L, "");
+        shift.utf8 = None;
+        assert!(
+            keymap
+                .input(&shift, Modifiers::default(), KeyAction::Press)
+                .is_some()
+        );
     }
 
     #[test]

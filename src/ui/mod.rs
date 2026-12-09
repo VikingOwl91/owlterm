@@ -150,7 +150,7 @@ pub fn run(paths: Paths, args: UiArgs) -> Result<()> {
         serial: 0,
         mods: Modifiers::default(),
         keymap: keyboard::Keymap::default(),
-        shortcut_keys: Vec::new(),
+        swallowed_keys: Vec::new(),
         glyphs,
         width: 800,
         height: 600,
@@ -236,8 +236,9 @@ struct App {
     serial: u32,
     mods: Modifiers,
     keymap: keyboard::Keymap,
-    /// Keys pressed as owlterm shortcuts, whose release is swallowed.
-    shortcut_keys: Vec<u32>,
+    /// Keys whose press the program did not get (owlterm shortcuts, keys
+    /// inside a compose sequence): their release is swallowed too.
+    swallowed_keys: Vec<u32>,
     glyphs: Glyphs,
     width: u32,
     height: u32,
@@ -371,9 +372,12 @@ impl App {
             eprintln!("key {action:?} {sym:?} utf8={:?} mods={m:?}", event.utf8);
         }
         if action == KeyAction::Release {
-            // The release of a shortcut is not the program's to see.
-            if let Some(i) = self.shortcut_keys.iter().position(|&k| k == event.raw_code) {
-                self.shortcut_keys.swap_remove(i);
+            if let Some(i) = self
+                .swallowed_keys
+                .iter()
+                .position(|&k| k == event.raw_code)
+            {
+                self.swallowed_keys.swap_remove(i);
                 return;
             }
         } else if m.ctrl && m.shift {
@@ -391,9 +395,7 @@ impl App {
                 (Keysym::Right, _) | (_, Some('l')) => Some(ClientMsg::Focus(Direction::Right)),
                 _ => return self.send_key(&event, action),
             };
-            if !self.shortcut_keys.contains(&event.raw_code) {
-                self.shortcut_keys.push(event.raw_code);
-            }
+            self.swallow(event.raw_code);
             return match action {
                 Some(msg) => self.send(msg),
                 None => self.paste(),
@@ -403,8 +405,16 @@ impl App {
     }
 
     fn send_key(&mut self, event: &KeyEvent, action: KeyAction) {
-        if let Some(input) = self.keymap.input(event, self.mods, action) {
-            self.send(ClientMsg::Key(input));
+        match self.keymap.input(event, self.mods, action) {
+            Some(input) => self.send(ClientMsg::Key(input)),
+            None if action == KeyAction::Press => self.swallow(event.raw_code),
+            None => {}
+        }
+    }
+
+    fn swallow(&mut self, raw_code: u32) {
+        if !self.swallowed_keys.contains(&raw_code) {
+            self.swallowed_keys.push(raw_code);
         }
     }
 }
@@ -573,6 +583,8 @@ impl KeyboardHandler for App {
         _: &wl_surface::WlSurface,
         _: u32,
     ) {
+        // Releases now go to another window.
+        self.swallowed_keys.clear();
     }
     fn press_key(
         &mut self,
