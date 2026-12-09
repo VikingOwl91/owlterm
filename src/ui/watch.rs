@@ -207,6 +207,22 @@ mod tests {
     use super::*;
     use std::fs;
 
+    /// Writes a file from a process of its own. Written here, its file
+    /// descriptor would be copied into any child another test forks
+    /// meanwhile (the render tests run fc-match), and IN_CLOSE_WRITE would
+    /// come only once that child execs: after the next assertion.
+    fn write(path: impl AsRef<Path>, text: &str) -> std::io::Result<()> {
+        let status = std::process::Command::new("sh")
+            .args(["-c", "printf %s \"$2\" > \"$1\"", "sh"])
+            .arg(path.as_ref())
+            .arg(text)
+            .status()?;
+        if !status.success() {
+            return Err(std::io::Error::other(format!("sh: {status}")));
+        }
+        Ok(())
+    }
+
     /// A fresh directory for one test, removed when dropped.
     struct Scratch(PathBuf);
 
@@ -233,15 +249,15 @@ mod tests {
         fs::create_dir(&dir).unwrap();
         let mut watch = Watch::new(dir.clone()).unwrap();
         assert!(!watch.read());
-        fs::write(dir.join(FILE), "a").unwrap();
+        write(dir.join(FILE), "a").unwrap();
         assert!(watch.read(), "written");
         // Neovim and others: write a new file, rename it over.
-        fs::write(dir.join("config.toml.tmp"), "b").unwrap();
+        write(dir.join("config.toml.tmp"), "b").unwrap();
         assert!(!watch.read(), "another file");
         fs::rename(dir.join("config.toml.tmp"), dir.join(FILE)).unwrap();
         assert!(watch.read(), "renamed over");
         // The watch is on the directory, so it outlives the old file.
-        fs::write(dir.join(FILE), "c").unwrap();
+        write(dir.join(FILE), "c").unwrap();
         assert!(watch.read(), "written after the rename");
         fs::remove_file(dir.join(FILE)).unwrap();
         assert!(watch.read(), "removed");
@@ -255,15 +271,15 @@ mod tests {
         let dotfiles = scratch.0.join("dotfiles");
         fs::create_dir(&dir).unwrap();
         fs::create_dir(&dotfiles).unwrap();
-        fs::write(dotfiles.join("owlterm.toml"), "a").unwrap();
-        fs::write(dotfiles.join("other.toml"), "a").unwrap();
+        write(dotfiles.join("owlterm.toml"), "a").unwrap();
+        write(dotfiles.join("other.toml"), "a").unwrap();
         symlink(dotfiles.join("owlterm.toml"), dir.join(FILE)).unwrap();
         let mut watch = Watch::new(dir.clone()).unwrap();
-        fs::write(dotfiles.join("owlterm.toml"), "b").unwrap();
+        write(dotfiles.join("owlterm.toml"), "b").unwrap();
         assert!(watch.read(), "the target written");
-        fs::write(dotfiles.join("README"), "b").unwrap();
+        write(dotfiles.join("README"), "b").unwrap();
         assert!(!watch.read(), "another file beside it");
-        fs::write(dotfiles.join(".owlterm.toml.swp"), "c").unwrap();
+        write(dotfiles.join(".owlterm.toml.swp"), "c").unwrap();
         fs::rename(
             dotfiles.join(".owlterm.toml.swp"),
             dotfiles.join("owlterm.toml"),
@@ -274,9 +290,9 @@ mod tests {
         symlink(dotfiles.join("other.toml"), dir.join("link.tmp")).unwrap();
         fs::rename(dir.join("link.tmp"), dir.join(FILE)).unwrap();
         assert!(watch.read(), "relinked");
-        fs::write(dotfiles.join("other.toml"), "d").unwrap();
+        write(dotfiles.join("other.toml"), "d").unwrap();
         assert!(watch.read(), "the new target");
-        fs::write(dotfiles.join("owlterm.toml"), "d").unwrap();
+        write(dotfiles.join("owlterm.toml"), "d").unwrap();
         assert!(!watch.read(), "the old target");
     }
 
@@ -286,20 +302,20 @@ mod tests {
         let scratch = Scratch::new("samedir");
         let dir = scratch.0.join("owlterm");
         fs::create_dir(&dir).unwrap();
-        fs::write(dir.join("dark.toml"), "a").unwrap();
+        write(dir.join("dark.toml"), "a").unwrap();
         symlink("dark.toml", dir.join(FILE)).unwrap();
         let mut watch = Watch::new(dir.clone()).unwrap();
-        fs::write(dir.join("dark.toml"), "b").unwrap();
+        write(dir.join("dark.toml"), "b").unwrap();
         assert!(watch.read(), "the target written");
-        fs::write(dir.join("light.toml"), "b").unwrap();
+        write(dir.join("light.toml"), "b").unwrap();
         assert!(!watch.read(), "another file");
         // A plain file replaces the link; the directory's own watch stays.
-        fs::write(dir.join("new.tmp"), "c").unwrap();
+        write(dir.join("new.tmp"), "c").unwrap();
         fs::rename(dir.join("new.tmp"), dir.join(FILE)).unwrap();
         assert!(watch.read(), "replaced");
-        fs::write(dir.join(FILE), "d").unwrap();
+        write(dir.join(FILE), "d").unwrap();
         assert!(watch.read(), "written after");
-        fs::write(dir.join("dark.toml"), "e").unwrap();
+        write(dir.join("dark.toml"), "e").unwrap();
         assert!(!watch.read(), "no longer the target");
     }
 
@@ -321,11 +337,11 @@ mod tests {
         assert!(!watch.read());
         // mkdir -p and a copy, faster than the watch can follow.
         fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join(FILE), "a").unwrap();
+        write(dir.join(FILE), "a").unwrap();
         while watch.watched.as_ref().unwrap().1 != dir {
             assert!(watch.read());
         }
-        fs::write(dir.join(FILE), "b").unwrap();
+        write(dir.join(FILE), "b").unwrap();
         assert!(watch.read());
         // The directory goes and comes back. The kernel may say it went
         // only once the last reference to it is gone, a moment later.
@@ -342,7 +358,7 @@ mod tests {
         }
         fs::create_dir(&dir).unwrap();
         assert!(watch.read());
-        fs::write(dir.join(FILE), "c").unwrap();
+        write(dir.join(FILE), "c").unwrap();
         assert!(watch.read());
     }
 }
