@@ -21,8 +21,25 @@ enum State {
 }
 
 impl Scanner {
+    /// Scans `bytes` and returns the length up to and including the first
+    /// completed query, if any. Outside a sequence it skips to the next ESC
+    /// instead of looking at every byte.
+    pub fn find(&mut self, bytes: &[u8]) -> Option<usize> {
+        let mut i = 0;
+        while i < bytes.len() {
+            if self.state == State::Idle {
+                i += memchr::memchr(0x1b, &bytes[i..])?;
+            }
+            i += 1;
+            if self.feed(bytes[i - 1]) {
+                return Some(i);
+            }
+        }
+        None
+    }
+
     /// Feeds one byte; true when it completes a query.
-    pub fn feed(&mut self, byte: u8) -> bool {
+    fn feed(&mut self, byte: u8) -> bool {
         self.state = match (self.state, byte) {
             (State::Gt | State::Zero, b'q') => {
                 self.state = State::Idle;
@@ -44,11 +61,15 @@ mod tests {
 
     fn matches(chunks: &[&[u8]]) -> usize {
         let mut s = Scanner::default();
-        chunks
-            .iter()
-            .flat_map(|c| c.iter())
-            .filter(|&&b| s.feed(b))
-            .count()
+        let mut found = 0;
+        for chunk in chunks {
+            let mut rest = *chunk;
+            while let Some(len) = s.find(rest) {
+                found += 1;
+                rest = &rest[len..];
+            }
+        }
+        found
     }
 
     #[test]

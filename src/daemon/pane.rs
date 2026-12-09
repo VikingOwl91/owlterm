@@ -209,13 +209,11 @@ impl Pane {
                         // Split the parse at each XTVERSION query so its reply
                         // queues in order with the replies vte produces.
                         let mut start = 0;
-                        for (i, &byte) in buf[..n].iter().enumerate() {
-                            if xtversion.feed(byte) {
-                                parser.advance(&mut *term, &buf[start..=i]);
-                                let reply = Reply::Text(xtversion::REPLY.to_owned());
-                                replies.lock().unwrap().push(reply);
-                                start = i + 1;
-                            }
+                        while let Some(len) = xtversion.find(&buf[start..n]) {
+                            parser.advance(&mut *term, &buf[start..start + len]);
+                            let reply = Reply::Text(xtversion::REPLY.to_owned());
+                            replies.lock().unwrap().push(reply);
+                            start += len;
                         }
                         parser.advance(&mut *term, &buf[start..n]);
                         for reply in replies.lock().unwrap().drain(..) {

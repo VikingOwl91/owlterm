@@ -25,3 +25,4 @@ libc = "0.2"
 rand = "0.9"
 smithay-client-toolkit = { version = "0.21", default-features = false, features = ["calloop", "xkbcommon"], optional = true }
 swash = { version = "0.2", optional = true }
+memchr = "2"
