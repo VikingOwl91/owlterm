@@ -148,17 +148,46 @@ if test "$TERM_PROGRAM" = owlterm
 end
 ```
 
+## Config
+
+The window reads `$XDG_CONFIG_HOME/owlterm/config.toml`
+(`~/.config/owlterm/config.toml`). Every key is optional;
+[`config.example.toml`](config.example.toml) lists them with their
+defaults. What works:
+
+| Key | |
+|---|---|
+| `font.family` | family name, `monospace` by default and if not installed |
+| `font.size` | logical pixels; `--font-size` overrides it |
+| `window.padding` | space around the grid, logical pixels |
+| `colors.foreground`, `colors.background` | `"#rrggbb"`; a set background also fills the padding and the gaps between panes (`#101010` otherwise) |
+| `colors.normal.*`, `colors.bright.*` | the 16 ANSI colours, `black` to `white` |
+| `scrollback.lines` | history per pane, up to 100000 |
+
+`window.opacity`, `cursor.style` and `cursor.blink` are accepted but do
+nothing yet; setting one prints a warning. An unknown key or a wrong type
+prints the error with its line, a value out of range names the key; either
+way the window opens with the defaults. Messages go to stderr only. Keybindings are not configurable.
+
+Colours and history live in the daemon: each window sends its file's
+settings when it attaches, so a remote daemon follows the local file.
+Programs asking for the colours (OSC 4, 10, 11) get the configured ones.
+
 ## PoC limits
 
 - One layout shared by all clients; the last client to resize sets the size.
 - Full-screen snapshots per pane on change (coalesced, latest wins), no diffs.
 - Scroll position, selection, vi mode and search are per pane and shared
   by all clients.
+- Colours and history length come from the last window to attach; another
+  window with a different config keeps its own padding and font. The file
+  is read at start, there is no reload. A smaller `scrollback.lines` drops
+  the oldest history of running panes.
 - New output moving a focused search match drops the focus (the other
   matches stay highlighted).
 - No primary selection (middle-click paste).
-- Fonts come from fontconfig: the `monospace` font with its bold and
-  italic faces, and fontconfig's fallback order for missing glyphs. Styles
+- Fonts come from fontconfig: the `font.family` font (`monospace` unless
+  configured) with its bold and italic faces, and fontconfig's fallback order for missing glyphs. Styles
   the family lacks are synthesized, as are all styles with `OWLTERM_FONT`.
   No ligatures, and box-drawing characters come from the font, so lines
   may not join between cells.

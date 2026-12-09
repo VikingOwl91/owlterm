@@ -114,6 +114,8 @@ pub struct Pane {
     resize_req: watch::Sender<(u16, u16)>,
     /// Locked after `term`, never before.
     search: Mutex<Option<Search>>,
+    /// Never held while locking `term`.
+    palette: Mutex<Palette>,
 }
 
 /// How long a requested size must hold before the grid is reflowed and the
@@ -133,6 +135,7 @@ pub struct SpawnOpts<'a> {
     pub rows: u16,
     /// Where OSC 52 copies go.
     pub clipboard: &'a broadcast::Sender<String>,
+    pub config: &'a proto::TermConfig,
 }
 
 impl Pane {
@@ -187,10 +190,7 @@ impl Pane {
             clipboard: opts.clipboard.clone(),
         };
         let term = Term::new(
-            Config {
-                kitty_keyboard: true,
-                ..Config::default()
-            },
+            term_options(opts.config),
             &Size {
                 cols: opts.cols,
                 rows: opts.rows,
@@ -212,6 +212,7 @@ impl Pane {
             pid,
             resize_req: watch::channel((opts.cols, opts.rows)).0,
             search: Mutex::new(None),
+            palette: Mutex::new(Palette::new(opts.config)),
         });
 
         let resizer = Arc::downgrade(&pane);
@@ -263,7 +264,7 @@ impl Pane {
                         }
                         advance(&mut parser, &mut term, &buf[start..n]);
                         for reply in replies.lock().unwrap().drain(..) {
-                            pane.write(reply_text(reply, &term).into_bytes());
+                            pane.write(reply_text(reply, &term, &pane.palette()).into_bytes());
                         }
                         drop(term);
                         pane.generation.fetch_add(1, Ordering::Relaxed);
@@ -317,6 +318,28 @@ impl Pane {
         let bracketed = term.mode().contains(TermMode::BRACKETED_PASTE);
         self.write(paste_bytes(text, bracketed));
         true
+    }
+
+    /// Takes a window's config: colours and history length.
+    pub fn configure(&self, config: &proto::TermConfig) {
+        let mut term = self.term.lock().unwrap();
+        *self.palette.lock().unwrap() = Palette::new(config);
+        let options = term_options(config);
+        // Less history drops the oldest lines, which the vi cursor, the
+        // selection or a search may point into.
+        if term.grid().history_size() > options.scrolling_history {
+            term.selection = None;
+            *self.search.lock().unwrap() = None;
+        }
+        term.set_options(options);
+        let topmost = term.topmost_line();
+        let vi = &mut term.vi_mode_cursor.point;
+        vi.line = vi.line.max(topmost);
+        self.generation.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn palette(&self) -> Palette {
+        *self.palette.lock().unwrap()
     }
 
     pub fn mode(&self) -> TermMode {
@@ -499,6 +522,7 @@ impl Pane {
     /// The visible screen, with owlterm's own marks drawn over it.
     pub fn snapshot(&self) -> Screen {
         let term = self.term.lock().unwrap();
+        let palette = self.palette();
         let mut screen = self.screen(&term);
         let offset = term.grid().display_offset();
         let rows = term.screen_lines();
@@ -532,8 +556,8 @@ impl Pane {
             }
             if search.editing {
                 let colors = term.colors();
-                let fg = resolve_index(NamedColor::Background as usize, colors);
-                let bg = resolve_index(NamedColor::Foreground as usize, colors);
+                let fg = resolve_index(NamedColor::Background as usize, colors, &palette);
+                let bg = resolve_index(NamedColor::Foreground as usize, colors, &palette);
                 // The bar covers the last row, or the first when the focused
                 // match is there.
                 let on_last = focused
@@ -550,8 +574,8 @@ impl Pane {
         let vi = term.mode().contains(TermMode::VI);
         if offset > 0 || vi {
             let colors = term.colors();
-            let fg = resolve_index(NamedColor::Background as usize, colors);
-            let bg = resolve_index(NamedColor::Foreground as usize, colors);
+            let fg = resolve_index(NamedColor::Background as usize, colors, &palette);
+            let bg = resolve_index(NamedColor::Foreground as usize, colors, &palette);
             let mode = if vi { "VI " } else { "" };
             let mark = format!("[{mode}{offset}/{}]", term.grid().history_size());
             overlay(&mut screen, 0, &mark, fg, bg);
@@ -561,6 +585,7 @@ impl Pane {
 
     /// The visible screen as the program left it.
     fn screen(&self, term: &Term<Listener>) -> Screen {
+        let palette = self.palette();
         let grid = term.grid();
         let (cols, rows) = (grid.columns(), grid.screen_lines());
         let colors = term.colors();
@@ -573,8 +598,8 @@ impl Pane {
             for col in 0..cols {
                 let cell = &row[Column(col)];
                 let bold = cell.flags.contains(Flags::BOLD);
-                let mut fg = resolve(cell.fg, colors, bold);
-                let mut bg = resolve(cell.bg, colors, false);
+                let mut fg = resolve(cell.fg, colors, &palette, bold);
+                let mut bg = resolve(cell.bg, colors, &palette, false);
                 let selected = selection.is_some_and(|r| r.contains(Point::new(line, Column(col))));
                 if cell.flags.contains(Flags::INVERSE) != selected {
                     std::mem::swap(&mut fg, &mut bg);
@@ -670,45 +695,108 @@ fn set_nonblocking(fd: &OwnedFd) -> Result<()> {
 }
 
 const DEFAULT_FG: u32 = 0xd8d8d8;
+const DEFAULT_BG: u32 = 0x1c1c1c;
+/// ANSI colours 0-15. Colours 1-15 keep at least 4.5:1 contrast against
+/// the default background.
+const DEFAULT_ANSI: [u32; 16] = [
+    0x1c1c1c, 0xdd6666, 0x55aa55, 0xccaa44, 0x6688dd, 0xc06ac0, 0x55aaaa, 0xc8c8c8, //
+    0x858585, 0xff7777, 0x77dd77, 0xffdd66, 0x77aaff, 0xdd77dd, 0x77dddd, 0xffffff,
+];
+const DEFAULT_SCROLLBACK: usize = 10_000;
+/// Whatever a client asks for.
+const MAX_SCROLLBACK: usize = 100_000;
 /// Search matches: black on blue (8.3:1), the focused one black on orange
 /// (12.6:1) and underlined, so it does not stand out by colour alone.
 const MATCH_FG: u32 = 0x000000;
 const MATCH_BG: u32 = 0x7aa6da;
 const FOCUSED_MATCH_BG: u32 = 0xf4bf75;
-const DEFAULT_BG: u32 = 0x1c1c1c;
+
+fn term_options(config: &proto::TermConfig) -> Config {
+    Config {
+        kitty_keyboard: true,
+        scrolling_history: config.scrollback.map_or(DEFAULT_SCROLLBACK, |lines| {
+            (lines as usize).min(MAX_SCROLLBACK)
+        }),
+        ..Config::default()
+    }
+}
+
+/// The base colours from the config, under the program's OSC 4/10/11
+/// changes.
+#[derive(Clone, Copy, Debug)]
+struct Palette {
+    fg: u32,
+    bg: u32,
+    ansi: [u32; 16],
+}
+
+impl Palette {
+    fn new(config: &proto::TermConfig) -> Palette {
+        let mut ansi = DEFAULT_ANSI;
+        for (slot, color) in ansi.iter_mut().zip(config.ansi) {
+            if let Some(color) = color {
+                *slot = color;
+            }
+        }
+        Palette {
+            fg: config.foreground.unwrap_or(DEFAULT_FG),
+            bg: config.background.unwrap_or(DEFAULT_BG),
+            ansi,
+        }
+    }
+
+    /// The 256-colour palette: the ANSI colours, then xterm's cube and grey
+    /// ramp.
+    fn indexed(&self, i: u8) -> u32 {
+        match i {
+            0..=15 => self.ansi[i as usize],
+            16..=231 => {
+                let i = i - 16;
+                let level = |v: u8| if v == 0 { 0 } else { 55 + v as u32 * 40 };
+                level(i / 36) << 16 | level((i / 6) % 6) << 8 | level(i % 6)
+            }
+            _ => {
+                let v = 8 + (i - 232) as u32 * 10;
+                v << 16 | v << 8 | v
+            }
+        }
+    }
+}
 
 fn pack(rgb: Rgb) -> u32 {
     (rgb.r as u32) << 16 | (rgb.g as u32) << 8 | rgb.b as u32
 }
 
-fn resolve(color: Color, colors: &Colors, bold: bool) -> u32 {
+fn resolve(color: Color, colors: &Colors, palette: &Palette, bold: bool) -> u32 {
     match color {
         Color::Spec(rgb) => pack(rgb),
-        Color::Indexed(i) => colors[i as usize].map(pack).unwrap_or_else(|| palette(i)),
+        Color::Indexed(i) => colors[i as usize]
+            .map(pack)
+            .unwrap_or_else(|| palette.indexed(i)),
         Color::Named(named) => {
             let mut idx = named as usize;
             if bold && idx < 8 {
                 idx += 8;
             }
-            resolve_index(idx, colors)
+            resolve_index(idx, colors, palette)
         }
     }
 }
 
 /// A palette slot (0-255 indexed, then the named slots from 256 on), with
-/// runtime overrides (OSC 4/10/11/12) taking precedence over the defaults.
-fn resolve_index(idx: usize, colors: &Colors) -> u32 {
+/// runtime overrides (OSC 4/10/11/12) taking precedence over the palette.
+fn resolve_index(idx: usize, colors: &Colors, palette: &Palette) -> u32 {
     if let Some(rgb) = colors[idx] {
         return pack(rgb);
     }
     match idx {
-        0..=255 => palette(idx as u8),
-        i if i == NamedColor::Background as usize => DEFAULT_BG,
+        0..=255 => palette.indexed(idx as u8),
+        i if i == NamedColor::Background as usize => palette.bg,
         i if (NamedColor::DimBlack as usize..=NamedColor::DimWhite as usize).contains(&i) => {
-            dim(palette((i - NamedColor::DimBlack as usize) as u8))
+            dim(palette.ansi[i - NamedColor::DimBlack as usize])
         }
-        i if i == NamedColor::DimForeground as usize => dim(DEFAULT_FG),
-        _ => DEFAULT_FG,
+        i if i == NamedColor::DimForeground as usize => dim(palette.fg),
+        _ => palette.fg,
     }
 }
 
@@ -735,27 +823,6 @@ fn unpack(c: u32) -> Rgb {
 fn dim(c: u32) -> u32 {
     let f = |shift: u32| (((c >> shift) & 0xff) * 2 / 3) << shift;
     f(16) | f(8) | f(0)
-}
-
-/// The xterm 256-colour palette. Colours 1-15 keep at least 4.5:1 contrast
-/// against the default background.
-fn palette(i: u8) -> u32 {
-    const BASE: [u32; 16] = [
-        0x1c1c1c, 0xdd6666, 0x55aa55, 0xccaa44, 0x6688dd, 0xc06ac0, 0x55aaaa, 0xc8c8c8, //
-        0x858585, 0xff7777, 0x77dd77, 0xffdd66, 0x77aaff, 0xdd77dd, 0x77dddd, 0xffffff,
-    ];
-    match i {
-        0..=15 => BASE[i as usize],
-        16..=231 => {
-            let i = i - 16;
-            let level = |v: u8| if v == 0 { 0 } else { 55 + v as u32 * 40 };
-            level(i / 36) << 16 | level((i / 6) % 6) << 8 | level(i % 6)
-        }
-        _ => {
-            let v = 8 + (i - 232) as u32 * 10;
-            v << 16 | v << 8 | v
-        }
-    }
 }
 
 /// Feeds program output to the terminal. A panic in the engine drops the
@@ -873,10 +940,10 @@ fn kitty_flags(mode: TermMode) -> u8 {
     .fold(0, |flags, (_, bit)| flags | bit)
 }
 
-fn reply_text(reply: Reply, term: &Term<Listener>) -> String {
+fn reply_text(reply: Reply, term: &Term<Listener>, palette: &Palette) -> String {
     match reply {
         Reply::Text(text) => text,
-        Reply::Color(index, format) => format(unpack(resolve_index(index, term.colors()))),
+        Reply::Color(index, format) => format(unpack(resolve_index(index, term.colors(), palette))),
         Reply::KeyboardMode => format!("\x1b[?{}u", kitty_flags(*term.mode())),
     }
 }
@@ -917,7 +984,7 @@ mod tests {
             let drained: Vec<Reply> = replies.lock().unwrap().drain(..).collect();
             drained
                 .into_iter()
-                .map(|r| reply_text(r, &term))
+                .map(|r| reply_text(r, &term, &Palette::new(&Default::default())))
                 .collect::<String>()
         };
         assert_eq!(ask(b"\x1b[?u"), "\x1b[?0u");
@@ -939,6 +1006,7 @@ mod tests {
                 cols: 20,
                 rows: 4,
                 clipboard: &broadcast::channel(1).0,
+                config: &Default::default(),
             },
             Arc::new(watch::channel(0).0),
             exited,
@@ -1150,6 +1218,35 @@ mod tests {
         pane.snapshot();
         pane.apply(Action::SearchCancel);
         assert_eq!(pane.selection_text().as_deref(), Some("needle"));
+    }
+
+    #[tokio::test]
+    async fn less_history_keeps_vi_mode_selection_and_search_working() {
+        let pane = haystack().await;
+        pane.apply(Action::ToggleVi);
+        pane.apply(Action::Jump(Jump::Top));
+        pane.apply(Action::ToggleSelection(SelectionType::Simple));
+        pane.apply(Action::SearchStart(Direction::Left));
+        pane.apply(Action::SearchInput("needle".into()));
+        pane.apply(Action::SearchConfirm);
+        assert!(pane.term.lock().unwrap().vi_mode_cursor.point.line < Line(0));
+        pane.configure(&proto::TermConfig {
+            scrollback: Some(0),
+            ..Default::default()
+        });
+        {
+            let term = pane.term.lock().unwrap();
+            assert_eq!(term.grid().history_size(), 0);
+            assert_eq!(term.vi_mode_cursor.point.line, Line(0));
+            assert!(term.selection.is_none());
+        }
+        assert!(pane.search.lock().unwrap().is_none());
+        pane.snapshot();
+        pane.selection_text();
+        pane.apply(Action::Motion(ViMotion::Down));
+        pane.apply(Action::SearchNext { forward: true });
+        pane.apply(Action::Copy);
+        pane.snapshot();
     }
 
     #[tokio::test]

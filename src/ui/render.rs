@@ -12,9 +12,10 @@ use swash::{CacheKey, FontRef};
 
 use crate::proto::{FLAG_BOLD, FLAG_ITALIC, FLAG_UNDERLINE, Layout, PaneId, Screen};
 
-/// Space around the grid, in logical pixels.
-pub const PAD: u32 = 4;
-const WINDOW_BG: u32 = 0x101010;
+/// Space around the grid, in logical pixels, unless configured.
+pub const PADDING: u32 = 4;
+/// Around and between the panes, unless a background is configured.
+pub const WINDOW_BG: u32 = 0x101010;
 const ACCENT: u32 = 0x5f87d7;
 const INACTIVE_BORDER: u32 = 0x303030;
 
@@ -108,18 +109,26 @@ pub struct Glyphs {
 }
 
 impl Glyphs {
-    pub fn load(size: f32) -> Result<Self> {
+    /// Loads a font family (`monospace` if none or not installed) at
+    /// `size` pixels; `OWLTERM_FONT` names a font file instead.
+    pub fn load(size: f32, wanted: Option<&str>) -> Result<Self> {
         let explicit = std::env::var_os("OWLTERM_FONT").map(PathBuf::from);
+        // A name, never a pattern; monospace if fontconfig has no such family.
+        let family = match wanted {
+            Some(name) => format!("{},monospace", fc_escape(name)),
+            None => "monospace".to_owned(),
+        };
+        let family = family.as_str();
         // Ask fontconfig everything at once; each call takes ~20 ms.
         let sorted = fc_match(
             &["-s", "-f", "%{file}\t%{index}\t%{family[0]}\t%{charset}\n"],
-            "monospace",
+            family,
         );
         let styled = if explicit.is_none() {
             ["weight=bold", "slant=italic", "weight=bold:slant=italic"].map(|style| {
                 fc_match(
                     &["-f", "%{file}\t%{index}\t%{family[0]}"],
-                    &format!("monospace:{style}"),
+                    &format!("{family}:{style}"),
                 )
             })
         } else {
@@ -145,6 +154,16 @@ impl Glyphs {
             },
             None => primary_font(&fallbacks)?,
         };
+        if let Some(name) = wanted
+            && !regular.family.is_empty()
+            && name != "monospace"
+            && !regular.family.eq_ignore_ascii_case(name)
+        {
+            eprintln!(
+                "owlterm: font.family {name:?} is not installed; using {:?}",
+                regular.family
+            );
+        }
         fallbacks.retain(|f| f.file != regular);
         let styled = styled.map(|child| parse_font_file(wait(child).trim_end()));
 
@@ -316,6 +335,18 @@ fn primary_font(fontconfig: &[Fallback]) -> Result<FontFile> {
     bail!("no monospace font found; set OWLTERM_FONT to a .ttf/.otf file")
 }
 
+/// A family name for a fontconfig pattern, its delimiters escaped.
+fn fc_escape(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for c in name.chars() {
+        if matches!(c, '\\' | '-' | ':' | ',') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
 /// Starts `fc-match ARGS PATTERN`; None if fontconfig is not installed.
 fn fc_match(args: &[&str], pattern: &str) -> Option<Child> {
     Command::new("fc-match")
@@ -430,13 +461,14 @@ impl Frame<'_> {
 pub fn draw(
     frame: &mut Frame,
     glyphs: &mut Glyphs,
+    pad: u32,
+    window_bg: u32,
     layout: Option<&Layout>,
     screens: &HashMap<PaneId, Screen>,
 ) {
-    frame.px.fill(WINDOW_BG);
+    frame.px.fill(window_bg);
     let Some(layout) = layout else { return };
     let (cw, ch) = (glyphs.cell_w, glyphs.cell_h);
-    let pad = glyphs.px(PAD);
     let (border, line) = (glyphs.px(2), glyphs.px(1));
     for rect in &layout.panes {
         let focused = layout.focused == Some(rect.id);
@@ -515,9 +547,9 @@ pub fn draw(
     }
 }
 
-/// Grid size in cells that fits a buffer of `width x height` pixels.
-pub fn grid_size(glyphs: &Glyphs, width: u32, height: u32) -> (u16, u16) {
-    let pad = glyphs.px(PAD);
+/// Grid size in cells that fits a buffer of `width x height` pixels with
+/// `pad` pixels around it.
+pub fn grid_size(glyphs: &Glyphs, pad: u32, width: u32, height: u32) -> (u16, u16) {
     let cols = width.saturating_sub(2 * pad) / glyphs.cell_w;
     let rows = height.saturating_sub(2 * pad) / glyphs.cell_h;
     (cols.max(2) as u16, rows.max(2) as u16)

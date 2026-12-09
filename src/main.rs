@@ -102,9 +102,9 @@ impl ConnArgs {
 pub struct UiArgs {
     #[command(flatten)]
     conn: ConnArgs,
-    /// Font size in pixels.
-    #[arg(long, default_value_t = 16.0)]
-    font_size: f32,
+    /// Font size in pixels [default: font.size from config.toml, or 16].
+    #[arg(long)]
+    font_size: Option<f32>,
     /// Do not start a daemon when none is running.
     #[arg(long)]
     no_spawn: bool,

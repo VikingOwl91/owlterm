@@ -8,7 +8,7 @@ description = "PoC: daemon-backed tiling terminal with a thin Wayland UI"
 default = ["wayland"]
 # The Wayland UI. Without it the binary is daemon + ctl only and links no
 # display libraries.
-wayland = ["dep:smithay-client-toolkit", "dep:swash", "dep:xkbcommon"]
+wayland = ["dep:smithay-client-toolkit", "dep:swash", "dep:toml", "dep:xkbcommon"]
 
 [dependencies]
 anyhow = "1"
@@ -26,4 +26,5 @@ rand = "0.9"
 smithay-client-toolkit = { version = "0.21", default-features = false, features = ["calloop", "xkbcommon"], optional = true }
 swash = { version = "0.2", optional = true }
 xkbcommon = { version = "0.8", default-features = false, optional = true }
+toml = { version = "1.2", default-features = false, features = ["std", "parse", "serde"], optional = true }
 memchr = "2"

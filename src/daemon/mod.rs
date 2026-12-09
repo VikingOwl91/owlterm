@@ -22,7 +22,7 @@ use tokio::sync::{broadcast, mpsc, watch};
 
 use crate::proto::{
     self, ClientMsg, Key, KeyAction, KeyInput, Layout, Mods, MouseAction, MouseButton, MouseInput,
-    NamedKey, PaneId, PaneInfo, ServerMsg,
+    NamedKey, PaneId, PaneInfo, ServerMsg, TermConfig,
 };
 use crate::transport::{self, BoxRead, BoxWrite, Paths};
 use alacritty_terminal::grid::Scroll;
@@ -65,6 +65,8 @@ struct Inner {
     next_id: PaneId,
     /// The command for the next pane, used once.
     command: Option<Vec<String>>,
+    /// From the last window to attach.
+    config: TermConfig,
 }
 
 pub struct Server {
@@ -120,6 +122,7 @@ impl Server {
             cols,
             rows,
             clipboard: &self.clipboard,
+            config: &inner.config,
         };
         let pane = Pane::spawn(id, opts, self.changed.clone(), self.exited.clone())?;
         inner.panes.insert(id, pane);
@@ -227,6 +230,17 @@ impl Server {
             drop(inner);
             self.bump_layout();
         }
+    }
+
+    /// Applies a window's config to every pane and to the ones to come.
+    fn configure(&self, config: TermConfig) {
+        let mut inner = self.inner.lock().unwrap();
+        for pane in inner.panes.values() {
+            pane.configure(&config);
+        }
+        inner.config = config;
+        drop(inner);
+        self.notify();
     }
 
     fn focus_pane(&self, id: PaneId) {
@@ -449,6 +463,7 @@ pub async fn run(opts: DaemonOpts) -> Result<()> {
             rows: 24,
             next_id: 1,
             command: (!opts.command.is_empty()).then_some(opts.command),
+            config: TermConfig::default(),
         }),
         changed: Arc::new(watch::channel(0).0),
         clipboard: broadcast::channel(8).0,
@@ -665,6 +680,7 @@ async fn handle(
                     }
                 }
                 ClientMsg::Mouse(input) => srv.mouse(input, &mut grab),
+                ClientMsg::Config(config) => srv.configure(config),
                 ClientMsg::Copy => {
                     if let Some(text) = srv.selection_text() {
                         reply(ServerMsg::Clipboard(text))?;

@@ -8,7 +8,6 @@ use smithay_client_toolkit::reexports::protocols::wp::cursor_shape::v1::client::
 use smithay_client_toolkit::seat::pointer::{AxisScroll, PointerEvent, PointerEventKind, PointerHandler};
 use smithay_client_toolkit::shell::WaylandSurface;
 
-use super::render::PAD;
 use super::{App, keyboard};
 use crate::proto::{ClientMsg, MouseAction, MouseButton, MouseInput, PaneId};
 
@@ -51,7 +50,7 @@ impl App {
         let (cw, ch) = (f64::from(self.glyphs.cell_w), f64::from(self.glyphs.cell_h));
         // Surface coordinates are logical pixels, cells buffer pixels.
         let scale = self.scaling.factor;
-        let pad = f64::from(self.glyphs.px(PAD));
+        let pad = f64::from(self.pad());
         let gx = (x * scale - pad) / cw;
         let gy = (y * scale - pad) / ch;
         let rect = match self.pointer.held {

@@ -6,6 +6,7 @@
 //! tokio mpsc outbound.
 
 mod clipboard;
+mod config;
 mod keyboard;
 mod pointer;
 mod render;
@@ -139,7 +140,12 @@ pub fn run(paths: Paths, args: UiArgs) -> Result<()> {
     let scaling = scale::Scaling::new(&globals, &qh, window.wl_surface());
     window.commit();
 
-    let glyphs = Glyphs::load(args.font_size)?;
+    let config = config::Config::load();
+    // The flag, then the file.
+    let font_size = args.font_size.or(config.font.size).unwrap_or(16.0);
+    let glyphs = Glyphs::load(font_size, config.font.family.as_deref())?;
+    // The daemon's part: colours and history, before the first Attach.
+    let _ = net_tx.send(ClientMsg::Config(config.term()));
     let mut app = App {
         registry: RegistryState::new(&globals),
         seat: SeatState::new(&globals, &qh),
@@ -161,7 +167,12 @@ pub fn run(paths: Paths, args: UiArgs) -> Result<()> {
         cursor_shape_device: None,
         swallowed_keys: Vec::new(),
         glyphs,
-        font_size: args.font_size,
+        font_size,
+        padding: config.window.padding.unwrap_or(render::PADDING),
+        window_bg: config
+            .colors
+            .background
+            .map_or(render::WINDOW_BG, |config::Rgb(v)| v),
         scaling,
         width: 800,
         height: 600,
@@ -258,6 +269,10 @@ struct App {
     glyphs: Glyphs,
     /// Configured font size, in logical pixels.
     font_size: f32,
+    /// Space around the grid, in logical pixels.
+    padding: u32,
+    /// Around and between the panes.
+    window_bg: u32,
     scaling: scale::Scaling,
     /// Window size in logical pixels; the buffer is this times the scale.
     width: u32,
@@ -335,6 +350,7 @@ impl App {
     fn draw(&mut self) {
         let (width, height) = self.scaling.buffer_size(self.width, self.height);
         self.pixels.resize((width * height) as usize, 0);
+        let pad = self.pad();
         let mut frame = Frame {
             px: &mut self.pixels,
             width,
@@ -343,6 +359,8 @@ impl App {
         render::draw(
             &mut frame,
             &mut self.glyphs,
+            pad,
+            self.window_bg,
             self.layout.as_ref(),
             &self.screens,
         );
@@ -536,10 +554,15 @@ impl App {
         }
     }
 
+    /// The padding in buffer pixels.
+    fn pad(&self) -> u32 {
+        (f64::from(self.padding) * self.scaling.factor).round() as u32
+    }
+
     /// Tells the daemon the grid size for the current window and scale.
     fn update_grid(&mut self) {
         let (width, height) = self.scaling.buffer_size(self.width, self.height);
-        let grid = render::grid_size(&self.glyphs, width, height);
+        let grid = render::grid_size(&self.glyphs, self.pad(), width, height);
         if !self.attached {
             self.send(ClientMsg::Attach {
                 cols: grid.0,

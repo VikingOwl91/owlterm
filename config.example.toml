@@ -1,0 +1,51 @@
+# owlterm reads $XDG_CONFIG_HOME/owlterm/config.toml (~/.config/owlterm/
+# config.toml). Every key is optional; these are the defaults. Unknown keys
+# are errors. Colours are "#rrggbb".
+
+[font]
+# A family name as `fc-list :spacing=mono family` prints it, like
+# "JetBrains Mono". OWLTERM_FONT=/path/to/font.ttf overrides it.
+family = "monospace"
+# In logical pixels; --font-size overrides it.
+size = 16
+
+[window]
+# Space around the grid, in logical pixels.
+padding = 4
+# Not supported yet:
+# opacity = 1.0
+
+[colors]
+foreground = "#d8d8d8"
+# Setting it also paints the padding and the gaps between panes, which are
+# a darker #101010 otherwise.
+background = "#1c1c1c"
+
+[colors.normal]
+black = "#1c1c1c"
+red = "#dd6666"
+green = "#55aa55"
+yellow = "#ccaa44"
+blue = "#6688dd"
+magenta = "#c06ac0"
+cyan = "#55aaaa"
+white = "#c8c8c8"
+
+[colors.bright]
+black = "#858585"
+red = "#ff7777"
+green = "#77dd77"
+yellow = "#ffdd66"
+blue = "#77aaff"
+magenta = "#dd77dd"
+cyan = "#77dddd"
+white = "#ffffff"
+
+[scrollback]
+# Lines of history per pane, up to 100000.
+lines = 10000
+
+# Not supported yet:
+# [cursor]
+# style = "block"  # "block", "beam" or "underline"
+# blink = false

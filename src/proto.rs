@@ -6,7 +6,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub type PaneId = u32;
 
-pub const VERSION: u32 = 6;
+pub const VERSION: u32 = 7;
 const MAX_FRAME: usize = 16 << 20;
 
 /// How a pane is split. `Horizontal` puts the new pane to the right,
@@ -198,6 +198,20 @@ pub enum ClientMsg {
     Mouse(MouseInput),
     /// Asks for the selected text; answered with `Clipboard` if there is any.
     Copy,
+    /// Settings from the window's config file for every pane.
+    Config(TermConfig),
+}
+
+/// The terminal settings of the config file, which the daemon applies.
+/// Unset ones keep the daemon's defaults.
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+pub struct TermConfig {
+    pub foreground: Option<u32>,
+    pub background: Option<u32>,
+    /// ANSI colours 0-15.
+    pub ansi: [Option<u32>; 16],
+    /// Lines of history.
+    pub scrollback: Option<u32>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
