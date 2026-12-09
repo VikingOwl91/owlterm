@@ -5,6 +5,7 @@
 mod keys;
 mod layout;
 mod pane;
+mod xtversion;
 
 use std::collections::HashMap;
 use std::net::SocketAddr;

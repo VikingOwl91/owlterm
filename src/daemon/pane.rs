@@ -18,6 +18,7 @@ use anyhow::{Context, Result};
 use tokio::io::unix::AsyncFd;
 use tokio::sync::{mpsc, watch};
 
+use super::xtversion;
 use crate::proto::{self, PaneId, Screen};
 
 pub struct Size {
@@ -193,6 +194,7 @@ impl Pane {
         let rd_fd = master.clone();
         tokio::spawn(async move {
             let mut parser: Processor = Processor::new();
+            let mut xtversion = xtversion::Scanner::default();
             let mut buf = vec![0u8; 64 * 1024];
             loop {
                 let Ok(mut guard) = rd_fd.readable().await else {
@@ -203,7 +205,18 @@ impl Pane {
                     Ok(Ok(n)) => {
                         let Some(pane) = reader.upgrade() else { break };
                         let mut term = pane.term.lock().unwrap();
-                        parser.advance(&mut *term, &buf[..n]);
+                        // Split the parse at each XTVERSION query so its reply
+                        // queues in order with the replies vte produces.
+                        let mut start = 0;
+                        for (i, &byte) in buf[..n].iter().enumerate() {
+                            if xtversion.feed(byte) {
+                                parser.advance(&mut *term, &buf[start..=i]);
+                                let reply = Reply::Text(xtversion::REPLY.to_owned());
+                                replies.lock().unwrap().push(reply);
+                                start = i + 1;
+                            }
+                        }
+                        parser.advance(&mut *term, &buf[start..n]);
                         for reply in replies.lock().unwrap().drain(..) {
                             let text = match reply {
                                 Reply::Text(text) => text,
