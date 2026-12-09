@@ -28,7 +28,9 @@ impl Watch {
             dir,
             watched: None,
         };
-        watch.arm();
+        // A watch that watches nothing would miss every save: the caller
+        // falls back to looking at the file.
+        watch.arm()?;
         Ok(watch)
     }
 
@@ -37,14 +39,16 @@ impl Watch {
         self.inotify.as_fd().try_clone_to_owned()
     }
 
-    /// Watches the config directory, or the nearest one above it.
-    fn arm(&mut self) {
+    /// Watches the config directory, or the nearest one above it; the
+    /// last error if none can be watched (no more watches, say).
+    fn arm(&mut self) -> nix::Result<()> {
         if let Some((wd, _)) = self.watched.take() {
             // Fails if the directory is gone, which ended the watch.
             let _ = self.inotify.rm_watch(wd);
         }
         let gone = AddWatchFlags::IN_DELETE_SELF | AddWatchFlags::IN_MOVE_SELF;
         let appears = AddWatchFlags::IN_CREATE | AddWatchFlags::IN_MOVED_TO;
+        let mut error = Errno::ENOENT;
         for dir in self.dir.ancestors() {
             let mask = if dir == self.dir {
                 appears
@@ -55,10 +59,22 @@ impl Watch {
                 appears
             } | gone
                 | AddWatchFlags::IN_ONLYDIR;
-            if let Ok(wd) = self.inotify.add_watch(dir, mask) {
-                self.watched = Some((wd, dir.to_owned()));
-                return;
+            match self.inotify.add_watch(dir, mask) {
+                Ok(wd) => {
+                    self.watched = Some((wd, dir.to_owned()));
+                    return Ok(());
+                }
+                Err(e) => error = e,
             }
+        }
+        Err(error)
+    }
+
+    /// Watches again after the watched directory changed; says so if
+    /// nothing can be watched any more.
+    fn rearm(&mut self) {
+        if let Err(e) = self.arm() {
+            eprintln!("owlterm: cannot watch the config any more ({e}): Ctrl+Shift+R reads it");
         }
     }
 
@@ -85,7 +101,7 @@ impl Watch {
     fn handle(&mut self, event: &InotifyEvent) -> bool {
         if event.mask.contains(AddWatchFlags::IN_Q_OVERFLOW) {
             // Events were lost: start over and look.
-            self.arm();
+            self.rearm();
             return true;
         }
         let Some((wd, dir)) = &self.watched else {
@@ -99,7 +115,7 @@ impl Watch {
         let gone =
             AddWatchFlags::IN_DELETE_SELF | AddWatchFlags::IN_MOVE_SELF | AddWatchFlags::IN_IGNORED;
         if event.mask.intersects(gone) {
-            self.arm();
+            self.rearm();
             return true;
         }
         if *dir == self.dir {
@@ -108,7 +124,7 @@ impl Watch {
         // A directory appeared above the config directory: if it is the
         // next one on the way, watch closer. The file may be in it already.
         if name.is_some_and(|name| next(dir, &self.dir) == Some(name)) {
-            self.arm();
+            self.rearm();
             return true;
         }
         false
@@ -163,6 +179,14 @@ mod tests {
         assert!(watch.read(), "written after the rename");
         fs::remove_file(dir.join(FILE)).unwrap();
         assert!(watch.read(), "removed");
+    }
+
+    #[test]
+    fn nothing_to_watch_is_an_error() {
+        // No ancestor of a relative path that does not exist can be
+        // watched, as when the watch limit is used up: the caller then
+        // looks at the file instead.
+        assert!(Watch::new(PathBuf::from("owlterm-watch-missing/owlterm")).is_err());
     }
 
     #[test]
