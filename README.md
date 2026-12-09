@@ -124,11 +124,12 @@ Underlines come in the styles programs ask for with `CSI 4:x m`
 or else the text's, so editors can mark spelling and diagnostics.
 
 Links are underlined under the pointer, which turns into a hand: OSC 8
-hyperlinks (`ls --hyperlink`, compilers, `gh`) and `http://`, `https://`
-and `mailto:` URLs in the text, also across wrapped lines. Ctrl+click opens
-one, but only those three schemes: a program cannot get a `file:` or other
-handler run by a click, whatever the link's text shows. A link that does
-not open says so in the banner.
+hyperlinks (such as GCC's links from a warning to its docs) and `http://`,
+`https://` and `mailto:` URLs in the text, also across wrapped lines.
+Ctrl+click opens one, but only those three schemes: a program cannot get
+a `file:` or other handler run by a click, whatever the link's text shows.
+`file:` links, as `ls --hyperlink` prints them, are underlined but do not
+open; the banner says so.
 
 The kitty keyboard protocol (`CSI > flags u`, all five enhancements) is
 supported, so editors and shells that ask for it (fish, Neovim, Helix and
@@ -247,6 +248,9 @@ Programs asking for the colours (OSC 4, 10, 11) get the configured ones.
 - New output moving a focused search match drops the focus (the other
   matches stay highlighted).
 - No primary selection (middle-click paste).
+- Hovering an OSC 8 link does not show where it leads, and a link opens
+  only with the pointer; from the keyboard, select it in vi mode and copy
+  it.
 - Fonts come from fontconfig: the `font.family` font (`monospace` unless
   configured) with its bold and italic faces, and fontconfig's fallback order for missing glyphs. Styles
   the family lacks are synthesized, as are all styles with `OWLTERM_FONT`.

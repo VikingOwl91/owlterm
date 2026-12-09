@@ -463,7 +463,7 @@ struct Drawn {
     overlay: Overlay,
 }
 
-/// The window's pixels (0xRRGGBB) and what they show.
+/// The window's pixels (premultiplied 0xAARRGGBB) and what they show.
 #[derive(Default)]
 pub struct Canvas {
     pub px: Vec<u32>,
