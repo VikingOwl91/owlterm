@@ -6,8 +6,159 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub type PaneId = u32;
 
-pub const VERSION: u32 = 7;
+/// The newest protocol this build speaks. An additive change (a message
+/// appended) raises only this; senders check `Agreed::version` before using
+/// what the peer may not know.
+pub const PROTOCOL: u16 = 8;
+/// The oldest protocol this build speaks. A change older peers cannot read
+/// raises it to `PROTOCOL`; the local socket is named after it, so daemons
+/// of different epochs run side by side.
+pub const MIN_PROTOCOL: u16 = 8;
+/// Optional features, one bit each; a connection uses those both sides set.
+pub const CAPABILITIES: u64 = 0;
 const MAX_FRAME: usize = 16 << 20;
+
+/// The unversioned start of every connection, before any postcard frame,
+/// in both directions: magic, protocol range, capabilities. Never changes,
+/// so any two owlterm builds from this one on can tell why they cannot talk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Bootstrap {
+    pub min: u16,
+    pub max: u16,
+    pub caps: u64,
+}
+
+const MAGIC: [u8; 4] = *b"OWLT";
+
+/// What the protocol of a connection is: the newest version both sides
+/// speak, and the capabilities both have.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Agreed {
+    pub version: u16,
+    pub caps: u64,
+}
+
+impl Bootstrap {
+    pub const OURS: Bootstrap = Bootstrap {
+        min: MIN_PROTOCOL,
+        max: PROTOCOL,
+        caps: CAPABILITIES,
+    };
+
+    pub fn encode(&self) -> [u8; 16] {
+        let mut out = [0; 16];
+        out[..4].copy_from_slice(&MAGIC);
+        out[4..6].copy_from_slice(&self.min.to_be_bytes());
+        out[6..8].copy_from_slice(&self.max.to_be_bytes());
+        out[8..].copy_from_slice(&self.caps.to_be_bytes());
+        out
+    }
+
+    pub fn decode(bytes: &[u8; 16]) -> Result<Bootstrap> {
+        if bytes[..4] != MAGIC {
+            bail!("not an owlterm peer, or one older than the protocol handshake");
+        }
+        let u16_at = |i: usize| u16::from_be_bytes([bytes[i], bytes[i + 1]]);
+        Ok(Bootstrap {
+            min: u16_at(4),
+            max: u16_at(6),
+            caps: u64::from_be_bytes(bytes[8..].try_into().unwrap()),
+        })
+    }
+
+    /// The protocol two sides share, if their ranges overlap.
+    pub fn agree(&self, peer: &Bootstrap) -> Option<Agreed> {
+        let version = self.max.min(peer.max);
+        (version >= self.min.max(peer.min)).then_some(Agreed {
+            version,
+            caps: self.caps & peer.caps,
+        })
+    }
+
+    /// The range as people read it: `8` or `8-10`.
+    pub fn range(&self) -> String {
+        if self.min == self.max {
+            self.max.to_string()
+        } else {
+            format!("{}-{}", self.min, self.max)
+        }
+    }
+
+    pub async fn write<W: AsyncWrite + Unpin + ?Sized>(&self, w: &mut W) -> Result<()> {
+        w.write_all(&self.encode()).await?;
+        Ok(())
+    }
+
+    pub async fn read<R: AsyncRead + Unpin + ?Sized>(r: &mut R) -> Result<Bootstrap> {
+        let mut bytes = [0; 16];
+        match r.read_exact(&mut bytes).await {
+            Ok(_) => Bootstrap::decode(&bytes),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset
+                ) =>
+            {
+                bail!(
+                    "the peer closed the connection: an owlterm older than the protocol handshake?"
+                )
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+}
+
+/// What a client wants, the byte after its `Bootstrap`. Fixed like it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Request {
+    /// The framed protocol follows, starting with `ClientMsg::Hello`.
+    Session = 1,
+    /// Answered with a `Status`. Local socket only.
+    Status = 2,
+    /// The daemon exits if it has no pane and no window; answered with a
+    /// `Status` from before. Local socket only.
+    ShutdownIfIdle = 3,
+}
+
+impl Request {
+    pub fn from_byte(b: u8) -> Option<Request> {
+        match b {
+            1 => Some(Request::Session),
+            2 => Some(Request::Status),
+            3 => Some(Request::ShutdownIfIdle),
+            _ => None,
+        }
+    }
+}
+
+/// A daemon's answer to `Status` and `ShutdownIfIdle`: 8 bytes, fixed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Status {
+    pub panes: u32,
+    pub windows: u32,
+}
+
+impl Status {
+    /// Nothing to lose: no pane and no window.
+    pub fn is_idle(&self) -> bool {
+        self.panes == 0 && self.windows == 0
+    }
+
+    pub async fn write<W: AsyncWrite + Unpin + ?Sized>(&self, w: &mut W) -> Result<()> {
+        w.write_u32(self.panes).await?;
+        w.write_u32(self.windows).await?;
+        w.flush().await?;
+        Ok(())
+    }
+
+    pub async fn read<R: AsyncRead + Unpin + ?Sized>(r: &mut R) -> Result<Status> {
+        Ok(Status {
+            panes: r.read_u32().await?,
+            windows: r.read_u32().await?,
+        })
+    }
+}
 
 /// How a pane is split. `Horizontal` puts the new pane to the right,
 /// `Vertical` puts it below.
@@ -163,8 +314,11 @@ impl KeyInput {
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub enum ClientMsg {
+    /// Renegotiates the protocol on a live connection; the daemon answers
+    /// with its own. Stays the first variant in every version.
+    Rehandshake(Handshake),
+    /// The first frame of a session.
     Hello {
-        version: u32,
         token: Option<String>,
     },
     /// Subscribe to layout and screen updates. The size is the client's
@@ -202,6 +356,34 @@ pub enum ClientMsg {
     Config(TermConfig),
 }
 
+/// A `Bootstrap` inside the framed protocol, for `Rehandshake`.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Handshake {
+    pub min: u16,
+    pub max: u16,
+    pub caps: u64,
+}
+
+impl From<Bootstrap> for Handshake {
+    fn from(b: Bootstrap) -> Handshake {
+        Handshake {
+            min: b.min,
+            max: b.max,
+            caps: b.caps,
+        }
+    }
+}
+
+impl From<Handshake> for Bootstrap {
+    fn from(h: Handshake) -> Bootstrap {
+        Bootstrap {
+            min: h.min,
+            max: h.max,
+            caps: h.caps,
+        }
+    }
+}
+
 /// The terminal settings of the config file, which the daemon applies.
 /// Unset ones keep the daemon's defaults.
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
@@ -225,9 +407,11 @@ impl TermConfig {
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub enum ServerMsg {
-    Welcome {
-        version: u32,
-    },
+    /// Renegotiates the protocol on a live connection, as after the daemon
+    /// was replaced in place; the client answers with its own. Stays the
+    /// first variant in every version.
+    Rehandshake(Handshake),
+    Welcome,
     Error(String),
     Layout(Layout),
     Screen(Screen),
@@ -326,6 +510,60 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bootstrap_roundtrip_and_agreement() {
+        let range = |min, max| Bootstrap {
+            min,
+            max,
+            caps: 0b101,
+        };
+        let b = range(8, 10);
+        assert_eq!(Bootstrap::decode(&b.encode()).unwrap(), b);
+        assert_eq!(&b.encode()[..4], b"OWLT");
+        let mut junk = b.encode();
+        junk[0] = b'X';
+        assert!(Bootstrap::decode(&junk).is_err());
+        // The newest both speak, the capabilities both have.
+        let other = Bootstrap {
+            caps: 0b100,
+            ..range(9, 12)
+        };
+        assert_eq!(
+            b.agree(&other),
+            Some(Agreed {
+                version: 10,
+                caps: 0b100
+            })
+        );
+        assert_eq!(other.agree(&b), b.agree(&other));
+        // An older peer still in range, one out of it.
+        assert_eq!(b.agree(&range(7, 8)).map(|a| a.version), Some(8));
+        assert_eq!(b.agree(&range(5, 7)), None);
+        assert_eq!(b.agree(&range(11, 12)), None);
+        assert_eq!(
+            (range(8, 8).range(), b.range()),
+            ("8".into(), "8-10".into())
+        );
+    }
+
+    #[test]
+    fn rehandshake_is_the_first_variant() {
+        // Peers of any version must read it, so it never moves.
+        let h = Handshake {
+            min: 1,
+            max: 2,
+            caps: 3,
+        };
+        assert_eq!(
+            postcard::to_stdvec(&ClientMsg::Rehandshake(h)).unwrap()[0],
+            0
+        );
+        assert_eq!(
+            postcard::to_stdvec(&ServerMsg::Rehandshake(h)).unwrap()[0],
+            0
+        );
+    }
 
     #[tokio::test]
     async fn frame_roundtrip() {

@@ -17,12 +17,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixListener;
 use tokio::sync::{broadcast, mpsc, watch};
 
 use crate::proto::{
-    self, ClientMsg, Key, KeyAction, KeyInput, Layout, Mods, MouseAction, MouseButton, MouseInput,
-    NamedKey, PaneId, PaneInfo, ServerMsg, TermConfig,
+    self, Bootstrap, ClientMsg, Key, KeyAction, KeyInput, Layout, Mods, MouseAction, MouseButton,
+    MouseInput, NamedKey, PaneId, PaneInfo, Request, ServerMsg, Status, TermConfig,
 };
 use crate::transport::{self, BoxRead, BoxWrite, Paths};
 use alacritty_terminal::grid::Scroll;
@@ -254,6 +255,14 @@ impl Server {
         self.notify();
     }
 
+    /// Panes and attached windows, for control requests.
+    fn status(&self) -> Status {
+        Status {
+            panes: self.inner.lock().unwrap().panes.len() as u32,
+            windows: self.windows.load(Ordering::Relaxed) as u32,
+        }
+    }
+
     fn focus_pane(&self, id: PaneId) {
         let mut inner = self.inner.lock().unwrap();
         if inner.focused != Some(id) && inner.panes.contains_key(&id) {
@@ -448,9 +457,11 @@ pub async fn run(opts: DaemonOpts) -> Result<()> {
         let bytes: [u8; 16] = rand::rng().random();
         bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()
     };
-    let quic = match opts.quic {
-        Some(addr) => {
-            let ep = transport::quic_server(addr, &paths)?;
+    let quic = match opts
+        .quic
+        .map(|addr| (addr, transport::quic_server(addr, &paths)))
+    {
+        Some((_, Ok(ep))) => {
             transport::write_private(&paths.token, token.as_bytes())?;
             eprintln!(
                 "owlterm daemon: QUIC on {} (cert {})",
@@ -459,6 +470,13 @@ pub async fn run(opts: DaemonOpts) -> Result<()> {
             );
             Some(ep)
         }
+        // Most likely a daemon of an older protocol that still runs panes:
+        // local windows need this one all the same.
+        Some((addr, Err(e))) if in_use(&e) => {
+            eprintln!("owlterm daemon: {addr} is taken, running without QUIC");
+            None
+        }
+        Some((_, Err(e))) => return Err(e),
         None => None,
     };
     eprintln!("owlterm daemon: socket {}", paths.socket.display());
@@ -580,19 +598,38 @@ async fn handle(
     mut wr: BoxWrite,
     need_token: bool,
 ) -> Result<()> {
-    match proto::read_msg::<_, ClientMsg>(&mut rd).await? {
-        Some(ClientMsg::Hello { version, token }) => {
-            if version != proto::VERSION {
-                proto::write_msg(
-                    &mut wr,
-                    &ServerMsg::Error(format!(
-                        "protocol {version}, daemon speaks {}",
-                        proto::VERSION
-                    )),
-                )
-                .await?;
-                bail!("client protocol version {version}");
+    // The bootstrap: the client's header and request, then ours back,
+    // whatever it asked: it may not speak our framing.
+    let peer = match Bootstrap::read(&mut rd).await {
+        Ok(peer) => peer,
+        Err(_) if need_token => bail!("not an owlterm client"),
+        Err(_) => return Ok(()),
+    };
+    let request = Request::from_byte(rd.read_u8().await?);
+    Bootstrap::OURS.write(&mut wr).await?;
+    match request {
+        // Pane counts and shutdowns are for the local user only.
+        Some(Request::Status | Request::ShutdownIfIdle) if need_token => {
+            bail!("control request over QUIC")
+        }
+        Some(Request::Status) => return srv.status().write(&mut wr).await,
+        Some(Request::ShutdownIfIdle) => {
+            let status = srv.status();
+            status.write(&mut wr).await?;
+            if status.is_idle() {
+                let _ = srv.shutdown.send(true);
             }
+            return Ok(());
+        }
+        Some(Request::Session) => {}
+        None => bail!("unknown request"),
+    }
+    if Bootstrap::OURS.agree(&peer).is_none() {
+        wr.flush().await?;
+        bail!("client speaks protocol {}", peer.range());
+    }
+    match proto::read_msg::<_, ClientMsg>(&mut rd).await? {
+        Some(ClientMsg::Hello { token }) => {
             if need_token && token.as_deref() != Some(srv.token.as_str()) {
                 proto::write_msg(&mut wr, &ServerMsg::Error("bad token".into())).await?;
                 bail!("rejected client with a bad token");
@@ -601,13 +638,7 @@ async fn handle(
         Some(_) => bail!("expected Hello"),
         None => return Ok(()),
     }
-    proto::write_msg(
-        &mut wr,
-        &ServerMsg::Welcome {
-            version: proto::VERSION,
-        },
-    )
-    .await?;
+    proto::write_msg(&mut wr, &ServerMsg::Welcome).await?;
 
     let mut window: Option<WindowGuard> = None;
     let mut grab: Option<Grab> = None;
@@ -624,6 +655,15 @@ async fn handle(
         let result: Result<()> = (|| {
             match msg {
                 ClientMsg::Hello { .. } => bail!("duplicate Hello"),
+                ClientMsg::Rehandshake(theirs) => {
+                    reply(ServerMsg::Rehandshake(Bootstrap::OURS.into()))?;
+                    if Bootstrap::OURS.agree(&theirs.into()).is_none() {
+                        bail!(
+                            "client moved to protocol {}",
+                            Bootstrap::from(theirs).range()
+                        );
+                    }
+                }
                 ClientMsg::Attach { cols, rows } => {
                     window.get_or_insert_with(|| WindowGuard::new(srv.clone()));
                     srv.ensure_pane()?;
@@ -711,6 +751,14 @@ async fn handle(
     drop(tx);
     let _ = writer.await;
     Ok(())
+}
+
+fn in_use(e: &anyhow::Error) -> bool {
+    e.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.kind() == std::io::ErrorKind::AddrInUse)
+    })
 }
 
 /// Sends replies in order and, once attached, the latest layout and screens.

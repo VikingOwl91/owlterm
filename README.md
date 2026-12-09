@@ -75,8 +75,9 @@ terminal cannot change it.
 
 ## Transports
 
-- Unix socket: `$XDG_RUNTIME_DIR/owlterm/owlterm.sock` (dir 0700, socket
-  0600), or `--socket PATH` / `OWLTERM_SOCKET`. The QUIC cert and token are
+- Unix socket: `$XDG_RUNTIME_DIR/owlterm/owlterm-p<N>.sock` (dir 0700,
+  socket 0600), or `--socket PATH` / `OWLTERM_SOCKET`. `N` is the oldest
+  protocol the build speaks, see below. The QUIC cert and token are
   written next to it, so one `--socket` moves a whole instance.
 - QUIC: on `127.0.0.1:7271` by default (`--listen-quic ADDR`, `--no-quic`).
   The daemon makes a fresh self-signed cert on every start and writes it to
@@ -85,6 +86,27 @@ terminal cannot change it.
   `quic-token` in its Hello.
   Clients: `--quic ADDR [--cert FILE] [--token T | OWLTERM_TOKEN]`.
   QUIC gives shell access, so only bind it beyond loopback on purpose.
+  If the address is taken, the daemon logs it and runs without QUIC.
+
+### Protocol versions
+
+Every connection starts with a fixed 16-byte header in both directions:
+`OWLT`, the oldest and newest protocol the side speaks, and a capability
+bitmask. A connection uses the newest version both speak; builds with no
+version in common say which side to update, including over QUIC, and
+never stop a remote daemon.
+
+A change older builds cannot read raises the oldest version, and with it
+the socket name, so the daemon of an older build keeps its socket and its
+panes while a window of the new one starts a current daemon beside it.
+Starting a window or `owlterm daemon start` also:
+
+- replaces an older daemon on the same socket that has no pane and no
+  window (`exit` in every shell);
+- ends idle daemons of older protocols, and reports busy ones (with their
+  pid) on stderr.
+
+`owlterm daemon status` shows the protocol in use.
 
 ## Shells
 

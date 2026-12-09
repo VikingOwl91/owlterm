@@ -275,7 +275,10 @@ async fn daemon_cmd(paths: Paths, socket: Option<PathBuf>, args: DaemonArgs) -> 
             .await
         }
         DaemonAction::Start => {
-            client::spawn_daemon(&paths, socket.as_deref(), &daemon_run_flags(&args.run)).await?;
+            let flags = daemon_run_flags(&args.run);
+            for notice in client::start_daemon(&paths, socket.as_deref(), &flags).await? {
+                eprintln!("owlterm: {notice}");
+            }
             outln!("daemon listening on {}", paths.socket.display());
             Ok(())
         }
@@ -286,8 +289,12 @@ async fn daemon_cmd(paths: Paths, socket: Option<PathBuf>, args: DaemonArgs) -> 
         }
         DaemonAction::Status => match client::connect(&target).await {
             Ok(conn) => {
+                let protocol = conn.agreed.map_or(0, |a| a.version);
                 conn.close().await;
-                outln!("running on {}", paths.socket.display());
+                outln!(
+                    "running on {} (protocol {protocol})",
+                    paths.socket.display()
+                );
                 ctl::run(target, ctl::CtlCmd::List).await
             }
             Err(e) => {

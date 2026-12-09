@@ -6,30 +6,165 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use crate::proto::{self, ClientMsg, ServerMsg};
+use crate::proto::{self, Bootstrap, ClientMsg, Request, ServerMsg, Status};
 use crate::ready;
 use crate::transport::{self, Conn, Paths, Target};
 
-/// Connects and completes the Hello/Welcome handshake.
+/// Connects and opens a session: the bootstrap header, the request and
+/// Hello go out in one write, the daemon's header and Welcome come back.
 pub async fn connect(target: &Target) -> Result<Conn> {
     let mut conn = transport::connect(target).await?;
+    let mut opening = Bootstrap::OURS.encode().to_vec();
+    opening.push(Request::Session as u8);
+    conn.wr.write_all(&opening).await?;
     let hello = ClientMsg::Hello {
-        version: proto::VERSION,
         token: conn.token.clone(),
     };
     proto::write_msg(&mut conn.wr, &hello).await?;
+    let peer = Bootstrap::read(&mut conn.rd).await?;
+    let Some(agreed) = Bootstrap::OURS.agree(&peer) else {
+        bail!("{}", mismatch(target, &peer));
+    };
+    conn.agreed = Some(agreed);
     match proto::read_msg::<_, ServerMsg>(&mut conn.rd).await? {
-        Some(ServerMsg::Welcome { .. }) => Ok(conn),
-        // The daemon outlives upgrades of the binary that started it.
-        Some(ServerMsg::Error(e)) if e.starts_with("protocol ") => {
-            bail!("daemon refused: {e}; restart it with `owlterm daemon stop`")
-        }
+        Some(ServerMsg::Welcome) => Ok(conn),
         Some(ServerMsg::Error(e)) => bail!("daemon refused: {e}"),
         Some(other) => bail!("unexpected handshake reply: {other:?}"),
         None => bail!("daemon closed the connection during the handshake"),
     }
+}
+
+/// Why this owlterm and a daemon cannot talk, and what to update.
+fn mismatch(target: &Target, peer: &Bootstrap) -> String {
+    let ours = Bootstrap::OURS;
+    let (place, older) = match target {
+        Target::Unix(path) => (path.display().to_string(), peer.max < ours.min),
+        Target::Quic { addr, .. } => (addr.to_string(), peer.max < ours.min),
+    };
+    let advice = match (target, older) {
+        (Target::Quic { addr, .. }, true) => {
+            format!(
+                "update owlterm on {}; its sessions keep running meanwhile",
+                addr.ip()
+            )
+        }
+        (Target::Quic { .. }, false) => "update owlterm here".to_owned(),
+        (Target::Unix(_), true) => {
+            "it keeps its panes; a default socket would start a current daemon beside it".to_owned()
+        }
+        (Target::Unix(_), false) => "update this owlterm".to_owned(),
+    };
+    format!(
+        "protocol mismatch: this owlterm speaks {}, the daemon at {place} speaks {}; {advice}",
+        ours.range(),
+        peer.range()
+    )
+}
+
+/// Sends a control request to the daemon on a local socket and reads its
+/// header and status.
+async fn control(socket: &Path, request: Request) -> Result<(Bootstrap, Status)> {
+    let mut conn = transport::connect(&Target::Unix(socket.to_path_buf())).await?;
+    let mut opening = Bootstrap::OURS.encode().to_vec();
+    opening.push(request as u8);
+    conn.wr.write_all(&opening).await?;
+    let peer = Bootstrap::read(&mut conn.rd).await?;
+    let status = Status::read(&mut conn.rd).await?;
+    Ok((peer, status))
+}
+
+/// Starts a daemon on the local socket unless one answers, and replaces
+/// one older than this build if it has neither panes nor windows: there
+/// is nothing to lose, and the new one speaks the newest protocol.
+/// Returns notices about older daemons that still run panes elsewhere.
+pub async fn start_daemon(
+    paths: &Paths,
+    socket: Option<&Path>,
+    flags: &[std::ffi::OsString],
+) -> Result<Vec<String>> {
+    spawn_daemon(paths, socket, flags).await?;
+    if let Ok((peer, status)) = control(&paths.socket, Request::Status).await
+        && peer.max < proto::PROTOCOL
+        && status.is_idle()
+    {
+        retire(&paths.socket).await;
+        spawn_daemon(paths, socket, flags).await?;
+    }
+    let default = transport::runtime_dir().join(transport::socket_name());
+    if paths.socket != default {
+        return Ok(Vec::new());
+    }
+    Ok(older_daemons(&transport::runtime_dir()).await)
+}
+
+/// Asks an idle daemon to exit and waits until its socket is gone.
+async fn retire(socket: &Path) -> bool {
+    match control(socket, Request::ShutdownIfIdle).await {
+        Ok((_, status)) if status.is_idle() => {}
+        _ => return false,
+    }
+    for _ in 0..100 {
+        if tokio::net::UnixStream::connect(socket).await.is_err() {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    false
+}
+
+/// Daemons of older protocol epochs in `dir`: idle ones are ended, busy
+/// ones are reported, as their panes are not in this daemon.
+async fn older_daemons(dir: &Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut notices = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let epoch = match name.as_str() {
+            // Before the protocol handshake.
+            "owlterm.sock" => Some(0),
+            _ => name
+                .strip_prefix("owlterm-p")
+                .and_then(|n| n.strip_suffix(".sock"))
+                .and_then(|n| n.parse::<u16>().ok()),
+        };
+        let Some(epoch) = epoch.filter(|&e| e < proto::MIN_PROTOCOL) else {
+            continue;
+        };
+        let socket = entry.path();
+        let Ok(stream) = tokio::net::UnixStream::connect(&socket).await else {
+            continue;
+        };
+        let pid = stream
+            .peer_cred()
+            .ok()
+            .and_then(|c| c.pid())
+            .map_or_else(|| "?".to_owned(), |p| p.to_string());
+        drop(stream);
+        if epoch == 0 {
+            notices.push(format!(
+                "an owlterm daemon from before protocol {} still runs (pid {pid}); its panes are not in this window",
+                proto::MIN_PROTOCOL
+            ));
+            continue;
+        }
+        match control(&socket, Request::Status).await {
+            Ok((_, status)) if status.is_idle() => {
+                retire(&socket).await;
+            }
+            Ok((peer, status)) => notices.push(format!(
+                "an older owlterm daemon (protocol {}, pid {pid}) still runs {} pane{}; they are not in this window",
+                peer.range(),
+                status.panes,
+                if status.panes == 1 { "" } else { "s" }
+            )),
+            Err(_) => {}
+        }
+    }
+    notices
 }
 
 /// Starts `owlterm daemon run` detached from this process and waits until

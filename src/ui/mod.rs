@@ -47,7 +47,7 @@ use smithay_client_toolkit::{delegate_registry, registry_handlers};
 use tokio::sync::mpsc;
 
 use crate::proto::{
-    self, ClientMsg, Direction, KeyAction, Layout, PaneId, Screen, ServerMsg, SplitDir,
+    self, Bootstrap, ClientMsg, Direction, KeyAction, Layout, PaneId, Screen, ServerMsg, SplitDir,
 };
 use crate::transport::{Conn, Paths, Target};
 use crate::{UiArgs, client};
@@ -73,9 +73,11 @@ pub fn run(paths: Paths, args: UiArgs) -> Result<()> {
     // A command or a directory gets a window of its own, as launchers and
     // file managers expect: a private daemon that ends with it.
     let standalone = !command.is_empty() || args.dir.is_some();
+    // Older daemons still running panes beside the one this window uses.
+    let mut notices = Vec::new();
     let paths = if !standalone {
         if matches!(args.conn.target(&paths), Target::Unix(_)) && !args.no_spawn {
-            rt.block_on(client::spawn_daemon(&paths, Some(&paths.socket), &[]))?;
+            notices = rt.block_on(client::start_daemon(&paths, Some(&paths.socket), &[]))?;
         }
         paths
     } else {
@@ -95,6 +97,9 @@ pub fn run(paths: Paths, args: UiArgs) -> Result<()> {
         rt.block_on(client::spawn_daemon(&paths, Some(&paths.socket), &flags))?;
         paths
     };
+    for notice in &notices {
+        eprintln!("owlterm: {notice}");
+    }
     let target = args.conn.target(&paths);
     let conn = rt.block_on(client::connect(&target))?;
 
@@ -318,6 +323,19 @@ impl App {
             }
             ServerMsg::Error(e) => eprintln!("owlterm: daemon: {e}"),
             ServerMsg::Clipboard(text) => return self.copy(text),
+            ServerMsg::Rehandshake(theirs) => {
+                self.send(ClientMsg::Rehandshake(Bootstrap::OURS.into()));
+                let theirs = Bootstrap::from(theirs);
+                if Bootstrap::OURS.agree(&theirs).is_none() {
+                    eprintln!(
+                        "owlterm: the daemon moved to protocol {}, this window speaks {}",
+                        theirs.range(),
+                        Bootstrap::OURS.range()
+                    );
+                    self.exit = true;
+                }
+                return;
+            }
             _ => return,
         }
         self.update_title();

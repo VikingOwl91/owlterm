@@ -22,6 +22,13 @@ pub fn install_crypto_provider() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 }
 
+/// The default daemon socket's name. It carries the protocol epoch, so a
+/// daemon that newer clients cannot talk to keeps its own socket and its
+/// panes, and a new one starts beside it.
+pub fn socket_name() -> String {
+    format!("owlterm-p{}.sock", crate::proto::MIN_PROTOCOL)
+}
+
 /// `$XDG_RUNTIME_DIR/owlterm`, falling back to `/tmp/owlterm-$UID`.
 pub fn runtime_dir() -> PathBuf {
     match std::env::var_os("XDG_RUNTIME_DIR") {
@@ -41,7 +48,7 @@ impl Paths {
     /// Everything lives next to the socket, so one `--socket` override moves
     /// the whole daemon instance.
     pub fn new(socket: Option<PathBuf>) -> Self {
-        let socket = socket.unwrap_or_else(|| runtime_dir().join("owlterm.sock"));
+        let socket = socket.unwrap_or_else(|| runtime_dir().join(socket_name()));
         let dir = socket.parent().map(Path::to_path_buf).unwrap_or_default();
         Self {
             cert: dir.join("quic-cert.der"),
@@ -103,6 +110,8 @@ pub struct Conn {
     /// drain on shutdown so the last frames are not lost.
     pub token: Option<String>,
     pub quic: Option<(quinn::Endpoint, quinn::Connection)>,
+    /// The protocol of the session, once the handshake is done.
+    pub agreed: Option<crate::proto::Agreed>,
 }
 
 impl Conn {
@@ -139,6 +148,7 @@ pub async fn connect(target: &Target) -> Result<Conn> {
                 wr: Box::new(wr),
                 token: None,
                 quic: None,
+                agreed: None,
             })
         }
         Target::Quic {
@@ -181,14 +191,15 @@ pub async fn connect(target: &Target) -> Result<Conn> {
                 .connect(*addr, SERVER_NAME)?
                 .await
                 .with_context(|| format!("QUIC handshake with {addr}"))?;
-            // The server's accept_bi only fires once we write, and Hello is
-            // always the first frame, so opening here is enough.
+            // The server's accept_bi only fires once we write, and the
+            // bootstrap header always goes first, so opening here is enough.
             let (send, recv) = conn.open_bi().await?;
             Ok(Conn {
                 rd: Box::new(recv),
                 wr: Box::new(send),
                 token: Some(token),
                 quic: Some((endpoint, conn)),
+                agreed: None,
             })
         }
     }
