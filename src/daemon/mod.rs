@@ -34,6 +34,8 @@ use pane::{Pane, SpawnOpts};
 /// Lines scrolled per wheel step, or arrow keys sent for one to a
 /// full-screen program.
 const WHEEL_LINES: i32 = 3;
+/// The shortest time between two updates to a client.
+const FRAME_INTERVAL: Duration = Duration::from_millis(4);
 
 /// A client's pointer button held down: its events stay with the pane and
 /// the receiver (program or owlterm) chosen at the press.
@@ -724,6 +726,7 @@ async fn writer(
     let mut attached = false;
     let mut sent_layout: Option<Layout> = None;
     let mut sent_gen: HashMap<PaneId, u64> = HashMap::new();
+    let mut last_sent: Option<tokio::time::Instant> = None;
     loop {
         tokio::select! {
             out = rx.recv() => match out {
@@ -742,9 +745,14 @@ async fn writer(
             }
             res = changed.changed(), if attached => {
                 res?;
-                // Coalesce bursts of output into one frame.
-                tokio::time::sleep(Duration::from_millis(4)).await;
+                // A change after a quiet spell, like a key or a click, goes
+                // out at once; a burst of output is coalesced into one
+                // frame per FRAME_INTERVAL.
+                if let Some(at) = last_sent {
+                    tokio::time::sleep_until(at + FRAME_INTERVAL).await;
+                }
                 changed.borrow_and_update();
+                last_sent = Some(tokio::time::Instant::now());
             }
         }
 
