@@ -1,0 +1,5 @@
+[env]
+# aws-lc seeds its RNG from CPU jitter by default, which costs ~31 ms on the
+# first random number of every process (daemon start and each QUIC ctl
+# call). Without it aws-lc seeds from getrandom(2), like ring and BoringSSL.
+AWS_LC_SYS_NO_JITTER_ENTROPY = "1"
