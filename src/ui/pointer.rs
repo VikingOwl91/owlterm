@@ -49,8 +49,11 @@ impl App {
     fn cell_at(&self, (x, y): (f64, f64)) -> Option<Cell> {
         let layout = self.layout.as_ref()?;
         let (cw, ch) = (f64::from(self.glyphs.cell_w), f64::from(self.glyphs.cell_h));
-        let gx = (x - f64::from(PAD)) / cw;
-        let gy = (y - f64::from(PAD)) / ch;
+        // Surface coordinates are logical pixels, cells buffer pixels.
+        let scale = self.scaling.factor;
+        let pad = f64::from(self.glyphs.px(PAD));
+        let gx = (x * scale - pad) / cw;
+        let gy = (y * scale - pad) / ch;
         let rect = match self.pointer.held {
             Some((_, pane)) => layout.panes.iter().find(|r| r.id == pane)?,
             None => layout.panes.iter().find(|r| {
@@ -150,7 +153,7 @@ impl App {
             self.pointer.scroll += if vertical.value120 != 0 {
                 f64::from(vertical.value120) / 120.0
             } else {
-                vertical.absolute / f64::from(self.glyphs.cell_h)
+                vertical.absolute * self.scaling.factor / f64::from(self.glyphs.cell_h)
             };
             let whole = self.pointer.scroll.trunc();
             self.pointer.scroll -= whole;

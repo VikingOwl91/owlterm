@@ -12,6 +12,7 @@ use swash::{CacheKey, FontRef};
 
 use crate::proto::{FLAG_BOLD, FLAG_ITALIC, FLAG_UNDERLINE, Layout, PaneId, Screen};
 
+/// Space around the grid, in logical pixels.
 pub const PAD: u32 = 4;
 const WINDOW_BG: u32 = 0x101010;
 const ACCENT: u32 = 0x5f87d7;
@@ -97,7 +98,9 @@ pub struct Glyphs {
     styles: [Style; 4],
     fallbacks: Vec<Fallback>,
     scaler: ScaleContext,
+    /// Font size in buffer pixels: the configured size times the scale.
     size: f32,
+    scale: f32,
     pub cell_w: u32,
     pub cell_h: u32,
     ascent: i32,
@@ -189,29 +192,50 @@ impl Glyphs {
             };
         }
 
-        let font = faces[0].font();
-        let m = font.metrics(&[]).scale(size);
+        let mut glyphs = Self {
+            faces,
+            styles,
+            fallbacks,
+            scaler: ScaleContext::new(),
+            size: 0.0,
+            scale: 0.0,
+            cell_w: 0,
+            cell_h: 0,
+            ascent: 0,
+            cache: HashMap::new(),
+        };
+        glyphs.set_scale(size, 1.0)?;
+        Ok(glyphs)
+    }
+
+    /// Sets the font size for an output scale: glyphs are rasterised at
+    /// `size * scale` pixels, so they stay sharp on HiDPI screens.
+    pub fn set_scale(&mut self, size: f32, scale: f32) -> Result<()> {
+        let px = size * scale;
+        let font = self.faces[0].font();
+        let m = font.metrics(&[]).scale(px);
         let advance = font
             .glyph_metrics(&[])
-            .scale(size)
+            .scale(px)
             .advance_width(font.charmap().map('M'));
         // swash reports descent as a positive distance below the baseline.
         let cell_w = advance.ceil() as u32;
         let cell_h = (m.ascent + m.descent + m.leading).ceil() as u32;
         if cell_w == 0 || cell_h == 0 {
-            bail!("font size {size} gives an empty cell");
+            bail!("font size {px} gives an empty cell");
         }
-        Ok(Self {
-            ascent: m.ascent.round() as i32,
-            faces,
-            styles,
-            fallbacks,
-            scaler: ScaleContext::new(),
-            size,
-            cell_w,
-            cell_h,
-            cache: HashMap::new(),
-        })
+        self.size = px;
+        self.scale = scale;
+        self.cell_w = cell_w;
+        self.cell_h = cell_h;
+        self.ascent = m.ascent.round() as i32;
+        self.cache.clear();
+        Ok(())
+    }
+
+    /// `n` logical pixels in buffer pixels, at least one.
+    pub fn px(&self, n: u32) -> u32 {
+        ((n as f32 * self.scale).round() as u32).max(1)
     }
 
     fn glyph(&mut self, ch: char, style: u8) -> Option<&Image> {
@@ -412,18 +436,20 @@ pub fn draw(
     frame.px.fill(WINDOW_BG);
     let Some(layout) = layout else { return };
     let (cw, ch) = (glyphs.cell_w, glyphs.cell_h);
+    let pad = glyphs.px(PAD);
+    let (border, line) = (glyphs.px(2), glyphs.px(1));
     for rect in &layout.panes {
         let focused = layout.focused == Some(rect.id);
-        let (x0, y0) = (PAD + rect.x as u32 * cw, PAD + rect.y as u32 * ch);
+        let (x0, y0) = (pad + rect.x as u32 * cw, pad + rect.y as u32 * ch);
         let (w, h) = (rect.cols as u32 * cw, rect.rows as u32 * ch);
         if layout.panes.len() > 1 {
             let color = if focused { ACCENT } else { INACTIVE_BORDER };
             frame.outline(
-                x0.saturating_sub(2),
-                y0.saturating_sub(2),
-                w + 4,
-                h + 4,
-                2,
+                x0.saturating_sub(border),
+                y0.saturating_sub(border),
+                w + 2 * border,
+                h + 2 * border,
+                border,
                 color,
             );
         }
@@ -468,7 +494,7 @@ pub fn draw(
                     }
                 }
                 if cell.flags & FLAG_UNDERLINE != 0 {
-                    frame.fill(cx, cy + ch - 2, cw, 1, fg);
+                    frame.fill(cx, cy + ch - 2 * line, cw, line, fg);
                 }
             }
         }
@@ -477,15 +503,23 @@ pub fn draw(
             && (c as u32) < cols
             && (r as u32) < rows
         {
-            frame.outline(x0 + c as u32 * cw, y0 + r as u32 * ch, cw, ch, 1, 0x808080);
+            frame.outline(
+                x0 + c as u32 * cw,
+                y0 + r as u32 * ch,
+                cw,
+                ch,
+                line,
+                0x808080,
+            );
         }
     }
 }
 
-/// Grid size in cells that fits a window of `width x height` pixels.
+/// Grid size in cells that fits a buffer of `width x height` pixels.
 pub fn grid_size(glyphs: &Glyphs, width: u32, height: u32) -> (u16, u16) {
-    let cols = width.saturating_sub(2 * PAD) / glyphs.cell_w;
-    let rows = height.saturating_sub(2 * PAD) / glyphs.cell_h;
+    let pad = glyphs.px(PAD);
+    let cols = width.saturating_sub(2 * pad) / glyphs.cell_w;
+    let rows = height.saturating_sub(2 * pad) / glyphs.cell_h;
     (cols.max(2) as u16, rows.max(2) as u16)
 }
 

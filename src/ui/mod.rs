@@ -9,6 +9,7 @@ mod clipboard;
 mod keyboard;
 mod pointer;
 mod render;
+mod scale;
 
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -135,6 +136,7 @@ pub fn run(paths: Paths, args: UiArgs) -> Result<()> {
     window.set_title(args.title.as_deref().unwrap_or("owlterm"));
     window.set_app_id(&args.app_id);
     window.set_min_size(Some((200, 120)));
+    let scaling = scale::Scaling::new(&globals, &qh, window.wl_surface());
     window.commit();
 
     let glyphs = Glyphs::load(args.font_size)?;
@@ -159,6 +161,8 @@ pub fn run(paths: Paths, args: UiArgs) -> Result<()> {
         cursor_shape_device: None,
         swallowed_keys: Vec::new(),
         glyphs,
+        font_size: args.font_size,
+        scaling,
         width: 800,
         height: 600,
         configured: false,
@@ -252,6 +256,10 @@ struct App {
     /// inside a compose sequence): their release is swallowed too.
     swallowed_keys: Vec<u32>,
     glyphs: Glyphs,
+    /// Configured font size, in logical pixels.
+    font_size: f32,
+    scaling: scale::Scaling,
+    /// Window size in logical pixels; the buffer is this times the scale.
     width: u32,
     height: u32,
     configured: bool,
@@ -325,7 +333,7 @@ impl App {
     }
 
     fn draw(&mut self) {
-        let (width, height) = (self.width, self.height);
+        let (width, height) = self.scaling.buffer_size(self.width, self.height);
         self.pixels.resize((width * height) as usize, 0);
         let mut frame = Frame {
             px: &mut self.pixels,
@@ -367,6 +375,7 @@ impl App {
             *dst = src.to_le_bytes();
         }
         let surface = self.window.wl_surface();
+        self.scaling.present(surface, self.width, self.height);
         surface.damage_buffer(0, 0, width as i32, height as i32);
         surface.frame(&self.qh, FrameCallbackData(surface.clone()));
         if buffer.attach_to(surface).is_err() {
@@ -438,8 +447,12 @@ impl CompositorHandler for App {
         _: &Connection,
         _: &QueueHandle<Self>,
         _: &wl_surface::WlSurface,
-        _: i32,
+        factor: i32,
     ) {
+        // With fractional scaling its events are the ones to follow.
+        if !self.scaling.fractional() {
+            self.set_scale(f64::from(factor));
+        }
     }
     fn transform_changed(
         &mut self,
@@ -498,7 +511,35 @@ impl WindowHandler for App {
     ) {
         self.width = configure.new_size.0.map_or(self.width, |v| v.get());
         self.height = configure.new_size.1.map_or(self.height, |v| v.get());
-        let grid = render::grid_size(&self.glyphs, self.width, self.height);
+        self.update_grid();
+        self.configured = true;
+        // A configure must be answered with a new buffer even if a frame is pending.
+        self.frame_pending = false;
+        self.request_redraw();
+    }
+}
+
+impl App {
+    /// Follows a new output scale: glyphs at the new size, and the grid
+    /// that fits now.
+    fn set_scale(&mut self, factor: f64) {
+        if factor <= 0.0 || factor == self.scaling.factor {
+            return;
+        }
+        if let Err(e) = self.glyphs.set_scale(self.font_size, factor as f32) {
+            return eprintln!("owlterm: scale {factor}: {e:#}");
+        }
+        self.scaling.factor = factor;
+        if self.configured {
+            self.update_grid();
+            self.request_redraw();
+        }
+    }
+
+    /// Tells the daemon the grid size for the current window and scale.
+    fn update_grid(&mut self) {
+        let (width, height) = self.scaling.buffer_size(self.width, self.height);
+        let grid = render::grid_size(&self.glyphs, width, height);
         if !self.attached {
             self.send(ClientMsg::Attach {
                 cols: grid.0,
@@ -512,10 +553,6 @@ impl WindowHandler for App {
             });
         }
         self.grid = grid;
-        self.configured = true;
-        // A configure must be answered with a new buffer even if a frame is pending.
-        self.frame_pending = false;
-        self.request_redraw();
     }
 }
 

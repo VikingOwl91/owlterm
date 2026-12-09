@@ -123,6 +123,9 @@ match and `n`/`N` go on from there. Ctrl+U clears the query, Ctrl+W
 deletes a word. The daemon searches, so remote clients only get the
 screen.
 
+On HiDPI outputs the window renders at the output's scale, fractional
+scales included (`wp_fractional_scale_v1`), so text stays sharp.
+
 Drag with the left button to select, double-click for a word, triple-click
 for a line, hold Ctrl for a block. Typing drops the selection. Programs
 that ask for the mouse (xterm modes 1000, 1002, 1003 with the default,
@@ -153,7 +156,7 @@ end
   by all clients.
 - New output moving a focused search match drops the focus (the other
   matches stay highlighted).
-- No primary selection (middle-click paste) or HiDPI scaling.
+- No primary selection (middle-click paste).
 - Fonts come from fontconfig: the `monospace` font with its bold and
   italic faces, and fontconfig's fallback order for missing glyphs. Styles
   the family lacks are synthesized, as are all styles with `OWLTERM_FONT`.
