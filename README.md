@@ -189,9 +189,13 @@ defaults. What works:
 | `colors.foreground`, `colors.background` | `"#rrggbb"`; a set background also fills the padding and the gaps between panes (`#101010` otherwise) |
 | `colors.normal.*`, `colors.bright.*` | the 16 ANSI colours, `black` to `white` |
 | `scrollback.lines` | history per pane, up to 100000 |
+| `cursor.style` | `"block"`, `"beam"` or `"underline"`, unless a program asks for another (DECSCUSR, `CSI Ps SP q`) |
+| `cursor.blink` | blink, unless a program says otherwise; it stops 5 seconds after the last key or output |
 
-`cursor.style` and `cursor.blink` are accepted but do nothing yet;
-setting one prints a warning. An unknown key or a wrong type
+A pane without the focus, or a window without the keyboard, shows the
+cursor as a hollow block.
+
+An unknown key or a wrong type
 prints the error with its line, a value out of range names the key; either
 way the window opens with the defaults and shows the error in a line
 across its top, with the full message on stderr. A click on that line or

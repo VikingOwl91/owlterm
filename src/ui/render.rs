@@ -13,7 +13,9 @@ use swash::{CacheKey, FontRef};
 use crate::palette::Palette;
 #[cfg(test)]
 use crate::proto::PaneRect;
-use crate::proto::{FLAG_BOLD, FLAG_ITALIC, Layout, PaneId, Screen, Underline};
+use crate::proto::{
+    CursorShape, FLAG_BOLD, FLAG_ITALIC, FLAG_WIDE, Layout, PaneId, Screen, Underline,
+};
 
 /// Space around the grid, in logical pixels, unless configured.
 pub const PADDING: u32 = 4;
@@ -421,6 +423,17 @@ pub struct Look {
     /// Of the window background and default cell backgrounds; text,
     /// cursor and coloured backgrounds stay opaque.
     pub alpha: u8,
+    /// Unless the program chose one.
+    pub cursor: CursorShape,
+}
+
+/// What changes the cursor without changing a screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CursorState {
+    /// Off while blinking.
+    pub visible: bool,
+    /// The window has the keyboard: else every cursor is hollow.
+    pub focused: bool,
 }
 
 /// What is on the canvas, to redraw only what changes.
@@ -430,6 +443,7 @@ struct Drawn {
     look: Look,
     cell: (u32, u32),
     banner: Option<String>,
+    cursor: CursorState,
 }
 
 /// The window's pixels (0xRRGGBB) and what they show.
@@ -467,6 +481,7 @@ impl Canvas {
         layout: Option<&Layout>,
         screens: &HashMap<PaneId, Screen>,
         banner: Option<&str>,
+        cursor: CursorState,
     ) -> Vec<Rect> {
         let Look {
             pad,
@@ -493,6 +508,7 @@ impl Canvas {
             self.px.fill(background);
             damage.push(self.full());
         }
+        let cursor_changed = previous.as_ref().is_some_and(|d| d.cursor != cursor);
         // The banner has its own line: the panes start below it.
         let top = banner.map_or(0, |_| banner_height(glyphs));
         let mut frame = Frame {
@@ -537,12 +553,15 @@ impl Canvas {
                 y0,
                 cols: screen.cols.min(rect.cols) as u32,
                 rows: screen.rows.min(rect.rows) as u32,
-                focused,
+                active: focused && cursor.focused,
+                cursor_visible: cursor.visible,
+                shape: look.cursor,
             };
+            let cursor_row = |r: u32| screen.cursor.is_some_and(|k| u32::from(k.row) == r);
             // A changed row also changes what its glyphs overhang into
             // the rows next to it.
             let changed: Vec<bool> = (0..pane.rows)
-                .map(|r| row_changed(old, screen, r as u16))
+                .map(|r| row_changed(old, screen, r as u16) || (cursor_changed && cursor_row(r)))
                 .collect();
             for r in 0..pane.rows {
                 let near = r.saturating_sub(1) as usize..=(r as usize + 1).min(changed.len() - 1);
@@ -585,6 +604,7 @@ impl Canvas {
             look: *look,
             cell,
             banner: banner.map(str::to_owned),
+            cursor,
         });
         if everything {
             damage.truncate(1);
@@ -687,7 +707,12 @@ struct Pane<'a> {
     y0: u32,
     cols: u32,
     rows: u32,
-    focused: bool,
+    /// The pane and the window have the focus: the cursor is solid.
+    active: bool,
+    /// Off while blinking.
+    cursor_visible: bool,
+    /// Unless the program chose one.
+    shape: CursorShape,
 }
 
 impl Pane<'_> {
@@ -715,7 +740,7 @@ impl Pane<'_> {
         for row in r.saturating_sub(1)..(r + 2).min(self.rows) {
             self.draw_text(frame, glyphs, row, line);
         }
-        if !self.focused
+        if !self.active
             && let Some(cursor) = self.screen.cursor
             && (cursor.col as u32) < self.cols
             && cursor.row as u32 == r
@@ -737,13 +762,22 @@ impl Pane<'_> {
         for c in 0..self.cols {
             let (cell, (fg, bg)) = self.cell(r, c);
             let (cx, cy) = (self.x0 + c * cw, self.y0 + r * ch);
-            let cursor_here = self.focused
-                && self
-                    .screen
-                    .cursor
-                    .is_some_and(|k| (k.col, k.row) == (c as u16, r as u16));
-            let fg = if cursor_here {
-                frame.fill(cx, cy, cw, ch, self.screen.cursor_color.unwrap_or(fg));
+            let shape = self
+                .screen
+                .cursor
+                .filter(|k| (k.col, k.row) == (c as u16, r as u16))
+                .filter(|_| self.active && self.cursor_visible)
+                .map(|k| k.shape.unwrap_or(self.shape));
+            let color = self.screen.cursor_color.unwrap_or(fg);
+            // A cursor on a wide character covers both its cells.
+            let width = if cell.flags & FLAG_WIDE != 0 {
+                2 * cw
+            } else {
+                cw
+            };
+            let bar = glyphs.px(2);
+            let fg = if shape == Some(CursorShape::Block) {
+                frame.fill(cx, cy, width, ch, color);
                 bg
             } else {
                 fg
@@ -766,6 +800,11 @@ impl Pane<'_> {
             }
             if cell.underline() != Underline::None {
                 frame.fill(cx, cy + ch - 2 * line, cw, line, fg);
+            }
+            match shape {
+                Some(CursorShape::Beam) => frame.fill(cx, cy, bar, ch, color),
+                Some(CursorShape::Underline) => frame.fill(cx, cy + ch - bar, width, bar, color),
+                Some(CursorShape::Block) | None => {}
             }
         }
     }
@@ -896,6 +935,11 @@ mod tests {
     use super::*;
     use crate::proto::{self, Cell, Color};
 
+    const ON: CursorState = CursorState {
+        visible: true,
+        focused: true,
+    };
+
     fn screen(pane: PaneId, lines: &[&str], cursor: (u16, u16)) -> Screen {
         let (cols, rows) = (12u16, lines.len() as u16);
         let mut cells = Vec::new();
@@ -990,14 +1034,15 @@ mod tests {
             window_bg: WINDOW_BG,
             palette: Palette::default(),
             alpha: 255,
+            cursor: CursorShape::Block,
         };
         let mut partial = Canvas::default();
         partial.resize(w, h);
-        partial.draw(&mut glyphs, &look, Some(&layout), &before, None);
-        let damage = partial.draw(&mut glyphs, &look, Some(&layout), &after, None);
+        partial.draw(&mut glyphs, &look, Some(&layout), &before, None, ON);
+        let damage = partial.draw(&mut glyphs, &look, Some(&layout), &after, None, ON);
         let mut full = Canvas::default();
         full.resize(w, h);
-        full.draw(&mut glyphs, &look, Some(&layout), &after, None);
+        full.draw(&mut glyphs, &look, Some(&layout), &after, None, ON);
         assert!(partial.px == full.px, "partial redraw differs");
         // Rows 0-3 of pane 1 only: 1 and 3 changed, 0 and 2 are next to them.
         assert_eq!(damage.len(), 4);
@@ -1005,19 +1050,19 @@ mod tests {
         // Nothing changed: nothing drawn.
         assert!(
             partial
-                .draw(&mut glyphs, &look, Some(&layout), &after, None)
+                .draw(&mut glyphs, &look, Some(&layout), &after, None, ON)
                 .is_empty()
         );
         // A banner covers the top and leaves nothing behind once dismissed.
         let banner = Some("config.toml line 3: unknown field `famliy`");
-        partial.draw(&mut glyphs, &look, Some(&layout), &after, banner);
+        partial.draw(&mut glyphs, &look, Some(&layout), &after, banner, ON);
         let band = banner_rect(&glyphs, w);
         let top = (band.h - 1) as usize * w as usize;
         let banner_px = OPAQUE | BANNER_BG;
         assert!(partial.px[..w as usize].iter().all(|&p| p == banner_px));
         assert!(partial.px[top..top + w as usize].contains(&banner_px));
         assert!(partial.px[..top].iter().any(|&p| p != banner_px));
-        partial.draw(&mut glyphs, &look, Some(&layout), &after, None);
+        partial.draw(&mut glyphs, &look, Some(&layout), &after, None, ON);
         assert!(partial.px == full.px, "the dismissed banner left a trace");
     }
 
@@ -1045,10 +1090,11 @@ mod tests {
             window_bg: WINDOW_BG,
             palette: Palette::default(),
             alpha: 0x80,
+            cursor: CursorShape::Block,
         };
         let mut canvas = Canvas::default();
         canvas.resize(200, 40);
-        canvas.draw(&mut glyphs, &look, Some(&layout), &screens, None);
+        canvas.draw(&mut glyphs, &look, Some(&layout), &screens, None, ON);
         let (cw, ch) = (glyphs.cell_w, glyphs.cell_h);
         let at = |col: u32, x: u32| canvas.px[((4 + ch / 2) * 200 + 4 + col * cw + x) as usize];
         let alpha = |p: u32| p >> 24;
@@ -1061,6 +1107,90 @@ mod tests {
             let a = p >> 24;
             [16, 8, 0].iter().all(|s| (p >> s) & 0xff <= a)
         }));
+    }
+
+    #[test]
+    fn cursor_shapes_and_blinking() {
+        let Ok(mut glyphs) = Glyphs::load(16.0, None) else {
+            return eprintln!("no font, skipped");
+        };
+        let layout = Layout {
+            cols: 12,
+            rows: 3,
+            focused: Some(1),
+            panes: vec![PaneRect {
+                id: 1,
+                x: 0,
+                y: 0,
+                cols: 12,
+                rows: 3,
+            }],
+        };
+        // The cursor on an empty cell with the default background.
+        let screens = HashMap::from([(1, screen(1, &["", "", ""], (2, 1)))]);
+        let look = |cursor| Look {
+            pad: 0,
+            window_bg: WINDOW_BG,
+            palette: Palette::default(),
+            alpha: 255,
+            cursor,
+        };
+        let (cw, ch) = (glyphs.cell_w, glyphs.cell_h);
+        let draw = |glyphs: &mut Glyphs, shape, state| {
+            let mut canvas = Canvas::default();
+            canvas.resize(12 * cw, 3 * ch);
+            canvas.draw(glyphs, &look(shape), Some(&layout), &screens, None, state);
+            canvas
+        };
+        let fg = OPAQUE | Palette::default().fg;
+        // At the cursor cell: its left edge, middle and bottom.
+        let probe = |c: &Canvas| {
+            let px = |x: u32, y: u32| c.px[((ch + y) * c.width + 2 * cw + x) as usize];
+            (
+                px(0, ch / 2) == fg,
+                px(cw / 2, ch / 2) == fg,
+                px(cw / 2, ch - 1) == fg,
+            )
+        };
+        assert_eq!(
+            probe(&draw(&mut glyphs, CursorShape::Block, ON)),
+            (true, true, true)
+        );
+        assert_eq!(
+            probe(&draw(&mut glyphs, CursorShape::Beam, ON)),
+            (true, false, false)
+        );
+        assert_eq!(
+            probe(&draw(&mut glyphs, CursorShape::Underline, ON)),
+            (false, false, true)
+        );
+        let off = CursorState {
+            visible: false,
+            ..ON
+        };
+        let hidden = draw(&mut glyphs, CursorShape::Block, off);
+        assert_eq!(probe(&hidden), (false, false, false));
+        // Unfocused: a hollow block, blinking or not.
+        let unfocused = CursorState {
+            visible: false,
+            focused: false,
+        };
+        let hollow = draw(&mut glyphs, CursorShape::Beam, unfocused);
+        let edge = hollow.px[((ch + ch / 2) * hollow.width + 2 * cw) as usize];
+        assert_eq!(edge, OPAQUE | 0x808080);
+        assert!(!probe(&hollow).1);
+        // A blink redraws the cursor's row alone, the same as a full draw.
+        let mut canvas = draw(&mut glyphs, CursorShape::Block, ON);
+        let damage = canvas.draw(
+            &mut glyphs,
+            &look(CursorShape::Block),
+            Some(&layout),
+            &screens,
+            None,
+            off,
+        );
+        assert_eq!(damage.len(), 3, "the cursor's row and its neighbours");
+        assert!(canvas.px == hidden.px);
     }
 
     #[test]

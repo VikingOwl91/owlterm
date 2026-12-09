@@ -45,7 +45,8 @@ white = "#ffffff"
 # Lines of history per pane, up to 100000.
 lines = 10000
 
-# Not supported yet:
-# [cursor]
-# style = "block"  # "block", "beam" or "underline"
-# blink = false
+[cursor]
+# Unless a program asks for another (DECSCUSR).
+style = "block"  # "block", "beam" or "underline"
+# Blinking stops 5 seconds after the last key or output.
+blink = false

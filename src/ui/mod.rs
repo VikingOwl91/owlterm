@@ -14,7 +14,7 @@ mod scale;
 
 use std::collections::HashMap;
 use std::ffi::OsString;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use smithay_client_toolkit::compositor::{
@@ -51,7 +51,8 @@ use tokio::sync::mpsc;
 
 use crate::palette::Palette;
 use crate::proto::{
-    self, Bootstrap, ClientMsg, Direction, KeyAction, Layout, PaneId, Screen, ServerMsg, SplitDir,
+    self, Bootstrap, ClientMsg, CursorShape, Direction, KeyAction, Layout, PaneId, Screen,
+    ServerMsg, SplitDir,
 };
 use crate::transport::{Conn, Paths, Target};
 use crate::{UiArgs, client};
@@ -63,6 +64,30 @@ pub const APP_ID: &str = "dev.owlterm.Owlterm";
 const FONT_SIZE: f32 = 16.0;
 /// How often to look whether the config file changed: a stat call.
 const CONFIG_POLL: Duration = Duration::from_secs(1);
+
+/// A blinking cursor's half period, and how long it blinks after the
+/// last key, output or focus.
+const BLINK_INTERVAL: Duration = Duration::from_millis(530);
+const BLINK_FOR: Duration = Duration::from_secs(5);
+
+struct Blink {
+    /// Shown, in the blink's on phase or when not blinking.
+    on: bool,
+    /// When it stops blinking.
+    until: Instant,
+    /// Its timer is in the event loop.
+    running: bool,
+}
+
+impl Default for Blink {
+    fn default() -> Blink {
+        Blink {
+            on: true,
+            until: Instant::now(),
+            running: false,
+        }
+    }
+}
 
 /// The background's alpha from `window.opacity`.
 fn alpha(config: &config::Config) -> u8 {
@@ -207,6 +232,10 @@ pub fn run(paths: Paths, args: UiArgs) -> Result<()> {
         window_bg: window_bg(config),
         palette: Palette::new(&config.term()),
         alpha: alpha(config),
+        cursor_shape: config.cursor_shape(),
+        cursor_blink: config.cursor.blink.unwrap_or(false),
+        focused: false,
+        blink: Blink::default(),
         opaque: None,
         compositor,
         config_stamp: loaded.stamp,
@@ -326,6 +355,12 @@ struct App {
     palette: Palette,
     /// `window.opacity` of the background, 0-255.
     alpha: u8,
+    /// The cursor unless a program chooses (DECSCUSR).
+    cursor_shape: CursorShape,
+    cursor_blink: bool,
+    /// The window has the keyboard.
+    focused: bool,
+    blink: Blink,
     /// The size the opaque region was last set for; None if unset.
     opaque: Option<(u32, u32)>,
     compositor: CompositorState,
@@ -378,6 +413,9 @@ impl App {
             ServerMsg::Screen(screen) => {
                 let pane = screen.pane;
                 self.screens.insert(pane, screen);
+                if self.layout.as_ref().and_then(|l| l.focused) == Some(pane) {
+                    self.restart_blink();
+                }
                 // The daemon's screen has the selection from the press; the
                 // drag goes on from there, maybe in scrolled text.
                 if self.pointer.drag_pane() == Some(pane) {
@@ -440,6 +478,11 @@ impl App {
             window_bg: self.window_bg,
             palette: self.palette,
             alpha: self.alpha,
+            cursor: self.cursor_shape,
+        };
+        let cursor = render::CursorState {
+            visible: self.blink.on,
+            focused: self.focused,
         };
         let damage = self.canvas.draw(
             &mut self.glyphs,
@@ -447,6 +490,7 @@ impl App {
             self.layout.as_ref(),
             &self.screens,
             banner.as_deref(),
+            cursor,
         );
 
         let complete = self
@@ -506,6 +550,7 @@ impl App {
     }
 
     fn on_key(&mut self, event: KeyEvent, action: KeyAction) {
+        self.restart_blink();
         let m = self.mods;
         let sym = event.keysym;
         if std::env::var_os("OWLTERM_DEBUG_KEYS").is_some() {
@@ -663,6 +708,50 @@ impl App {
         }
     }
 
+    /// Whether the focused pane's cursor blinks: as its program asked, or
+    /// as configured.
+    fn blinks(&self) -> bool {
+        let screen = self
+            .layout
+            .as_ref()
+            .and_then(|l| l.focused)
+            .and_then(|pane| self.screens.get(&pane));
+        self.focused
+            && screen
+                .and_then(|s| s.cursor)
+                .map_or(self.cursor_blink, |c| c.blink.unwrap_or(self.cursor_blink))
+    }
+
+    /// Shows the cursor and blinks it for a while from now: after typing,
+    /// output or getting the focus.
+    fn restart_blink(&mut self) {
+        self.blink.until = Instant::now() + BLINK_FOR;
+        if !self.blink.on {
+            self.blink.on = true;
+            self.request_redraw();
+        }
+        if self.blink.running || !self.blinks() {
+            return;
+        }
+        let timer = Timer::from_duration(BLINK_INTERVAL);
+        let inserted = self
+            .loop_handle
+            .insert_source(timer, |_, _, app| app.blink_tick());
+        self.blink.running = inserted.is_ok();
+    }
+
+    fn blink_tick(&mut self) -> TimeoutAction {
+        // Blinking stops after a while (WCAG 2.2.2), with the cursor shown.
+        let done = !self.blinks() || Instant::now() >= self.blink.until;
+        self.blink.on = done || !self.blink.on;
+        self.request_redraw();
+        if done {
+            self.blink.running = false;
+            return TimeoutAction::Drop;
+        }
+        TimeoutAction::ToDuration(BLINK_INTERVAL)
+    }
+
     /// Tells the compositor the window is opaque, unless it is not: then it
     /// draws what lies behind, and can blur it.
     fn update_opaque_region(&mut self) {
@@ -763,6 +852,9 @@ impl App {
         self.window_bg = window_bg(config);
         self.palette = Palette::new(&config.term());
         self.alpha = alpha(config);
+        self.cursor_shape = config.cursor_shape();
+        self.cursor_blink = config.cursor.blink.unwrap_or(false);
+        self.restart_blink();
         self.send(ClientMsg::Config(config.term()));
         self.canvas.invalidate();
         if self.configured {
@@ -879,6 +971,9 @@ impl KeyboardHandler for App {
         _: &[Keysym],
     ) {
         self.serial = serial;
+        self.focused = true;
+        self.restart_blink();
+        self.request_redraw();
     }
     fn leave(
         &mut self,
@@ -890,6 +985,8 @@ impl KeyboardHandler for App {
     ) {
         // Releases now go to another window.
         self.swallowed_keys.clear();
+        self.focused = false;
+        self.request_redraw();
     }
     fn press_key(
         &mut self,

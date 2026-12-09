@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 use serde::Deserialize;
 
-use crate::proto::TermConfig;
+use crate::proto::{CursorShape, TermConfig};
 
 #[derive(Deserialize, Debug, Default)]
 #[serde(deny_unknown_fields, default)]
@@ -83,7 +83,7 @@ pub struct Scrollback {
     pub lines: Option<u32>,
 }
 
-/// Reserved: not implemented yet.
+/// The cursor when no program chose one (DECSCUSR).
 #[derive(Deserialize, Debug, Default)]
 #[serde(deny_unknown_fields, default)]
 pub struct Cursor {
@@ -138,12 +138,7 @@ impl Config {
             }
         };
         match Config::parse(&text) {
-            Ok((config, warnings)) => {
-                for warning in &warnings {
-                    eprintln!("owlterm: {}: {warning}", path.display());
-                }
-                loaded.config = config;
-            }
+            Ok(config) => loaded.config = config,
             Err(problem) => {
                 eprintln!("owlterm: {}: {}", path.display(), problem.full);
                 eprintln!("owlterm: using the default settings");
@@ -153,9 +148,8 @@ impl Config {
         loaded
     }
 
-    /// Parses and checks a config, with warnings for settings that are
-    /// accepted but do nothing yet.
-    pub fn parse(text: &str) -> Result<(Config, Vec<String>), Problem> {
+    /// Parses and checks a config.
+    pub fn parse(text: &str) -> Result<Config, Problem> {
         let config: Config = toml::from_str(text).map_err(|e| {
             let at = e
                 .span()
@@ -189,16 +183,16 @@ impl Config {
         if let Some(lines) = config.scrollback.lines {
             check(lines <= 100_000, "scrollback.lines", "0 to 100000")?;
         }
-        let reserved = [
-            ("cursor.style", config.cursor.style.is_some()),
-            ("cursor.blink", config.cursor.blink.is_some()),
-        ];
-        let warnings = reserved
-            .iter()
-            .filter(|(_, set)| *set)
-            .map(|(key, _)| format!("{key} is not supported yet and has no effect"))
-            .collect();
-        Ok((config, warnings))
+        Ok(config)
+    }
+
+    /// The cursor shape unless a program chooses one.
+    pub fn cursor_shape(&self) -> CursorShape {
+        match self.cursor.style {
+            Some(CursorStyle::Block) | None => CursorShape::Block,
+            Some(CursorStyle::Beam) => CursorShape::Beam,
+            Some(CursorStyle::Underline) => CursorShape::Underline,
+        }
     }
 
     /// What the daemon applies.
@@ -256,16 +250,14 @@ mod tests {
 
     #[test]
     fn empty_is_the_defaults() {
-        let (config, warnings) = Config::parse("").unwrap();
-        assert!(warnings.is_empty());
+        let config = Config::parse("").unwrap();
         assert_eq!(config.term(), TermConfig::default());
         assert_eq!(config.font.size, None);
     }
 
     #[test]
     fn example_parses() {
-        let (config, warnings) = Config::parse(include_str!("../../config.example.toml")).unwrap();
-        assert!(warnings.is_empty(), "{warnings:?}");
+        let config = Config::parse(include_str!("../../config.example.toml")).unwrap();
         let term = config.term();
         assert_eq!(term.background, Some(0x1c1c1c));
         assert_eq!(term.ansi[1], Some(0xdd6666));
@@ -301,11 +293,10 @@ mod tests {
     }
 
     #[test]
-    fn reserved_keys_warn() {
-        let (_, warnings) =
-            Config::parse("[window]\nopacity = 0.9\n[cursor]\nstyle = \"beam\"\n").unwrap();
-        assert_eq!(warnings.len(), 1);
-        assert!(warnings[0].starts_with("cursor.style"));
+    fn cursor_settings_parse() {
+        let config = Config::parse("[cursor]\nstyle = \"beam\"\nblink = true\n").unwrap();
+        assert_eq!(config.cursor.style, Some(CursorStyle::Beam));
+        assert_eq!(config.cursor.blink, Some(true));
         let err = Config::parse("[cursor]\nstyle = \"bar\"\n").unwrap_err();
         assert!(err.line.contains("bar"), "{err:?}");
     }
