@@ -626,6 +626,9 @@ async fn handle(
                             }
                             return Ok(());
                         }
+                        // A press for the program: an entry left by a lost
+                        // release must not swallow this key's release.
+                        consumed.retain(|k| *k != input.key);
                     }
                     let bytes = keys::encode(&input, pane.key_modes());
                     if !bytes.is_empty() {
