@@ -70,8 +70,6 @@ struct Session {
     focused: PaneId,
     cols: u16,
     rows: u16,
-    /// Windows showing it.
-    windows: usize,
     /// A window has shown it: a new window starts a session of its own
     /// instead of taking this one.
     claimed: bool,
@@ -80,11 +78,23 @@ struct Session {
     detached: Option<u64>,
 }
 
+type WindowId = u64;
+
+/// A window and the session it shows, which `owlterm attach` typed in it
+/// can change.
+struct Shown {
+    session: SessionId,
+    cols: u16,
+    rows: u16,
+}
+
 struct Inner {
     panes: HashMap<PaneId, Arc<Pane>>,
     /// The session each pane is in.
     owner: HashMap<PaneId, SessionId>,
     sessions: BTreeMap<SessionId, Session>,
+    windows: HashMap<WindowId, Shown>,
+    next_window: WindowId,
     /// The session a window last used: where ctl commands go.
     active: Option<SessionId>,
     next_id: PaneId,
@@ -102,6 +112,8 @@ impl Inner {
             panes: HashMap::new(),
             owner: HashMap::new(),
             sessions: BTreeMap::new(),
+            windows: HashMap::new(),
+            next_window: 1,
             active: None,
             next_id: 1,
             next_session: 1,
@@ -111,19 +123,42 @@ impl Inner {
         }
     }
 
-    /// The session a connection acts on: the one it attached to, even
+    /// The session a connection acts on: the one its window shows, even
     /// when that has ended, so its input never reaches another window's
-    /// shells. A connection that did not attach (ctl) gets the session a
+    /// shells. A connection without a window (ctl) gets the session a
     /// window last used, or any.
-    fn resolve(&self, conn: Option<SessionId>) -> Result<SessionId> {
+    fn resolve(&self, conn: Option<WindowId>) -> Result<SessionId> {
         match conn {
-            Some(id) if self.sessions.contains_key(&id) => Ok(id),
-            Some(id) => bail!("session {id} has ended"),
+            Some(window) => {
+                let id = self.windows.get(&window).context("window gone")?.session;
+                if !self.sessions.contains_key(&id) {
+                    bail!("session {id} has ended");
+                }
+                Ok(id)
+            }
             None => self
                 .active
                 .filter(|id| self.sessions.contains_key(id))
                 .or_else(|| self.sessions.keys().next().copied())
                 .context("no session"),
+        }
+    }
+
+    fn shown_by(&self, session: SessionId) -> usize {
+        self.windows
+            .values()
+            .filter(|w| w.session == session)
+            .count()
+    }
+
+    /// Marks a session detached once no window shows it.
+    fn detach_if_unseen(&mut self, session: SessionId) {
+        if self.shown_by(session) > 0 {
+            return;
+        }
+        if let Some(s) = self.sessions.get_mut(&session) {
+            self.detaches += 1;
+            s.detached = Some(self.detaches);
         }
     }
 
@@ -152,31 +187,19 @@ pub struct Server {
     shell: String,
     cwd: Option<std::path::PathBuf>,
     standalone: bool,
-    /// Connections that attached a window.
-    windows: std::sync::atomic::AtomicUsize,
     token: String,
 }
 
-/// Counts an attached window while it lives; its session is detached when
-/// the last one goes, and a standalone daemon exits with it.
+/// A connection's window while it lives; its session is detached when the
+/// last window showing it goes, and a standalone daemon exits with it.
 struct WindowGuard {
     srv: Arc<Server>,
-    session: SessionId,
-}
-
-impl WindowGuard {
-    fn new(srv: Arc<Server>, session: SessionId) -> Self {
-        srv.windows.fetch_add(1, Ordering::Relaxed);
-        Self { srv, session }
-    }
+    window: WindowId,
 }
 
 impl Drop for WindowGuard {
     fn drop(&mut self) {
-        self.srv.detach(self.session);
-        if self.srv.windows.fetch_sub(1, Ordering::Relaxed) == 1 && self.srv.standalone {
-            let _ = self.srv.shutdown.send(true);
-        }
+        self.srv.close_window(self.window);
     }
 }
 
@@ -224,7 +247,6 @@ impl Server {
                 focused: pane,
                 cols,
                 rows,
-                windows: 0,
                 claimed: false,
                 detached: None,
             },
@@ -242,7 +264,7 @@ impl Server {
 
     /// A new window: it takes a session no window has shown yet (the one
     /// a daemon starts with), or starts one.
-    fn attach_new(&self, cols: u16, rows: u16) -> Result<SessionId> {
+    fn attach_new(&self, cols: u16, rows: u16) -> Result<WindowId> {
         let (cols, rows) = (cols.max(2), rows.max(2));
         let mut inner = self.inner.lock().unwrap();
         let fresh = inner
@@ -254,57 +276,68 @@ impl Server {
             Some(id) => id,
             None => self.new_session(&mut inner, cols, rows)?,
         };
-        self.show(&mut inner, session, cols, rows);
+        let window = self.show(&mut inner, session, cols, rows);
         drop(inner);
         self.bump_layout();
-        Ok(session)
+        Ok(window)
     }
 
     /// A window for a session that exists, detached or shown elsewhere.
-    fn join(&self, session: SessionId, cols: u16, rows: u16) -> Result<()> {
+    fn join(&self, session: SessionId, cols: u16, rows: u16) -> Result<WindowId> {
         let mut inner = self.inner.lock().unwrap();
         if !inner.sessions.contains_key(&session) {
             bail!("no session {session}");
         }
-        self.show(&mut inner, session, cols.max(2), rows.max(2));
+        let window = self.show(&mut inner, session, cols.max(2), rows.max(2));
         drop(inner);
         self.bump_layout();
-        Ok(())
+        Ok(window)
     }
 
-    fn show(&self, inner: &mut Inner, session: SessionId, cols: u16, rows: u16) {
+    fn show(&self, inner: &mut Inner, session: SessionId, cols: u16, rows: u16) -> WindowId {
+        let window = inner.next_window;
+        inner.next_window += 1;
+        inner.windows.insert(
+            window,
+            Shown {
+                session,
+                cols,
+                rows,
+            },
+        );
         let s = inner
             .sessions
             .get_mut(&session)
             .expect("checked by the caller");
-        s.windows += 1;
         s.claimed = true;
         s.detached = None;
         (s.cols, s.rows) = (cols, rows);
         inner.active = Some(session);
         self.relayout(inner, session);
+        window
     }
 
     /// A window went away. Its session keeps running, detached once no
     /// window shows it; it may have ended already.
-    fn detach(&self, session: SessionId) {
+    fn close_window(&self, window: WindowId) {
         let mut inner = self.inner.lock().unwrap();
-        let Inner {
-            sessions, detaches, ..
-        } = &mut *inner;
-        if let Some(s) = sessions.get_mut(&session) {
-            s.windows = s.windows.saturating_sub(1);
-            if s.windows == 0 {
-                *detaches += 1;
-                s.detached = Some(*detaches);
-            }
+        if let Some(shown) = inner.windows.remove(&window) {
+            inner.detach_if_unseen(shown.session);
+        }
+        let none = inner.windows.is_empty();
+        drop(inner);
+        if none && self.standalone {
+            let _ = self.shutdown.send(true);
         }
     }
 
     /// A window's input: ctl commands now go to its session.
-    fn touch(&self, conn: Option<SessionId>) {
-        if let Some(session) = conn {
-            self.inner.lock().unwrap().active = Some(session);
+    fn touch(&self, conn: Option<WindowId>) {
+        if let Some(window) = conn {
+            let mut inner = self.inner.lock().unwrap();
+            if let Some(shown) = inner.windows.get(&window) {
+                inner.active = Some(shown.session);
+            }
         }
     }
 
@@ -320,10 +353,11 @@ impl Server {
         }
     }
 
-    /// A session's layout; without panes once it has ended.
-    fn layout(&self, session: SessionId) -> Layout {
+    /// The layout a window shows; without panes once its session ended.
+    fn layout(&self, window: WindowId) -> Layout {
         let inner = self.inner.lock().unwrap();
-        match inner.sessions.get(&session) {
+        let session = inner.windows.get(&window).map(|w| w.session);
+        match session.and_then(|id| inner.sessions.get(&id)) {
             Some(s) => Layout {
                 cols: s.cols,
                 rows: s.rows,
@@ -339,18 +373,22 @@ impl Server {
         }
     }
 
-    fn resize(&self, conn: Option<SessionId>, cols: u16, rows: u16) -> Result<()> {
+    fn resize(&self, conn: Option<WindowId>, cols: u16, rows: u16) -> Result<()> {
+        let (cols, rows) = (cols.max(2), rows.max(2));
         let mut inner = self.inner.lock().unwrap();
+        if let Some(shown) = conn.and_then(|w| inner.windows.get_mut(&w)) {
+            (shown.cols, shown.rows) = (cols, rows);
+        }
         let session = inner.resolve(conn)?;
         let s = inner.sessions.get_mut(&session).expect("resolved");
-        (s.cols, s.rows) = (cols.max(2), rows.max(2));
+        (s.cols, s.rows) = (cols, rows);
         self.relayout(&mut inner, session);
         drop(inner);
         self.bump_layout();
         Ok(())
     }
 
-    fn split(&self, conn: Option<SessionId>, dir: proto::SplitDir) -> Result<()> {
+    fn split(&self, conn: Option<WindowId>, dir: proto::SplitDir) -> Result<()> {
         let mut inner = self.inner.lock().unwrap();
         let session = inner.resolve(conn)?;
         let s = &inner.sessions[&session];
@@ -405,7 +443,7 @@ impl Server {
         }
     }
 
-    fn focus(&self, conn: Option<SessionId>, dir: proto::Direction) {
+    fn focus(&self, conn: Option<WindowId>, dir: proto::Direction) {
         let mut inner = self.inner.lock().unwrap();
         let Ok(session) = inner.resolve(conn) else {
             return;
@@ -440,9 +478,10 @@ impl Server {
 
     /// Panes and attached windows, for control requests.
     fn status(&self) -> Status {
+        let inner = self.inner.lock().unwrap();
         Status {
-            panes: self.inner.lock().unwrap().panes.len() as u32,
-            windows: self.windows.load(Ordering::Relaxed) as u32,
+            panes: inner.panes.len() as u32,
+            windows: inner.windows.len() as u32,
         }
     }
 
@@ -597,7 +636,7 @@ impl Server {
 
     /// The selected text in a session, from its focused pane or else
     /// another of its panes.
-    fn selection_text(&self, conn: Option<SessionId>) -> Option<String> {
+    fn selection_text(&self, conn: Option<WindowId>) -> Option<String> {
         let inner = self.inner.lock().unwrap();
         let session = inner.resolve(conn).ok()?;
         inner
@@ -607,7 +646,7 @@ impl Server {
     }
 
     /// A pane by id, or the focused one of the connection's session.
-    fn pane(&self, conn: Option<SessionId>, id: Option<PaneId>) -> Result<Arc<Pane>> {
+    fn pane(&self, conn: Option<WindowId>, id: Option<PaneId>) -> Result<Arc<Pane>> {
         let inner = self.inner.lock().unwrap();
         let id = match id {
             Some(id) => id,
@@ -649,7 +688,7 @@ impl Server {
             .map(|(id, s)| SessionInfo {
                 id: *id,
                 panes: s.tree.rects(s.cols, s.rows).len() as u32,
-                windows: s.windows as u32,
+                windows: inner.shown_by(*id) as u32,
                 title: inner
                     .panes
                     .get(&s.focused)
@@ -722,7 +761,6 @@ pub async fn run(opts: DaemonOpts) -> Result<()> {
         shell: opts.shell,
         cwd: opts.cwd,
         standalone: opts.standalone,
-        windows: Default::default(),
         token,
     });
     // The terminal lives here, with or without a UI: start one shell now.
@@ -810,8 +848,8 @@ pub async fn run(opts: DaemonOpts) -> Result<()> {
 #[derive(Debug)]
 enum Out {
     Msg(ServerMsg),
-    /// The connection shows this session from now on.
-    Attach(SessionId),
+    /// The connection shows this window from now on.
+    Attach(WindowId),
 }
 
 async fn handle(
@@ -863,8 +901,8 @@ async fn handle(
     proto::write_msg(&mut wr, &ServerMsg::Welcome).await?;
 
     let mut window: Option<WindowGuard> = None;
-    // The session this connection shows, once it attached.
-    let mut session: Option<SessionId> = None;
+    // The window this connection shows, once it attached.
+    let mut shown: Option<WindowId> = None;
     let mut grab: Option<Grab> = None;
     // Keys whose press owlterm took, so their releases are dropped too.
     let mut consumed: Vec<Key> = Vec::new();
@@ -890,13 +928,16 @@ async fn handle(
                         );
                     }
                 }
-                ClientMsg::Attach { cols, rows } => match session {
+                ClientMsg::Attach { cols, rows } => match shown {
                     // Attached already: only the size is news.
-                    Some(_) => srv.resize(session, cols, rows)?,
+                    Some(_) => srv.resize(shown, cols, rows)?,
                     None => {
                         let id = srv.attach_new(cols, rows)?;
-                        window = Some(WindowGuard::new(srv.clone(), id));
-                        session = Some(id);
+                        window = Some(WindowGuard {
+                            srv: srv.clone(),
+                            window: id,
+                        });
+                        shown = Some(id);
                         tx.send(Out::Attach(id))?;
                     }
                 },
@@ -905,21 +946,24 @@ async fn handle(
                     cols,
                     rows,
                 } => {
-                    if let Some(shown) = session {
-                        bail!("this connection shows session {shown} already");
+                    if shown.is_some() {
+                        bail!("this connection shows a session already");
                     }
-                    srv.join(id, cols, rows)?;
-                    window = Some(WindowGuard::new(srv.clone(), id));
-                    session = Some(id);
+                    let id = srv.join(id, cols, rows)?;
+                    window = Some(WindowGuard {
+                        srv: srv.clone(),
+                        window: id,
+                    });
+                    shown = Some(id);
                     tx.send(Out::Attach(id))?;
                 }
                 ClientMsg::Sessions => reply(ServerMsg::Sessions(srv.sessions()))?,
-                ClientMsg::Resize { cols, rows } => srv.resize(session, cols, rows)?,
-                ClientMsg::Input { pane, data } => srv.pane(session, pane)?.write(data),
+                ClientMsg::Resize { cols, rows } => srv.resize(shown, cols, rows)?,
+                ClientMsg::Input { pane, data } => srv.pane(shown, pane)?.write(data),
                 ClientMsg::Key(input) => {
-                    let pane = srv.pane(session, None)?;
+                    let pane = srv.pane(shown, None)?;
                     if input.action == KeyAction::Press {
-                        srv.touch(session);
+                        srv.touch(shown);
                     }
                     // The release of a key owlterm took goes nowhere either.
                     if input.action == KeyAction::Release {
@@ -954,15 +998,15 @@ async fn handle(
                         pane.write(bytes);
                     }
                 }
-                ClientMsg::Split(dir) => srv.split(session, dir)?,
-                ClientMsg::Focus(dir) => srv.focus(session, dir),
+                ClientMsg::Split(dir) => srv.split(shown, dir)?,
+                ClientMsg::Focus(dir) => srv.focus(shown, dir),
                 ClientMsg::Close => {
-                    let pane = srv.pane(session, None)?;
+                    let pane = srv.pane(shown, None)?;
                     srv.remove_pane(pane.id);
                 }
                 ClientMsg::List => reply(ServerMsg::Panes(srv.list()))?,
                 ClientMsg::Dump { pane } => {
-                    let pane = srv.pane(session, pane)?;
+                    let pane = srv.pane(shown, pane)?;
                     reply(ServerMsg::Text {
                         pane: pane.id,
                         text: pane.text(),
@@ -970,8 +1014,8 @@ async fn handle(
                 }
                 ClientMsg::Ping => reply(ServerMsg::Pong)?,
                 ClientMsg::Paste(text) => {
-                    srv.touch(session);
-                    let pane = srv.pane(session, None)?;
+                    srv.touch(shown);
+                    let pane = srv.pane(shown, None)?;
                     if pane.paste(&text) {
                         srv.input_started(&pane);
                     } else {
@@ -980,7 +1024,7 @@ async fn handle(
                 }
                 ClientMsg::Mouse(input) => {
                     if input.action == MouseAction::Press {
-                        srv.touch(session);
+                        srv.touch(shown);
                     }
                     srv.mouse(input, &mut grab);
                 }
@@ -997,7 +1041,7 @@ async fn handle(
                 }
                 ClientMsg::Config(config) => srv.configure(config),
                 ClientMsg::Copy => {
-                    if let Some(text) = srv.selection_text(session) {
+                    if let Some(text) = srv.selection_text(shown) {
                         reply(ServerMsg::Clipboard(text))?;
                     }
                 }
@@ -1035,7 +1079,7 @@ async fn writer(
 ) -> Result<()> {
     let mut changed = srv.changed.subscribe();
     let mut clipboard = srv.clipboard.subscribe();
-    let mut attached: Option<SessionId> = None;
+    let mut attached: Option<WindowId> = None;
     let mut sent_layout: Option<Layout> = None;
     let mut sent_gen: HashMap<PaneId, u64> = HashMap::new();
     let mut last_sent: Option<tokio::time::Instant> = None;
@@ -1043,7 +1087,7 @@ async fn writer(
         tokio::select! {
             out = rx.recv() => match out {
                 Some(Out::Msg(m)) => { proto::write_msg(&mut wr, &m).await?; continue; }
-                Some(Out::Attach(session)) => attached = Some(session),
+                Some(Out::Attach(window)) => attached = Some(window),
                 None => return Ok(()),
             },
             copy = clipboard.recv(), if attached.is_some() => {
@@ -1068,10 +1112,10 @@ async fn writer(
             }
         }
 
-        let Some(session) = attached else {
+        let Some(window) = attached else {
             continue;
         };
-        let layout = srv.layout(session);
+        let layout = srv.layout(window);
         if sent_layout.as_ref() != Some(&layout) {
             proto::write_msg(&mut wr, &ServerMsg::Layout(layout.clone())).await?;
             sent_gen.retain(|id, _| layout.panes.iter().any(|r| r.id == *id));
@@ -1106,18 +1150,33 @@ mod tests {
             shell: "/bin/cat".into(),
             cwd: None,
             standalone: false,
-            windows: Default::default(),
             token: String::new(),
         })
     }
 
-    fn panes(srv: &Server, session: SessionId) -> Vec<(PaneId, u16, u16)> {
-        let layout = srv.layout(session);
+    /// What a window shows: pane, columns, rows.
+    fn panes(srv: &Server, window: WindowId) -> Vec<(PaneId, u16, u16)> {
+        let layout = srv.layout(window);
         layout
             .panes
             .iter()
             .map(|r| (r.id, r.cols, r.rows))
             .collect()
+    }
+
+    fn session(srv: &Server, window: WindowId) -> SessionId {
+        srv.inner.lock().unwrap().resolve(Some(window)).unwrap()
+    }
+
+    fn info(srv: &Server, id: SessionId) -> SessionInfo {
+        srv.sessions().into_iter().find(|s| s.id == id).unwrap()
+    }
+
+    fn guard(srv: &Arc<Server>, window: WindowId) -> WindowGuard {
+        WindowGuard {
+            srv: srv.clone(),
+            window,
+        }
     }
 
     #[tokio::test]
@@ -1128,7 +1187,7 @@ mod tests {
         let a = srv.attach_new(80, 24).unwrap();
         assert_eq!(panes(&srv, a), [(1, 80, 24)]);
         let b = srv.attach_new(100, 30).unwrap();
-        assert_ne!(a, b);
+        assert_ne!(session(&srv, a), session(&srv, b));
         assert_eq!(panes(&srv, b), [(2, 100, 30)]);
         srv.resize(Some(b), 60, 20).unwrap();
         srv.split(Some(b), SplitDir::Horizontal).unwrap();
@@ -1136,14 +1195,10 @@ mod tests {
         assert_eq!(panes(&srv, b).len(), 2);
         assert_eq!(srv.layout(b).focused, Some(3));
         assert_eq!(srv.layout(a).focused, Some(1));
-        let ids = |s| -> Vec<_> {
-            srv.inner
-                .lock()
-                .unwrap()
-                .session_panes(s)
-                .iter()
-                .map(|p| p.id)
-                .collect()
+        let ids = |w| -> Vec<_> {
+            let inner = srv.inner.lock().unwrap();
+            let session = inner.resolve(Some(w)).unwrap();
+            inner.session_panes(session).iter().map(|p| p.id).collect()
         };
         assert_eq!(ids(a), [1]);
         assert_eq!(ids(b), [3, 2], "focused first");
@@ -1169,40 +1224,36 @@ mod tests {
     async fn closed_windows_leave_their_sessions_running() {
         let srv = server();
         let a = srv.attach_new(80, 24).unwrap();
-        let guard_a = WindowGuard::new(srv.clone(), a);
+        let guard_a = guard(&srv, a);
         let b = srv.attach_new(80, 24).unwrap();
-        let guard_b = WindowGuard::new(srv.clone(), b);
+        let guard_b = guard(&srv, b);
+        let (sa, sb) = (session(&srv, a), session(&srv, b));
+        assert_eq!(srv.status().windows, 2);
         drop(guard_b);
         drop(guard_a);
-        let info = srv.sessions();
-        assert_eq!(info.len(), 2);
-        assert!(info.iter().all(|s| s.windows == 0 && s.panes == 1));
-        let last = info.iter().max_by_key(|s| s.detached).unwrap();
-        assert_eq!(last.id, a, "detached last");
+        let all = srv.sessions();
+        assert_eq!(all.len(), 2);
+        assert!(all.iter().all(|s| s.windows == 0 && s.panes == 1));
+        let last = all.iter().max_by_key(|s| s.detached).unwrap();
+        assert_eq!(last.id, sa, "detached last");
         // A new window does not take a detached session.
         let c = srv.attach_new(80, 24).unwrap();
-        assert!(c != a && c != b);
-        srv.join(b, 90, 30).unwrap();
-        let info = srv.sessions();
-        let b_info = info.iter().find(|s| s.id == b).unwrap();
-        assert_eq!((b_info.windows, b_info.detached), (1, None));
-        assert_eq!(panes(&srv, b), [(2, 90, 30)]);
+        assert!(![sa, sb].contains(&session(&srv, c)));
+        let joined = srv.join(sb, 90, 30).unwrap();
+        assert_eq!((info(&srv, sb).windows, info(&srv, sb).detached), (1, None));
+        assert_eq!(panes(&srv, joined), [(2, 90, 30)]);
         assert!(srv.join(99, 80, 24).is_err());
-        assert_eq!(
-            srv.status().windows,
-            0,
-            "guards count windows, not sessions"
-        );
+        assert_eq!(srv.status().windows, 2, "c and the join");
     }
 
     #[tokio::test]
     async fn a_window_outlives_its_session() {
         let srv = server();
         let a = srv.attach_new(80, 24).unwrap();
-        let guard = WindowGuard::new(srv.clone(), a);
+        let window = guard(&srv, a);
         srv.remove_pane(1);
         assert!(srv.sessions().is_empty());
-        drop(guard);
+        drop(window);
         assert_eq!(srv.status().windows, 0);
     }
 
@@ -1235,7 +1286,7 @@ mod tests {
         assert_eq!(srv.pane(None, None).unwrap().id, 1);
         srv.touch(None);
         assert_eq!(srv.pane(None, None).unwrap().id, 1);
-        assert!(srv.sessions().iter().any(|s| s.id == a && s.active));
-        assert!(srv.sessions().iter().any(|s| s.id == b && !s.active));
+        assert!(info(&srv, session(&srv, a)).active);
+        assert!(!info(&srv, session(&srv, b)).active);
     }
 }
