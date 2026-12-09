@@ -340,6 +340,9 @@ impl Pane {
                 if cell.flags.intersects(Flags::ALL_UNDERLINES) {
                     flags |= proto::FLAG_UNDERLINE;
                 }
+                if cell.flags.contains(Flags::ITALIC) {
+                    flags |= proto::FLAG_ITALIC;
+                }
                 cells.push(proto::Cell {
                     ch: if hidden { ' ' } else { cell.c },
                     fg,

@@ -136,6 +136,7 @@ pub struct Screen {
 
 pub const FLAG_BOLD: u8 = 1;
 pub const FLAG_UNDERLINE: u8 = 2;
+pub const FLAG_ITALIC: u8 = 4;
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Cell {

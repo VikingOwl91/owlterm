@@ -2,13 +2,15 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
 
 use anyhow::{Context, Result, bail};
 use swash::scale::image::{Content, Image};
 use swash::scale::{Render, ScaleContext, Source, StrikeWith};
+use swash::zeno::{Angle, Transform};
 use swash::{CacheKey, FontRef};
 
-use crate::proto::{FLAG_UNDERLINE, Layout, PaneId, Screen};
+use crate::proto::{FLAG_BOLD, FLAG_ITALIC, FLAG_UNDERLINE, Layout, PaneId, Screen};
 
 pub const PAD: u32 = 4;
 const WINDOW_BG: u32 = 0x101010;
@@ -47,6 +49,7 @@ impl Face {
 struct FontFile {
     path: PathBuf,
     index: usize,
+    family: String,
 }
 
 /// A font fontconfig suggests for characters the primary font lacks. Its
@@ -76,24 +79,117 @@ impl Fallback {
     }
 }
 
+/// Style bits, also the index into `Glyphs::styles`.
+const BOLD: u8 = 1;
+const ITALIC: u8 = 2;
+
+/// How a style is drawn: from which of `Glyphs::faces`, and which of its
+/// style bits the face lacks and gets synthesized.
+#[derive(Clone, Copy, Default)]
+struct Style {
+    face: usize,
+    synthetic: u8,
+}
+
 pub struct Glyphs {
-    face: Face,
+    /// The regular face first, then real bold/italic faces.
+    faces: Vec<Face>,
+    styles: [Style; 4],
     fallbacks: Vec<Fallback>,
     scaler: ScaleContext,
     size: f32,
     pub cell_w: u32,
     pub cell_h: u32,
     ascent: i32,
-    cache: HashMap<char, Option<Image>>,
+    cache: HashMap<(char, u8), Option<Image>>,
 }
 
 impl Glyphs {
     pub fn load(size: f32) -> Result<Self> {
-        let mut fallbacks = fontconfig_fallbacks();
-        let file = primary_font(&fallbacks)?;
-        fallbacks.retain(|f| f.file != file);
-        let face = Face::load(&file.path, file.index)?;
-        let font = face.font();
+        let explicit = std::env::var_os("OWLTERM_FONT").map(PathBuf::from);
+        // Ask fontconfig everything at once; each call takes ~20 ms.
+        let sorted = fc_match(
+            &["-s", "-f", "%{file}\t%{index}\t%{family[0]}\t%{charset}\n"],
+            "monospace",
+        );
+        let styled = if explicit.is_none() {
+            ["weight=bold", "slant=italic", "weight=bold:slant=italic"].map(|style| {
+                fc_match(
+                    &["-f", "%{file}\t%{index}\t%{family[0]}"],
+                    &format!("monospace:{style}"),
+                )
+            })
+        } else {
+            [None, None, None]
+        };
+
+        let mut fallbacks: Vec<Fallback> = wait(sorted)
+            .lines()
+            .filter_map(|line| {
+                let (file, charset) = line.rsplit_once('\t')?;
+                Some(Fallback {
+                    file: parse_font_file(file)?,
+                    coverage: parse_charset(charset),
+                    face: None,
+                })
+            })
+            .collect();
+        let regular = match explicit {
+            Some(path) => FontFile {
+                path,
+                index: 0,
+                family: String::new(),
+            },
+            None => primary_font(&fallbacks)?,
+        };
+        fallbacks.retain(|f| f.file != regular);
+        let styled = styled.map(|child| parse_font_file(wait(child).trim_end()));
+
+        let mut faces = vec![Face::load(&regular.path, regular.index)?];
+        let mut files = vec![regular.clone()];
+        let mut styles = [Style::default(); 4];
+        for bits in [BOLD, ITALIC, BOLD | ITALIC] {
+            let synthesize_all = Style {
+                face: 0,
+                synthetic: bits,
+            };
+            styles[bits as usize] = match &styled[bits as usize - 1] {
+                // Another family has other metrics; better fake the style.
+                Some(file) if *file != regular && file.family == regular.family => {
+                    // What the file really is: the style of every query
+                    // that matched it (bold-italic may land on the bold face).
+                    let real = [BOLD, ITALIC]
+                        .into_iter()
+                        .filter(|&b| styled[b as usize - 1].as_ref() == Some(file))
+                        .fold(0, |acc, b| acc | b);
+                    let real = if real == 0 { BOLD | ITALIC } else { real };
+                    let face = match files.iter().position(|f| f == file) {
+                        Some(i) => Some(i),
+                        None => match Face::load(&file.path, file.index) {
+                            Ok(face) => {
+                                faces.push(face);
+                                files.push(file.clone());
+                                Some(faces.len() - 1)
+                            }
+                            Err(e) => {
+                                eprintln!("owlterm: {e:#}");
+                                None
+                            }
+                        },
+                    };
+                    match face {
+                        Some(face) if real & !bits == 0 => Style {
+                            face,
+                            synthetic: bits & !real,
+                        },
+                        _ => synthesize_all,
+                    }
+                }
+                _ => synthesize_all,
+            };
+        }
+
+        let font = faces[0].font();
         let m = font.metrics(&[]).scale(size);
         let advance = font
             .glyph_metrics(&[])
@@ -107,7 +203,8 @@ impl Glyphs {
         }
         Ok(Self {
             ascent: m.ascent.round() as i32,
-            face,
+            faces,
+            styles,
             fallbacks,
             scaler: ScaleContext::new(),
             size,
@@ -117,20 +214,28 @@ impl Glyphs {
         })
     }
 
-    fn glyph(&mut self, ch: char) -> Option<&Image> {
-        if !self.cache.contains_key(&ch) {
-            let image = self.render(ch);
-            self.cache.insert(ch, image);
+    fn glyph(&mut self, ch: char, style: u8) -> Option<&Image> {
+        let key = (ch, style);
+        if !self.cache.contains_key(&key) {
+            let image = self.render(ch, style);
+            self.cache.insert(key, image);
         }
-        self.cache.get(&ch).and_then(Option::as_ref)
+        self.cache.get(&key).and_then(Option::as_ref)
     }
 
-    /// Renders `ch` from the primary font, else from the first fallback
-    /// that has it, else the primary font's missing-glyph box.
-    fn render(&mut self, ch: char) -> Option<Image> {
-        let mut face = &self.face;
+    /// Renders `ch` from the style's face, else from the first fallback
+    /// that has it, else the regular face's missing-glyph box. Style bits
+    /// the chosen face lacks are synthesized.
+    fn render(&mut self, ch: char, style: u8) -> Option<Image> {
+        let Style {
+            face: index,
+            mut synthetic,
+        } = self.styles[style as usize];
+        let mut face = &self.faces[index];
         let mut id = face.font().charmap().map(ch);
         if id == 0 {
+            // Fallbacks are regular faces.
+            synthetic = style;
             for fallback in &mut self.fallbacks {
                 if !fallback.covers(ch) {
                     continue;
@@ -143,27 +248,32 @@ impl Glyphs {
                     break;
                 }
             }
+            if id == 0 {
+                face = &self.faces[0];
+            }
         }
         let font = face.font();
         let mut scaler = self.scaler.builder(font).size(self.size).build();
-        Render::new(&[
+        let mut render = Render::new(&[
             Source::ColorOutline(0),
             Source::ColorBitmap(StrikeWith::BestFit),
             Source::Outline,
-        ])
-        .render(&mut scaler, id)
+        ]);
+        if synthetic & BOLD != 0 {
+            render.embolden(self.size / 24.0);
+        }
+        if synthetic & ITALIC != 0 {
+            render.transform(Some(Transform::skew(
+                Angle::from_degrees(12.0),
+                Angle::ZERO,
+            )));
+        }
+        render.render(&mut scaler, id)
     }
 }
 
-/// `OWLTERM_FONT`, else fontconfig's monospace font, else a couple of
-/// well-known paths.
+/// fontconfig's monospace font, else a couple of well-known paths.
 fn primary_font(fontconfig: &[Fallback]) -> Result<FontFile> {
-    if let Ok(path) = std::env::var("OWLTERM_FONT") {
-        return Ok(FontFile {
-            path: path.into(),
-            index: 0,
-        });
-    }
     if let Some(best) = fontconfig.first() {
         return Ok(best.file.clone());
     }
@@ -175,35 +285,44 @@ fn primary_font(fontconfig: &[Fallback]) -> Result<FontFile> {
             return Ok(FontFile {
                 path: p.into(),
                 index: 0,
+                family: String::new(),
             });
         }
     }
     bail!("no monospace font found; set OWLTERM_FONT to a .ttf/.otf file")
 }
 
-/// fontconfig's fonts for `monospace`, best match first, each with the
-/// characters it covers. One fc-match call; empty if fontconfig is missing.
-fn fontconfig_fallbacks() -> Vec<Fallback> {
-    let Ok(out) = std::process::Command::new("fc-match")
-        .args(["-s", "-f", "%{file}\t%{index}\t%{charset}\n", "monospace"])
-        .output()
-    else {
-        return Vec::new();
-    };
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .filter_map(|line| {
-            let mut fields = line.split('\t');
-            let path = PathBuf::from(fields.next()?);
-            let index = fields.next()?.parse().ok()?;
-            let coverage = parse_charset(fields.next()?);
-            Some(Fallback {
-                file: FontFile { path, index },
-                coverage,
-                face: None,
-            })
-        })
-        .collect()
+/// Starts `fc-match ARGS PATTERN`; None if fontconfig is not installed.
+fn fc_match(args: &[&str], pattern: &str) -> Option<Child> {
+    Command::new("fc-match")
+        .args(args)
+        .arg(pattern)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()
+}
+
+/// What a started fc-match printed, empty if it failed.
+fn wait(child: Option<Child>) -> String {
+    child
+        .and_then(|c| c.wait_with_output().ok())
+        .filter(|out| out.status.success())
+        .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+        .unwrap_or_default()
+}
+
+/// Parses `file<TAB>index<TAB>family`.
+fn parse_font_file(fields: &str) -> Option<FontFile> {
+    let mut fields = fields.split('\t');
+    let path = PathBuf::from(fields.next().filter(|p| !p.is_empty())?);
+    let index = fields.next()?.parse().ok()?;
+    let family = fields.next()?.to_owned();
+    Some(FontFile {
+        path,
+        index,
+        family,
+    })
 }
 
 /// Parses fontconfig's charset format: hex code points and ranges, like
@@ -334,7 +453,14 @@ pub fn draw(
                 };
                 if cell.ch != ' ' {
                     let ascent = glyphs.ascent;
-                    if let Some(image) = glyphs.glyph(cell.ch) {
+                    let mut style = 0;
+                    if cell.flags & FLAG_BOLD != 0 {
+                        style |= BOLD;
+                    }
+                    if cell.flags & FLAG_ITALIC != 0 {
+                        style |= ITALIC;
+                    }
+                    if let Some(image) = glyphs.glyph(cell.ch, style) {
                         // placement.top is measured up from the baseline.
                         let gx = cx as i32 + image.placement.left;
                         let gy = cy as i32 + ascent - image.placement.top;
@@ -381,6 +507,7 @@ mod tests {
             file: FontFile {
                 path: PathBuf::new(),
                 index: 0,
+                family: String::new(),
             },
             coverage: parse_charset("20-7e a0 2800-28ff 1f600-1f64f"),
             face: None,
