@@ -443,9 +443,12 @@ async fn handle(
                 }
                 ClientMsg::Resize { cols, rows } => srv.resize(cols, rows),
                 ClientMsg::Input { pane, data } => srv.pane(pane)?.write(data),
-                ClientMsg::Key { key, mods } => {
+                ClientMsg::Key(input) => {
                     let pane = srv.pane(None)?;
-                    pane.write(keys::encode(&key, mods, pane.app_cursor()));
+                    let bytes = keys::encode(&input, pane.key_modes());
+                    if !bytes.is_empty() {
+                        pane.write(bytes);
+                    }
                 }
                 ClientMsg::Split(dir) => srv.split(dir)?,
                 ClientMsg::Focus(dir) => srv.focus(dir),

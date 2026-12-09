@@ -817,6 +817,7 @@ dependencies = [
  "smithay-client-toolkit",
  "swash",
  "tokio",
+ "xkbcommon",
 ]
 
 [[package]]

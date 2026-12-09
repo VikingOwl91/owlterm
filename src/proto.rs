@@ -6,7 +6,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub type PaneId = u32;
 
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 4;
 const MAX_FRAME: usize = 16 << 20;
 
 /// How a pane is split. `Horizontal` puts the new pane to the right,
@@ -41,7 +41,30 @@ pub enum NamedKey {
     PageDown,
     Insert,
     Delete,
+    /// F1 to F35.
     F(u8),
+    /// The keypad's middle key without Num Lock.
+    Begin,
+    CapsLock,
+    ScrollLock,
+    NumLock,
+    PrintScreen,
+    Pause,
+    Menu,
+    LeftShift,
+    LeftControl,
+    LeftAlt,
+    LeftSuper,
+    LeftHyper,
+    LeftMeta,
+    RightShift,
+    RightControl,
+    RightAlt,
+    RightSuper,
+    RightHyper,
+    RightMeta,
+    IsoLevel3Shift,
+    IsoLevel5Shift,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -49,13 +72,58 @@ pub struct Mods {
     pub ctrl: bool,
     pub alt: bool,
     pub shift: bool,
+    /// Super, the logo key.
+    pub logo: bool,
+    pub caps_lock: bool,
+    pub num_lock: bool,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Key {
-    /// Text as produced by the keymap, control characters included.
-    Text(String),
+    /// A key that types a character: the one it types without modifiers
+    /// in the current layout (`a` for Shift+A, `1` for `!`).
+    Char(char),
     Named(NamedKey),
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum KeyAction {
+    #[default]
+    Press,
+    Repeat,
+    Release,
+}
+
+/// A key event, as complete as the UI knows it: the daemon encodes it for
+/// the pane's keyboard mode and drops what that mode does not report.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct KeyInput {
+    pub key: Key,
+    /// What the key types with Shift in the current layout, if that is
+    /// another character.
+    pub shifted: Option<char>,
+    /// On the numeric keypad; `key` is then its twin on the main keyboard.
+    pub keypad: bool,
+    /// Modifier state for this event; for a modifier key, including its own
+    /// press or release.
+    pub mods: Mods,
+    pub action: KeyAction,
+    /// What the keymap typed, control characters included; empty on release.
+    pub text: String,
+}
+
+impl KeyInput {
+    /// A press that types nothing itself, as `ctl key` sends.
+    pub fn press(key: Key, mods: Mods) -> Self {
+        Self {
+            key,
+            shifted: None,
+            keypad: false,
+            mods,
+            action: KeyAction::Press,
+            text: String::new(),
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -80,10 +148,7 @@ pub enum ClientMsg {
         data: Vec<u8>,
     },
     /// A key for the focused pane, encoded by the daemon for the pane's modes.
-    Key {
-        key: Key,
-        mods: Mods,
-    },
+    Key(KeyInput),
     Split(SplitDir),
     Focus(Direction),
     Close,
@@ -204,19 +269,19 @@ mod tests {
     #[tokio::test]
     async fn frame_roundtrip() {
         let (mut a, mut b) = tokio::io::duplex(1024);
-        let msg = ClientMsg::Key {
-            key: Key::Text("é".into()),
-            mods: Mods {
-                ctrl: true,
-                ..Default::default()
-            },
+        let ctrl = Mods {
+            ctrl: true,
+            ..Default::default()
         };
+        let input = KeyInput {
+            text: "é".into(),
+            ..KeyInput::press(Key::Char('e'), ctrl)
+        };
+        let msg = ClientMsg::Key(input.clone());
         write_msg(&mut a, &msg).await.unwrap();
         drop(a);
         let got: ClientMsg = read_msg(&mut b).await.unwrap().unwrap();
-        assert!(
-            matches!(got, ClientMsg::Key { key: Key::Text(ref s), mods } if s == "é" && mods.ctrl)
-        );
+        assert!(matches!(got, ClientMsg::Key(ref k) if *k == input));
         assert!(read_msg::<_, ClientMsg>(&mut b).await.unwrap().is_none());
     }
 }

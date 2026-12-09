@@ -87,6 +87,17 @@ Panes get `TERM=xterm-256color`, `COLORTERM=truecolor`,
 `TERM_PROGRAM=owlterm` and `TERM_PROGRAM_VERSION`, and the daemon answers
 XTVERSION (`CSI > q`) with `owlterm <version>`.
 
+The kitty keyboard protocol (`CSI > flags u`, all five enhancements) is
+supported, so editors and shells that ask for it (fish, Neovim, Helix and
+others) can tell Ctrl+I from Tab, Esc from Alt, and see key releases.
+Keys are named by what they type unmodified in the active layout, the
+alternate key is the Shift level, and no base-layout key is sent. Every
+flag set that includes disambiguate (1) or report all keys (8) encodes
+like kitty 0.51 does; for the rare sets without either, keys left in
+legacy form use owlterm's legacy encoding, which differs from kitty's in
+some corners (Alt with non-ASCII letters, lock modifiers). Shortcuts
+owlterm handles itself never reach the program, releases included.
+
 Programs can copy to the clipboard with OSC 52 (also over SSH); reading it
 that way is refused. Wayland only lets the focused window set the
 clipboard, so a copy made while owlterm is unfocused is lost.

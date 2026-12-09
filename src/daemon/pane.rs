@@ -19,7 +19,7 @@ use anyhow::{Context, Result};
 use tokio::io::unix::AsyncFd;
 use tokio::sync::{broadcast, mpsc, watch};
 
-use super::xtversion;
+use super::{keys, xtversion};
 use crate::proto::{self, PaneId, Screen};
 
 pub struct Size {
@@ -164,7 +164,10 @@ impl Pane {
             clipboard: opts.clipboard.clone(),
         };
         let term = Term::new(
-            Config::default(),
+            Config {
+                kitty_keyboard: true,
+                ..Config::default()
+            },
             &Size {
                 cols: opts.cols,
                 rows: opts.rows,
@@ -293,12 +296,22 @@ impl Pane {
         self.write(paste_bytes(text, bracketed));
     }
 
-    pub fn app_cursor(&self) -> bool {
-        self.term
-            .lock()
-            .unwrap()
-            .mode()
-            .contains(TermMode::APP_CURSOR)
+    pub fn key_modes(&self) -> keys::Modes {
+        let mode = *self.term.lock().unwrap().mode();
+        let kitty = [
+            (TermMode::DISAMBIGUATE_ESC_CODES, keys::DISAMBIGUATE),
+            (TermMode::REPORT_EVENT_TYPES, keys::EVENT_TYPES),
+            (TermMode::REPORT_ALTERNATE_KEYS, keys::ALTERNATE_KEYS),
+            (TermMode::REPORT_ALL_KEYS_AS_ESC, keys::ALL_KEYS),
+            (TermMode::REPORT_ASSOCIATED_TEXT, keys::ASSOCIATED_TEXT),
+        ]
+        .into_iter()
+        .filter(|(m, _)| mode.contains(*m))
+        .fold(0, |flags, (_, bit)| flags | bit);
+        keys::Modes {
+            app_cursor: mode.contains(TermMode::APP_CURSOR),
+            kitty,
+        }
     }
 
     pub fn size(&self) -> (u16, u16) {

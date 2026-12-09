@@ -6,7 +6,9 @@ use anyhow::{Result, bail};
 use clap::{Subcommand, ValueEnum};
 
 use crate::client;
-use crate::proto::{self, ClientMsg, Direction, Key, Mods, NamedKey, PaneId, ServerMsg, SplitDir};
+use crate::proto::{
+    self, ClientMsg, Direction, Key, KeyInput, Mods, NamedKey, PaneId, ServerMsg, SplitDir,
+};
 use crate::transport::{Conn, Target};
 
 #[derive(Subcommand, Clone)]
@@ -125,10 +127,15 @@ async fn command(conn: &mut Conn, cmd: CtlCmd) -> Result<()> {
             ctrl,
             alt,
             shift,
-        } => ClientMsg::Key {
-            key: Key::Named(parse_key(&name)?),
-            mods: Mods { ctrl, alt, shift },
-        },
+        } => {
+            let mods = Mods {
+                ctrl,
+                alt,
+                shift,
+                ..Default::default()
+            };
+            ClientMsg::Key(KeyInput::press(Key::Named(parse_key(&name)?), mods))
+        }
         CtlCmd::Shutdown => ClientMsg::Shutdown,
     };
     send(conn, msg).await?;

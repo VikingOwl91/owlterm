@@ -6,6 +6,7 @@
 //! tokio mpsc outbound.
 
 mod clipboard;
+mod keyboard;
 mod render;
 
 use std::collections::HashMap;
@@ -27,7 +28,7 @@ use smithay_client_toolkit::reexports::client::protocol::{
 use smithay_client_toolkit::reexports::client::{Connection, QueueHandle};
 use smithay_client_toolkit::registry::{ProvidesRegistryState, RegistryState};
 use smithay_client_toolkit::seat::keyboard::{
-    KeyEvent, KeyboardHandler, Keysym, Modifiers, RawModifiers,
+    KeyEvent, KeyboardHandler, Keymap, Keysym, Modifiers, RawModifiers,
 };
 use smithay_client_toolkit::seat::{Capability, SeatHandler, SeatState};
 use smithay_client_toolkit::shell::WaylandSurface;
@@ -41,7 +42,7 @@ use smithay_client_toolkit::{delegate_registry, registry_handlers};
 use tokio::sync::mpsc;
 
 use crate::proto::{
-    self, ClientMsg, Direction, Key, Layout, Mods, NamedKey, PaneId, Screen, ServerMsg, SplitDir,
+    self, ClientMsg, Direction, KeyAction, Layout, PaneId, Screen, ServerMsg, SplitDir,
 };
 use crate::transport::{Conn, Paths, Target};
 use crate::{UiArgs, client};
@@ -148,6 +149,8 @@ pub fn run(paths: Paths, args: UiArgs) -> Result<()> {
         offered: None,
         serial: 0,
         mods: Modifiers::default(),
+        keymap: keyboard::Keymap::default(),
+        shortcut_keys: Vec::new(),
         glyphs,
         width: 800,
         height: 600,
@@ -232,6 +235,9 @@ struct App {
     /// Serial of the latest keyboard event: setting the selection needs one.
     serial: u32,
     mods: Modifiers,
+    keymap: keyboard::Keymap,
+    /// Keys pressed as owlterm shortcuts, whose release is swallowed.
+    shortcut_keys: Vec<u32>,
     glyphs: Glyphs,
     width: u32,
     height: u32,
@@ -358,13 +364,19 @@ impl App {
         self.dirty = false;
     }
 
-    fn on_key(&mut self, event: KeyEvent) {
+    fn on_key(&mut self, event: KeyEvent, action: KeyAction) {
         let m = self.mods;
         let sym = event.keysym;
         if std::env::var_os("OWLTERM_DEBUG_KEYS").is_some() {
-            eprintln!("key {:?} utf8={:?} mods={m:?}", sym, event.utf8);
+            eprintln!("key {action:?} {sym:?} utf8={:?} mods={m:?}", event.utf8);
         }
-        if m.ctrl && m.shift {
+        if action == KeyAction::Release {
+            // The release of a shortcut is not the program's to see.
+            if let Some(i) = self.shortcut_keys.iter().position(|&k| k == event.raw_code) {
+                self.shortcut_keys.swap_remove(i);
+                return;
+            }
+        } else if m.ctrl && m.shift {
             let lower = sym.key_char().map(|c| c.to_ascii_lowercase());
             let action = match (sym, lower) {
                 (Keysym::Return, _) | (_, Some('e')) => {
@@ -372,56 +384,29 @@ impl App {
                 }
                 (_, Some('o')) => Some(ClientMsg::Split(SplitDir::Vertical)),
                 (_, Some('w')) => Some(ClientMsg::Close),
-                (_, Some('v')) => return self.paste(),
+                (_, Some('v')) => None,
                 (Keysym::Left, _) | (_, Some('h')) => Some(ClientMsg::Focus(Direction::Left)),
                 (Keysym::Down, _) | (_, Some('j')) => Some(ClientMsg::Focus(Direction::Down)),
                 (Keysym::Up, _) | (_, Some('k')) => Some(ClientMsg::Focus(Direction::Up)),
                 (Keysym::Right, _) | (_, Some('l')) => Some(ClientMsg::Focus(Direction::Right)),
-                _ => None,
+                _ => return self.send_key(&event, action),
             };
-            if let Some(action) = action {
-                return self.send(action);
+            if !self.shortcut_keys.contains(&event.raw_code) {
+                self.shortcut_keys.push(event.raw_code);
             }
+            return match action {
+                Some(msg) => self.send(msg),
+                None => self.paste(),
+            };
         }
-        let key = match named_key(sym) {
-            Some(named) => Key::Named(named),
-            None => match event.utf8 {
-                Some(text) if !text.is_empty() => Key::Text(text),
-                _ => return,
-            },
-        };
-        self.send(ClientMsg::Key {
-            key,
-            mods: Mods {
-                ctrl: m.ctrl,
-                alt: m.alt,
-                shift: m.shift,
-            },
-        });
+        self.send_key(&event, action);
     }
-}
 
-fn named_key(sym: Keysym) -> Option<NamedKey> {
-    Some(match sym {
-        Keysym::Return | Keysym::KP_Enter => NamedKey::Enter,
-        Keysym::BackSpace => NamedKey::Backspace,
-        Keysym::Tab | Keysym::ISO_Left_Tab => NamedKey::Tab,
-        Keysym::Escape => NamedKey::Escape,
-        Keysym::Up => NamedKey::Up,
-        Keysym::Down => NamedKey::Down,
-        Keysym::Left => NamedKey::Left,
-        Keysym::Right => NamedKey::Right,
-        Keysym::Home => NamedKey::Home,
-        Keysym::End => NamedKey::End,
-        Keysym::Prior => NamedKey::PageUp,
-        Keysym::Next => NamedKey::PageDown,
-        Keysym::Insert => NamedKey::Insert,
-        Keysym::Delete => NamedKey::Delete,
-        s if (Keysym::F1.raw()..=Keysym::F12.raw()).contains(&s.raw()) => {
-            NamedKey::F((s.raw() - Keysym::F1.raw() + 1) as u8)
+    fn send_key(&mut self, event: &KeyEvent, action: KeyAction) {
+        if let Some(input) = self.keymap.input(event, self.mods, action) {
+            self.send(ClientMsg::Key(input));
         }
-        _ => return None,
-    })
+    }
 }
 
 impl CompositorHandler for App {
@@ -530,9 +515,9 @@ impl SeatHandler for App {
                 .map(|m| m.get_data_device(qh, &seat));
         }
         if cap == Capability::Keyboard && self.keyboard.is_none() {
-            let repeat = Box::new(
-                |app: &mut App, _: &wl_keyboard::WlKeyboard, event: KeyEvent| app.on_key(event),
-            );
+            let repeat = Box::new(|app: &mut App, _: &wl_keyboard::WlKeyboard, event| {
+                app.on_key(event, KeyAction::Repeat)
+            });
             match self.seat.get_keyboard_with_repeat(
                 qh,
                 &seat,
@@ -598,7 +583,7 @@ impl KeyboardHandler for App {
         event: KeyEvent,
     ) {
         self.serial = serial;
-        self.on_key(event);
+        self.on_key(event, KeyAction::Press);
     }
     fn repeat_key(
         &mut self,
@@ -608,16 +593,18 @@ impl KeyboardHandler for App {
         _: u32,
         event: KeyEvent,
     ) {
-        self.on_key(event);
+        self.on_key(event, KeyAction::Repeat);
     }
     fn release_key(
         &mut self,
         _: &Connection,
         _: &QueueHandle<Self>,
         _: &wl_keyboard::WlKeyboard,
-        _: u32,
-        _: KeyEvent,
+        serial: u32,
+        event: KeyEvent,
     ) {
+        self.serial = serial;
+        self.on_key(event, KeyAction::Release);
     }
     fn update_modifiers(
         &mut self,
@@ -627,9 +614,19 @@ impl KeyboardHandler for App {
         _: u32,
         mods: Modifiers,
         _: RawModifiers,
-        _: u32,
+        layout: u32,
     ) {
         self.mods = mods;
+        self.keymap.group = layout;
+    }
+    fn update_keymap(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        keymap: Keymap<'_>,
+    ) {
+        self.keymap.set_keymap(keymap.as_string());
     }
 }
 
