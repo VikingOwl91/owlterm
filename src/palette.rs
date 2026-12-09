@@ -72,23 +72,30 @@ impl Palette {
     }
 
     #[cfg_attr(not(feature = "wayland"), allow(dead_code))]
+    /// A colour as drawn, `defaults` from `Palette::defaults`.
+    pub fn color(&self, color: Color, defaults: (u32, u32)) -> u32 {
+        match color {
+            Color::Fg => defaults.0,
+            Color::Bg => defaults.1,
+            Color::Ansi(i) => self.ansi[usize::from(i & 15)],
+            Color::Index(i) => self.indexed(i),
+            Color::Rgb(rgb) => rgb,
+        }
+    }
+
+    #[cfg_attr(not(feature = "wayland"), allow(dead_code))]
     /// A cell's foreground and background as drawn, `defaults` from
     /// `Palette::defaults`.
     pub fn cell(&self, cell: &Cell, defaults: (u32, u32), selected: bool) -> (u32, u32) {
         let bold = cell.flags & proto::FLAG_BOLD != 0;
-        let resolve = |color: Color, bold: bool| match color {
-            Color::Fg => defaults.0,
-            Color::Bg => defaults.1,
+        let mut fg = match cell.fg {
             Color::Ansi(i) if bold && i < 8 => self.ansi[usize::from(i) + 8],
-            Color::Ansi(i) => self.ansi[usize::from(i & 15)],
-            Color::Index(i) => self.indexed(i),
-            Color::Rgb(rgb) => rgb,
+            color => self.color(color, defaults),
         };
-        let mut fg = resolve(cell.fg, bold);
         if cell.flags & proto::FLAG_DIM != 0 {
             fg = dim(fg);
         }
-        let mut bg = resolve(cell.bg, false);
+        let mut bg = self.color(cell.bg, defaults);
         if (cell.flags & proto::FLAG_INVERSE != 0) != selected {
             std::mem::swap(&mut fg, &mut bg);
         }

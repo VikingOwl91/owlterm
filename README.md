@@ -117,6 +117,10 @@ Panes get `TERM=xterm-256color`, `COLORTERM=truecolor`,
 `TERM_PROGRAM=owlterm` and `TERM_PROGRAM_VERSION`, and the daemon answers
 XTVERSION (`CSI > q`) with `owlterm <version>`.
 
+Underlines come in the styles programs ask for with `CSI 4:x m`
+(single, double, curly, dotted, dashed), in the colour set with `SGR 58`
+or else the text's, so editors can mark spelling and diagnostics.
+
 The kitty keyboard protocol (`CSI > flags u`, all five enhancements) is
 supported, so editors and shells that ask for it (fish, Neovim, Helix and
 others) can tell Ctrl+I from Tab, Esc from Alt, and see key releases.

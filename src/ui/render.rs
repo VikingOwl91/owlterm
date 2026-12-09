@@ -12,7 +12,8 @@ use swash::{CacheKey, FontRef};
 
 use crate::palette::Palette;
 use crate::proto::{
-    CursorShape, FLAG_BOLD, FLAG_ITALIC, FLAG_WIDE, Layout, PaneId, PaneRect, Screen, Underline,
+    CursorShape, FLAG_BOLD, FLAG_ITALIC, FLAG_WIDE, Layout, PaneId, PaneRect, Screen, SpanKind,
+    Underline,
 };
 
 /// Space around the grid, in logical pixels, unless configured.
@@ -631,6 +632,54 @@ impl Canvas {
     }
 }
 
+/// An underline `t` thick along the bottom of a cell `w` wide, `bottom`
+/// the first row below it. Patterns follow the canvas column, so they run
+/// on across cells.
+fn draw_underline(
+    frame: &mut Frame,
+    style: Underline,
+    (x0, bottom): (u32, u32),
+    w: u32,
+    t: u32,
+    color: u32,
+) {
+    let y = bottom - 2 * t;
+    let columns = x0..x0 + w;
+    match style {
+        Underline::None => {}
+        Underline::Single => frame.fill(x0, y, w, t, color),
+        Underline::Double => {
+            frame.fill(x0, y + t, w, t, color);
+            frame.fill(x0, y - t, w, t, color);
+        }
+        Underline::Dotted => {
+            for x in columns.filter(|x| (x / t).is_multiple_of(2)) {
+                frame.fill(x, y, 1, t, color);
+            }
+        }
+        Underline::Dashed => {
+            for x in columns.filter(|x| (x / (3 * t)).is_multiple_of(2)) {
+                frame.fill(x, y, 1, t, color);
+            }
+        }
+        Underline::Curly => {
+            // One wave every 4 strokes, from y - t to y + t.
+            let period = 8 * t;
+            let height = |x: u32| {
+                let phase = (x % period) as f32 / period as f32 * std::f32::consts::TAU;
+                (phase.sin() * t as f32).round() as i32
+            };
+            for x in columns {
+                // Joined to the column before, so steep parts have no gaps.
+                let (a, b) = (height(x), height(x.wrapping_sub(1)));
+                let top = (y as i32 - a.max(b)).max(0) as u32;
+                let h = (a - b).unsigned_abs() + t;
+                frame.fill(x, top, 1, h, color);
+            }
+        }
+    }
+}
+
 /// Lines `t` thick through the middle of the gap cells around `rect`,
 /// long enough to meet the lines of the panes beyond.
 fn dividers(
@@ -810,6 +859,17 @@ impl Pane<'_> {
     /// The cursor block, glyphs and underlines of row `r`.
     fn draw_text(&self, frame: &mut Frame, glyphs: &mut Glyphs, r: u32, line: u32) {
         let (cw, ch) = (glyphs.cell_w, glyphs.cell_h);
+        // SGR 58 colours in this row.
+        let underline_colors: Vec<_> = self
+            .screen
+            .spans
+            .iter()
+            .filter(|s| u32::from(s.row) == r)
+            .filter_map(|s| match s.kind {
+                SpanKind::UnderlineColor(color) => Some((s.start..s.end, color)),
+                SpanKind::Link(_) => None,
+            })
+            .collect();
         for c in 0..self.cols {
             let (cell, (fg, bg)) = self.cell(r, c);
             let (cx, cy) = (self.x0 + c * cw, self.y0 + r * ch);
@@ -849,8 +909,13 @@ impl Pane<'_> {
                     frame.image(gx, gy, image, fg);
                 }
             }
-            if cell.underline() != Underline::None {
-                frame.fill(cx, cy + ch - 2 * line, cw, line, fg);
+            let underline = cell.underline();
+            if underline != Underline::None {
+                let color = underline_colors
+                    .iter()
+                    .find(|(cols, _)| cols.contains(&(c as u16)))
+                    .map_or(fg, |&(_, color)| self.palette.color(color, self.defaults));
+                draw_underline(frame, underline, (cx, cy + ch), cw, line, color);
             }
             match shape {
                 Some(CursorShape::Beam) => frame.fill(cx, cy, bar, ch, color),
@@ -1289,6 +1354,128 @@ mod tests {
             assert_eq!(px(15 * cw, y), WINDOW_BG, "y {y}: one pixel thick");
         }
         assert_eq!(px(5 * cw, hy), WINDOW_BG, "no line inside pane 1");
+    }
+
+    #[test]
+    fn underline_styles_and_colours() {
+        let Ok(mut glyphs) = Glyphs::load(16.0, None) else {
+            return eprintln!("no font, skipped");
+        };
+        let styles = [
+            Underline::Single,
+            Underline::Double,
+            Underline::Curly,
+            Underline::Dotted,
+            Underline::Dashed,
+        ];
+        let mut screen = screen(1, &[""], (0, 0));
+        screen.cursor = None;
+        for (c, cell) in screen.cells.iter_mut().enumerate() {
+            *cell = Cell {
+                ch: ' ',
+                fg: Color::Fg,
+                bg: Color::Bg,
+                flags: 0,
+            };
+            if let Some(&style) = styles.get(c / 2) {
+                cell.set_underline(style);
+            }
+        }
+        // SGR 58 on the single underline.
+        screen.spans.push(proto::Span {
+            row: 0,
+            start: 0,
+            end: 2,
+            kind: SpanKind::UnderlineColor(Color::Rgb(0xff0000)),
+        });
+        let layout = Layout {
+            cols: 12,
+            rows: 1,
+            focused: Some(1),
+            panes: vec![PaneRect {
+                id: 1,
+                x: 0,
+                y: 0,
+                cols: 12,
+                rows: 1,
+            }],
+        };
+        let look = Look {
+            pad: 0,
+            window_bg: WINDOW_BG,
+            palette: Palette::default(),
+            alpha: 255,
+            cursor: CursorShape::Block,
+        };
+        let (cw, ch) = (glyphs.cell_w, glyphs.cell_h);
+        let mut canvas = Canvas::default();
+        canvas.resize(12 * cw, ch);
+        let screens = HashMap::from([(1, screen)]);
+        canvas.draw(&mut glyphs, &look, Some(&layout), &screens, None, ON);
+        let bg = Palette::default().bg;
+        // Per style, two cells wide: the rows with ink, and the colours.
+        let ink = |i: u32| {
+            let mut rows = std::collections::BTreeMap::<u32, Vec<bool>>::new();
+            let mut colors = std::collections::BTreeSet::new();
+            for y in 0..ch {
+                let row: Vec<bool> = (2 * i * cw..2 * (i + 1) * cw)
+                    .map(|x| canvas.px[(y * canvas.width + x) as usize] & 0xff_ffff)
+                    .inspect(|&p| {
+                        if p != bg {
+                            colors.insert(p);
+                        }
+                    })
+                    .map(|p| p != bg)
+                    .collect();
+                if row.contains(&true) {
+                    rows.insert(y, row);
+                }
+            }
+            (rows, colors)
+        };
+        // The lengths of the stretches with ink.
+        let runs = |row: &[bool]| {
+            row.split(|&on| !on)
+                .map(<[bool]>::len)
+                .filter(|&n| n > 0)
+                .collect::<Vec<_>>()
+        };
+        let fg = Palette::default().fg;
+
+        let (rows, colors) = ink(0);
+        assert_eq!(rows.keys().copied().collect::<Vec<_>>(), [ch - 2], "single");
+        assert!(rows[&(ch - 2)].iter().all(|&on| on));
+        assert_eq!(colors.into_iter().collect::<Vec<_>>(), [0xff0000], "SGR 58");
+
+        let (rows, colors) = ink(1);
+        assert_eq!(
+            rows.keys().copied().collect::<Vec<_>>(),
+            [ch - 3, ch - 1],
+            "double"
+        );
+        assert_eq!(colors.into_iter().collect::<Vec<_>>(), [fg]);
+
+        let (rows, _) = ink(2);
+        assert_eq!(
+            rows.keys().copied().collect::<Vec<_>>(),
+            [ch - 3, ch - 2, ch - 1],
+            "curly"
+        );
+        // Every column has ink: the wave has no gaps.
+        assert!((0..2 * cw as usize).all(|x| rows.values().any(|row| row[x])));
+
+        let (rows, _) = ink(3);
+        assert_eq!(rows.keys().copied().collect::<Vec<_>>(), [ch - 2], "dotted");
+        assert!(runs(&rows[&(ch - 2)]).iter().all(|&n| n == 1));
+
+        let (rows, _) = ink(4);
+        assert_eq!(rows.keys().copied().collect::<Vec<_>>(), [ch - 2], "dashed");
+        let dashes = runs(&rows[&(ch - 2)]);
+        assert!(
+            dashes.len() >= 2 && dashes.iter().all(|&n| n <= 3),
+            "{dashes:?}"
+        );
+        assert!(dashes.contains(&3));
     }
 
     #[test]
