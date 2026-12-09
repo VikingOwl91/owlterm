@@ -2,8 +2,10 @@
 //! not the file: editors that save by renaming a new file over the old
 //! one would end a watch on the file. While the directory does not exist,
 //! it watches the nearest one above it that does, until the path appears.
+//! A config.toml that links to a file elsewhere (a dotfiles checkout) has
+//! that file's directory watched too.
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::os::fd::{AsFd, OwnedFd};
 use std::path::{Path, PathBuf};
 
@@ -18,6 +20,18 @@ pub struct Watch {
     dir: PathBuf,
     /// The watch and the directory it is on: `dir` or one above it.
     watched: Option<(WatchDescriptor, PathBuf)>,
+    /// When config.toml is a symbolic link: the watch on the directory of
+    /// the file it leads to, and that file's name.
+    target: Option<(WatchDescriptor, OsString)>,
+}
+
+/// What happens to a file in a watched directory.
+fn file_events() -> AddWatchFlags {
+    AddWatchFlags::IN_CREATE
+        | AddWatchFlags::IN_MOVED_TO
+        | AddWatchFlags::IN_CLOSE_WRITE
+        | AddWatchFlags::IN_DELETE
+        | AddWatchFlags::IN_MOVED_FROM
 }
 
 impl Watch {
@@ -27,6 +41,7 @@ impl Watch {
             inotify,
             dir,
             watched: None,
+            target: None,
         };
         // A watch that watches nothing would miss every save: the caller
         // falls back to looking at the file.
@@ -51,10 +66,7 @@ impl Watch {
         let mut error = Errno::ENOENT;
         for dir in self.dir.ancestors() {
             let mask = if dir == self.dir {
-                appears
-                    | AddWatchFlags::IN_CLOSE_WRITE
-                    | AddWatchFlags::IN_DELETE
-                    | AddWatchFlags::IN_MOVED_FROM
+                file_events()
             } else {
                 appears
             } | gone
@@ -62,12 +74,45 @@ impl Watch {
             match self.inotify.add_watch(dir, mask) {
                 Ok(wd) => {
                     self.watched = Some((wd, dir.to_owned()));
+                    self.retarget();
                     return Ok(());
                 }
                 Err(e) => error = e,
             }
         }
         Err(error)
+    }
+
+    /// Watches the directory of the file config.toml links to, if it is a
+    /// link to a file that exists.
+    fn retarget(&mut self) {
+        let main = self.watched.as_ref().map(|(wd, _)| *wd);
+        if let Some((wd, _)) = self.target.take()
+            && Some(wd) != main
+        {
+            let _ = self.inotify.rm_watch(wd);
+        }
+        let link = self.dir.join(FILE);
+        if !std::fs::symlink_metadata(&link).is_ok_and(|m| m.file_type().is_symlink()) {
+            return;
+        }
+        let Ok(real) = std::fs::canonicalize(&link) else {
+            return;
+        };
+        let (Some(parent), Some(name)) = (real.parent(), real.file_name()) else {
+            return;
+        };
+        // inotify gives the same descriptor for a directory watched
+        // already, the config directory too: add to its events, keep them.
+        let mask = file_events()
+            | AddWatchFlags::IN_DELETE_SELF
+            | AddWatchFlags::IN_MOVE_SELF
+            | AddWatchFlags::IN_ONLYDIR
+            // nix lacks IN_MASK_ADD.
+            | AddWatchFlags::from_bits_retain(libc::IN_MASK_ADD);
+        if let Ok(wd) = self.inotify.add_watch(parent, mask) {
+            self.target = Some((wd, name.to_owned()));
+        }
     }
 
     /// Watches again after the watched directory changed; says so if
@@ -104,14 +149,30 @@ impl Watch {
             self.rearm();
             return true;
         }
+        let name = event.name.as_deref();
+        // The file config.toml links to. Its directory may be the config
+        // directory, so this does not end there.
+        let mut target = false;
+        if let Some((wd, file)) = &self.target
+            && event.wd == *wd
+        {
+            if event.mask.intersects(
+                AddWatchFlags::IN_DELETE_SELF
+                    | AddWatchFlags::IN_MOVE_SELF
+                    | AddWatchFlags::IN_IGNORED,
+            ) {
+                self.retarget();
+                return true;
+            }
+            target = name == Some(file.as_os_str());
+        }
         let Some((wd, dir)) = &self.watched else {
-            return false;
+            return target;
         };
         if event.wd != *wd {
-            // From a watch already removed.
-            return false;
+            // The target's directory, or a watch already removed.
+            return target;
         }
-        let name = event.name.as_deref();
         let gone =
             AddWatchFlags::IN_DELETE_SELF | AddWatchFlags::IN_MOVE_SELF | AddWatchFlags::IN_IGNORED;
         if event.mask.intersects(gone) {
@@ -119,7 +180,12 @@ impl Watch {
             return true;
         }
         if *dir == self.dir {
-            return name == Some(OsStr::new(FILE));
+            if name == Some(OsStr::new(FILE)) {
+                // Maybe a link now, or to somewhere else.
+                self.retarget();
+                return true;
+            }
+            return target;
         }
         // A directory appeared above the config directory: if it is the
         // next one on the way, watch closer. The file may be in it already.
@@ -179,6 +245,62 @@ mod tests {
         assert!(watch.read(), "written after the rename");
         fs::remove_file(dir.join(FILE)).unwrap();
         assert!(watch.read(), "removed");
+    }
+
+    #[test]
+    fn a_linked_config_is_watched_where_it_lives() {
+        use std::os::unix::fs::symlink;
+        let scratch = Scratch::new("link");
+        let dir = scratch.0.join("owlterm");
+        let dotfiles = scratch.0.join("dotfiles");
+        fs::create_dir(&dir).unwrap();
+        fs::create_dir(&dotfiles).unwrap();
+        fs::write(dotfiles.join("owlterm.toml"), "a").unwrap();
+        fs::write(dotfiles.join("other.toml"), "a").unwrap();
+        symlink(dotfiles.join("owlterm.toml"), dir.join(FILE)).unwrap();
+        let mut watch = Watch::new(dir.clone()).unwrap();
+        fs::write(dotfiles.join("owlterm.toml"), "b").unwrap();
+        assert!(watch.read(), "the target written");
+        fs::write(dotfiles.join("README"), "b").unwrap();
+        assert!(!watch.read(), "another file beside it");
+        fs::write(dotfiles.join(".owlterm.toml.swp"), "c").unwrap();
+        fs::rename(
+            dotfiles.join(".owlterm.toml.swp"),
+            dotfiles.join("owlterm.toml"),
+        )
+        .unwrap();
+        assert!(watch.read(), "the target saved by rename");
+        // The link now leads elsewhere, as ln -sf leaves it.
+        symlink(dotfiles.join("other.toml"), dir.join("link.tmp")).unwrap();
+        fs::rename(dir.join("link.tmp"), dir.join(FILE)).unwrap();
+        assert!(watch.read(), "relinked");
+        fs::write(dotfiles.join("other.toml"), "d").unwrap();
+        assert!(watch.read(), "the new target");
+        fs::write(dotfiles.join("owlterm.toml"), "d").unwrap();
+        assert!(!watch.read(), "the old target");
+    }
+
+    #[test]
+    fn a_link_within_the_config_directory() {
+        use std::os::unix::fs::symlink;
+        let scratch = Scratch::new("samedir");
+        let dir = scratch.0.join("owlterm");
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("dark.toml"), "a").unwrap();
+        symlink("dark.toml", dir.join(FILE)).unwrap();
+        let mut watch = Watch::new(dir.clone()).unwrap();
+        fs::write(dir.join("dark.toml"), "b").unwrap();
+        assert!(watch.read(), "the target written");
+        fs::write(dir.join("light.toml"), "b").unwrap();
+        assert!(!watch.read(), "another file");
+        // A plain file replaces the link; the directory's own watch stays.
+        fs::write(dir.join("new.tmp"), "c").unwrap();
+        fs::rename(dir.join("new.tmp"), dir.join(FILE)).unwrap();
+        assert!(watch.read(), "replaced");
+        fs::write(dir.join(FILE), "d").unwrap();
+        assert!(watch.read(), "written after");
+        fs::write(dir.join("dark.toml"), "e").unwrap();
+        assert!(!watch.read(), "no longer the target");
     }
 
     #[test]
