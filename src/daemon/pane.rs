@@ -115,12 +115,9 @@ impl Pane {
         let mut cmd = tokio::process::Command::new(opts.shell);
         cmd.env("TERM", "xterm-256color")
             .env("COLORTERM", "truecolor")
+            .env("TERM_PROGRAM", "owlterm")
+            .env("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION"))
             .env("OWLTERM_PANE", id.to_string())
-            // The grid reflows wrapped lines on resize (alacritty_terminal).
-            // fish only knows that for a few terminals; otherwise it redraws
-            // its prompt on SIGWINCH as well and races the reflow, leaving
-            // prompt fragments behind.
-            .env("fish_handle_reflow", "0")
             .stdin(pty.slave.try_clone()?)
             .stdout(pty.slave.try_clone()?)
             .stderr(pty.slave);
