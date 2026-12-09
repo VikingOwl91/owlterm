@@ -78,7 +78,7 @@ fn named_key(key: NamedKey, mods: Mods, app_cursor: bool) -> Vec<u8> {
         NamedKey::Enter => alt(b"\r"),
         NamedKey::Backspace if mods.ctrl => alt(b"\x08"),
         NamedKey::Backspace => alt(b"\x7f"),
-        NamedKey::Tab if mods.shift => b"\x1b[Z".to_vec(),
+        NamedKey::Tab if mods.shift => alt(b"\x1b[Z"),
         NamedKey::Tab => alt(b"\t"),
         NamedKey::Escape => alt(b"\x1b"),
         NamedKey::Up => cursor('A'),
@@ -419,6 +419,14 @@ mod tests {
             b"\x7f"
         );
         assert_eq!(legacy_enc(&named(NamedKey::Tab, SHIFT_), false), b"\x1b[Z");
+        let alt_shift = Mods {
+            alt: true,
+            ..SHIFT_
+        };
+        assert_eq!(
+            legacy_enc(&named(NamedKey::Tab, alt_shift), false),
+            b"\x1b\x1b[Z"
+        );
         assert_eq!(
             legacy_enc(&named(NamedKey::Delete, NONE), false),
             b"\x1b[3~"
