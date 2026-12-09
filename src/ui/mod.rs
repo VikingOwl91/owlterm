@@ -7,6 +7,7 @@
 
 mod clipboard;
 mod keyboard;
+mod pointer;
 mod render;
 
 use std::collections::HashMap;
@@ -23,8 +24,10 @@ use smithay_client_toolkit::reexports::calloop::{EventLoop, LoopHandle, channel}
 use smithay_client_toolkit::reexports::calloop_wayland_source::WaylandSource;
 use smithay_client_toolkit::reexports::client::globals::registry_queue_init;
 use smithay_client_toolkit::reexports::client::protocol::{
-    wl_keyboard, wl_output, wl_seat, wl_shm, wl_surface,
+    wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface,
 };
+use smithay_client_toolkit::reexports::protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::WpCursorShapeDeviceV1;
+use smithay_client_toolkit::seat::pointer::cursor_shape::CursorShapeManager;
 use smithay_client_toolkit::reexports::client::{Connection, QueueHandle};
 use smithay_client_toolkit::registry::{ProvidesRegistryState, RegistryState};
 use smithay_client_toolkit::seat::keyboard::{
@@ -150,6 +153,10 @@ pub fn run(paths: Paths, args: UiArgs) -> Result<()> {
         serial: 0,
         mods: Modifiers::default(),
         keymap: keyboard::Keymap::default(),
+        wl_pointer: None,
+        pointer: pointer::Pointer::default(),
+        cursor_shapes: CursorShapeManager::bind(&globals, &qh).ok(),
+        cursor_shape_device: None,
         swallowed_keys: Vec::new(),
         glyphs,
         width: 800,
@@ -236,6 +243,11 @@ struct App {
     serial: u32,
     mods: Modifiers,
     keymap: keyboard::Keymap,
+    wl_pointer: Option<wl_pointer::WlPointer>,
+    pointer: pointer::Pointer,
+    /// For the text cursor over the window; None without cursor-shape-v1.
+    cursor_shapes: Option<CursorShapeManager>,
+    cursor_shape_device: Option<WpCursorShapeDeviceV1>,
     /// Keys whose press the program did not get (owlterm shortcuts, keys
     /// inside a compose sequence): their release is swallowed too.
     swallowed_keys: Vec<u32>,
@@ -524,6 +536,12 @@ impl SeatHandler for App {
                 .as_ref()
                 .map(|m| m.get_data_device(qh, &seat));
         }
+        if cap == Capability::Pointer && self.wl_pointer.is_none() {
+            match self.seat.get_pointer(qh, &seat) {
+                Ok(p) => self.wl_pointer = Some(p),
+                Err(e) => eprintln!("owlterm: pointer: {e}"),
+            }
+        }
         if cap == Capability::Keyboard && self.keyboard.is_none() {
             let repeat = Box::new(|app: &mut App, _: &wl_keyboard::WlKeyboard, event| {
                 app.on_key(event, KeyAction::Repeat)
@@ -557,6 +575,15 @@ impl SeatHandler for App {
             // main loop can drop it safely.
             kb.release();
             self.released_keyboards.push(kb);
+        }
+        if cap == Capability::Pointer
+            && let Some(p) = self.wl_pointer.take()
+        {
+            if let Some(device) = self.cursor_shape_device.take() {
+                device.destroy();
+            }
+            p.release();
+            self.pointer = pointer::Pointer::default();
         }
     }
     fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}

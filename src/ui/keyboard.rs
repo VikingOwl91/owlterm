@@ -70,14 +70,7 @@ impl Keymap {
                 .filter(|&c| c != base && !c.is_control()),
             _ => None,
         };
-        let mut mods = Mods {
-            ctrl: mods.ctrl,
-            alt: mods.alt,
-            shift: mods.shift,
-            logo: mods.logo,
-            caps_lock: mods.caps_lock,
-            num_lock: mods.num_lock,
-        };
+        let mut mods = self::mods(mods);
         // Wayland sends the modifier state after the key that changes it;
         // the protocol wants a modifier key's own event to include it.
         let down = action != KeyAction::Release;
@@ -146,6 +139,17 @@ fn named_key(sym: Keysym) -> Option<NamedKey> {
         Keysym::ISO_Level5_Shift => IsoLevel5Shift,
         _ => return None,
     })
+}
+
+pub fn mods(m: Modifiers) -> Mods {
+    Mods {
+        ctrl: m.ctrl,
+        alt: m.alt,
+        shift: m.shift,
+        logo: m.logo,
+        caps_lock: m.caps_lock,
+        num_lock: m.num_lock,
+    }
 }
 
 #[cfg(test)]

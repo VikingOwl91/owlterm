@@ -4,6 +4,7 @@
 
 mod keys;
 mod layout;
+mod mouse;
 mod pane;
 mod xtversion;
 
@@ -17,10 +18,26 @@ use anyhow::{Context, Result, bail};
 use tokio::net::UnixListener;
 use tokio::sync::{broadcast, mpsc, watch};
 
-use crate::proto::{self, ClientMsg, Layout, PaneId, PaneInfo, ServerMsg};
+use crate::proto::{
+    self, ClientMsg, Key, KeyInput, Layout, Mods, MouseAction, MouseButton, MouseInput, NamedKey,
+    PaneId, PaneInfo, ServerMsg,
+};
 use crate::transport::{self, BoxRead, BoxWrite, Paths};
 use layout::Node;
 use pane::{Pane, SpawnOpts};
+
+/// Arrow keys sent per wheel step to a full-screen program that asked for
+/// alternate scrolling.
+const WHEEL_LINES: usize = 3;
+
+/// A client's pointer button held down: its events stay with the pane and
+/// the receiver (program or owlterm) chosen at the press.
+#[derive(Clone, Copy, Debug)]
+struct Grab {
+    pane: PaneId,
+    button: Option<MouseButton>,
+    report: bool,
+}
 
 pub struct DaemonOpts {
     pub paths: Paths,
@@ -204,6 +221,74 @@ impl Server {
             inner.focused = Some(next);
             drop(inner);
             self.bump_layout();
+        }
+    }
+
+    fn focus_pane(&self, id: PaneId) {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.focused != Some(id) && inner.panes.contains_key(&id) {
+            inner.focused = Some(id);
+            drop(inner);
+            self.bump_layout();
+        }
+    }
+
+    /// A pointer event from a client. Events for a pane that is gone are
+    /// dropped: the client may not have seen the new layout yet.
+    fn mouse(&self, input: MouseInput, grab: &mut Option<Grab>) {
+        let wheel = matches!(
+            input.button,
+            Some(MouseButton::WheelUp | MouseButton::WheelDown)
+        );
+        let held = grab.filter(|_| input.action != MouseAction::Press || wheel);
+        let pane_id = held.map_or(input.pane, |g| g.pane);
+        let Ok(pane) = self.pane(Some(pane_id)) else {
+            *grab = None;
+            return;
+        };
+        let (modes, alternate_scroll) = pane.mouse_modes();
+        // A button press decides who gets the events until its release:
+        // the program, or owlterm when it asks for none or Shift is held.
+        let report = match held {
+            Some(g) => g.report,
+            None => modes.reporting() && !input.mods.shift,
+        };
+        if input.action == MouseAction::Press && !wheel {
+            self.focus_pane(pane_id);
+            *grab = Some(Grab {
+                pane: pane_id,
+                button: input.button,
+                report,
+            });
+        }
+        if input.action == MouseAction::Release && held.is_some_and(|g| g.button == input.button) {
+            *grab = None;
+        }
+        // Coordinates may be from before a resize.
+        let (cols, rows) = pane.size();
+        let col = input.col.min(cols.saturating_sub(1));
+        let row = input.row.min(rows.saturating_sub(1));
+        if report {
+            let event = mouse::Event {
+                col,
+                row,
+                button: input.button,
+                action: input.action,
+                mods: input.mods,
+            };
+            if let Some(bytes) = mouse::encode(event, modes) {
+                pane.write(bytes);
+            }
+        } else if wheel && alternate_scroll && input.action == MouseAction::Press {
+            let key = match input.button {
+                Some(MouseButton::WheelUp) => NamedKey::Up,
+                _ => NamedKey::Down,
+            };
+            let arrow = keys::encode(
+                &KeyInput::press(Key::Named(key), Mods::default()),
+                pane.key_modes(),
+            );
+            pane.write(arrow.repeat(WHEEL_LINES));
         }
     }
 
@@ -424,6 +509,7 @@ async fn handle(
     .await?;
 
     let mut window: Option<WindowGuard> = None;
+    let mut grab: Option<Grab> = None;
     let (tx, rx) = mpsc::unbounded_channel::<Out>();
     let writer = tokio::spawn(writer(srv.clone(), wr, rx));
 
@@ -466,6 +552,7 @@ async fn handle(
                 }
                 ClientMsg::Ping => reply(ServerMsg::Pong)?,
                 ClientMsg::Paste(text) => srv.pane(None)?.paste(&text),
+                ClientMsg::Mouse(input) => srv.mouse(input, &mut grab),
                 ClientMsg::Shutdown => {
                     let _ = srv.shutdown.send(true);
                     reply(ServerMsg::Pong)?;

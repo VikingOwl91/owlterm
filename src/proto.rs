@@ -6,7 +6,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub type PaneId = u32;
 
-pub const VERSION: u32 = 4;
+pub const VERSION: u32 = 5;
 const MAX_FRAME: usize = 16 << 20;
 
 /// How a pane is split. `Horizontal` puts the new pane to the right,
@@ -112,6 +112,41 @@ pub struct KeyInput {
     pub text: String,
 }
 
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MouseButton {
+    Left,
+    Middle,
+    Right,
+    WheelUp,
+    WheelDown,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MouseAction {
+    Press,
+    Release,
+    Motion,
+}
+
+/// A pointer event on a pane's cell. The daemon reports it to the program
+/// if it asked for mouse events, unless Shift is held; otherwise it is
+/// owlterm's (focus, selection, scrolling).
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MouseInput {
+    pub pane: PaneId,
+    pub col: u16,
+    pub row: u16,
+    /// In the right half of the cell, which decides whether a selection
+    /// boundary takes the cell.
+    pub right_half: bool,
+    /// The button pressed or released; for motion, the one held, if any.
+    pub button: Option<MouseButton>,
+    pub action: MouseAction,
+    /// 1, 2 or 3 for a single, double or triple click.
+    pub clicks: u8,
+    pub mods: Mods,
+}
+
 impl KeyInput {
     /// A press that types nothing itself, as `ctl key` sends.
     pub fn press(key: Key, mods: Mods) -> Self {
@@ -160,6 +195,7 @@ pub enum ClientMsg {
     Shutdown,
     /// Clipboard text for the focused pane.
     Paste(String),
+    Mouse(MouseInput),
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]

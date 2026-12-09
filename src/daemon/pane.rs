@@ -19,7 +19,7 @@ use anyhow::{Context, Result};
 use tokio::io::unix::AsyncFd;
 use tokio::sync::{broadcast, mpsc, watch};
 
-use super::{keys, xtversion};
+use super::{keys, mouse, xtversion};
 use crate::proto::{self, PaneId, Screen};
 
 pub struct Size {
@@ -301,6 +301,21 @@ impl Pane {
             .mode()
             .contains(TermMode::BRACKETED_PASTE);
         self.write(paste_bytes(text, bracketed));
+    }
+
+    /// What the program wants from the mouse, and whether the wheel should
+    /// scroll it with arrow keys (alternate screen with mode 1007).
+    pub fn mouse_modes(&self) -> (mouse::Modes, bool) {
+        let mode = *self.term.lock().unwrap().mode();
+        let modes = mouse::Modes {
+            click: mode.contains(TermMode::MOUSE_REPORT_CLICK),
+            drag: mode.contains(TermMode::MOUSE_DRAG),
+            motion: mode.contains(TermMode::MOUSE_MOTION),
+            sgr: mode.contains(TermMode::SGR_MOUSE),
+            utf8: mode.contains(TermMode::UTF8_MOUSE),
+        };
+        let alternate_scroll = mode.contains(TermMode::ALT_SCREEN | TermMode::ALTERNATE_SCROLL);
+        (modes, alternate_scroll)
     }
 
     pub fn key_modes(&self) -> keys::Modes {
