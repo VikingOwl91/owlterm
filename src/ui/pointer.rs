@@ -14,6 +14,7 @@ use smithay_client_toolkit::shell::WaylandSurface;
 
 use smithay_client_toolkit::reexports::calloop::timer::{TimeoutAction, Timer};
 
+use super::links::{self, Cells, Link};
 use super::{App, keyboard};
 use crate::proto::{
     ClientMsg, GridPoint, MODE_ALT_SCREEN, MODE_MOUSE, MODE_VI, MouseAction, MouseButton,
@@ -53,11 +54,27 @@ pub struct Pointer {
     drag: Option<Drag>,
     /// A timer scrolls while a drag is past the pane's top or bottom.
     autoscroll: bool,
+    /// The link under the pointer and its pane.
+    hover: Option<(PaneId, Link)>,
+    /// From the last enter, to set the pointer's shape with.
+    enter_serial: Option<u32>,
 }
 
 impl Pointer {
     pub fn drag_pane(&self) -> Option<PaneId> {
         self.drag.map(|d| d.pane)
+    }
+
+    /// The pane the pointer is over.
+    pub fn pane(&self) -> Option<PaneId> {
+        self.last.map(|c| c.pane)
+    }
+
+    /// The cells of the link under the pointer.
+    pub fn hover(&self) -> Option<(PaneId, Cells)> {
+        self.hover
+            .as_ref()
+            .map(|(pane, link)| (*pane, link.cells.clone()))
     }
 }
 
@@ -247,15 +264,47 @@ impl App {
         }));
     }
 
+    /// Shows the link under the pointer, if any: underlined, with a hand
+    /// for a pointer. None while a button is held.
+    pub fn update_hover(&mut self) {
+        let hover = self
+            .pointer
+            .last
+            .filter(|_| self.pointer.held.is_none())
+            .and_then(|cell| {
+                let screen = self.screens.get(&cell.pane)?;
+                Some((cell.pane, links::at(screen, cell.col, cell.row)?))
+            });
+        if hover == self.pointer.hover {
+            return;
+        }
+        if let (Some(device), Some(serial)) = (&self.cursor_shape_device, self.pointer.enter_serial)
+        {
+            device.set_shape(
+                serial,
+                if hover.is_some() {
+                    Shape::Pointer
+                } else {
+                    Shape::Text
+                },
+            );
+        }
+        self.pointer.hover = hover;
+        self.request_redraw();
+    }
+
     fn pointer_moved(&mut self) {
         let Some(cell) = self.cell_at(self.pointer.pos) else {
-            return;
+            // Over the padding or a gap: no cell, no link.
+            self.pointer.last = None;
+            return self.update_hover();
         };
         self.autoscroll();
         if self.pointer.last == Some(cell) {
             return;
         }
         self.pointer.last = Some(cell);
+        self.update_hover();
         if self.pointer.drag.is_some() {
             return self.follow_drag();
         }
@@ -267,6 +316,16 @@ impl App {
         let Some(cell) = self.cell_at(self.pointer.pos) else {
             return;
         };
+        // Ctrl+click opens the link, and the program does not see it.
+        if button == MouseButton::Left
+            && self.mods.ctrl
+            && let Some((_, link)) = &self.pointer.hover
+        {
+            if let Err(e) = link.open() {
+                self.notify(e);
+            }
+            return;
+        }
         let clicks = match self.pointer.last_click {
             Some((t, c, n))
                 if button == MouseButton::Left
@@ -281,6 +340,7 @@ impl App {
         self.pointer.last_click = Some((time, cell, clicks));
         self.pointer.held = Some((button, cell.pane));
         self.pointer.last = Some(cell);
+        self.update_hover();
         if button == MouseButton::Left
             && self.selects(cell.pane)
             && let Some(anchor) = self.text_end(cell)
@@ -310,6 +370,7 @@ impl App {
                 self.send_mouse(cell, Some(button), MouseAction::Release, 0);
             }
             self.pointer.held = None;
+            self.update_hover();
         }
     }
 
@@ -368,6 +429,9 @@ impl PointerHandler for App {
             self.pointer.pos = event.position;
             match event.kind {
                 PointerEventKind::Enter { serial } => {
+                    self.pointer.enter_serial = Some(serial);
+                    // The shape is set again below if there is a link.
+                    self.pointer.hover = None;
                     if let Some(manager) = &self.cursor_shapes {
                         let device = self
                             .cursor_shape_device
@@ -379,6 +443,7 @@ impl PointerHandler for App {
                 PointerEventKind::Leave { .. } => {
                     self.pointer_cancel();
                     self.pointer.last = None;
+                    self.update_hover();
                 }
                 PointerEventKind::Motion { .. } => self.pointer_moved(),
                 PointerEventKind::Press {

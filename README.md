@@ -63,6 +63,7 @@ Keys in the window:
 | Ctrl+Shift+C | copy the selection |
 | Ctrl+Shift+V | paste the clipboard (bracketed when the program asks for it) |
 | Ctrl+Shift+arrows / H J K L | move focus |
+| Ctrl+click on a link | open it with `xdg-open` |
 
 Panes are divided by a thin grey line; the focused pane's lines are blue
 and its cursor is solid, the others show a hollow block.
@@ -120,6 +121,13 @@ XTVERSION (`CSI > q`) with `owlterm <version>`.
 Underlines come in the styles programs ask for with `CSI 4:x m`
 (single, double, curly, dotted, dashed), in the colour set with `SGR 58`
 or else the text's, so editors can mark spelling and diagnostics.
+
+Links are underlined under the pointer, which turns into a hand: OSC 8
+hyperlinks (`ls --hyperlink`, compilers, `gh`) and `http://`, `https://`
+and `mailto:` URLs in the text, also across wrapped lines. Ctrl+click opens
+one, but only those three schemes: a program cannot get a `file:` or other
+handler run by a click, whatever the link's text shows. A link that does
+not open says so in the banner.
 
 The kitty keyboard protocol (`CSI > flags u`, all five enhancements) is
 supported, so editors and shells that ask for it (fish, Neovim, Helix and

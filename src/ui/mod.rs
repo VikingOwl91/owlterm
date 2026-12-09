@@ -8,6 +8,7 @@
 mod clipboard;
 mod config;
 mod keyboard;
+mod links;
 mod pointer;
 mod render;
 mod scale;
@@ -424,6 +425,10 @@ impl App {
                 if self.pointer.drag_pane() == Some(pane) {
                     self.follow_drag();
                 }
+                // The text under the pointer may have changed.
+                if self.pointer.pane() == Some(pane) {
+                    self.update_hover();
+                }
             }
             ServerMsg::Error(e) => eprintln!("owlterm: daemon: {e}"),
             ServerMsg::Clipboard(text) => return self.copy(text),
@@ -483,9 +488,10 @@ impl App {
             alpha: self.alpha,
             cursor: self.cursor_shape,
         };
-        let cursor = render::CursorState {
+        let overlay = render::Overlay {
             visible: self.blink.on,
             focused: self.focused,
+            hover: self.pointer.hover(),
         };
         let damage = self.canvas.draw(
             &mut self.glyphs,
@@ -493,7 +499,7 @@ impl App {
             self.layout.as_ref(),
             &self.screens,
             banner.as_deref(),
-            cursor,
+            &overlay,
         );
 
         let complete = self
@@ -795,6 +801,21 @@ impl App {
         } else {
             0
         }
+    }
+
+    /// Shows `message` in the banner, unless it is there already.
+    fn notify(&mut self, message: String) {
+        eprintln!("owlterm: {message}");
+        if self.notices.contains(&message) {
+            return;
+        }
+        let had_banner = self.has_banner();
+        self.notices.push(message);
+        // A new banner takes a line from the grid.
+        if !had_banner && self.configured {
+            self.update_grid();
+        }
+        self.request_redraw();
     }
 
     fn dismiss_banner(&mut self) {

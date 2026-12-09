@@ -1,6 +1,7 @@
 //! CPU renderer: cell grid into an XRGB pixel buffer, glyphs via swash.
 
 use std::collections::HashMap;
+use std::ops::Range;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 
@@ -10,6 +11,7 @@ use swash::scale::{Render, ScaleContext, Source, StrikeWith};
 use swash::zeno::{Angle, Transform};
 use swash::{CacheKey, FontRef};
 
+use super::links::Cells;
 use crate::palette::Palette;
 use crate::proto::{
     CursorShape, FLAG_BOLD, FLAG_ITALIC, FLAG_WIDE, Layout, PaneId, PaneRect, Screen, SpanKind,
@@ -428,13 +430,27 @@ pub struct Look {
     pub cursor: CursorShape,
 }
 
-/// What changes the cursor without changing a screen.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct CursorState {
-    /// Off while blinking.
+/// What changes without a new screen.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Overlay {
+    /// The cursor, off while blinking.
     pub visible: bool,
     /// The window has the keyboard: else every cursor is hollow.
     pub focused: bool,
+    /// The link under the pointer: its pane, rows and columns.
+    pub hover: Option<(PaneId, Cells)>,
+}
+
+impl Overlay {
+    /// The columns of `row` in `pane` the pointer's link covers.
+    fn hovered(&self, pane: PaneId, row: u16) -> impl Iterator<Item = &Range<u16>> {
+        self.hover
+            .iter()
+            .filter(move |(p, _)| *p == pane)
+            .flat_map(|(_, cells)| cells)
+            .filter(move |(r, _)| *r == row)
+            .map(|(_, cols)| cols)
+    }
 }
 
 /// What is on the canvas, to redraw only what changes.
@@ -444,7 +460,7 @@ struct Drawn {
     look: Look,
     cell: (u32, u32),
     banner: Option<String>,
-    cursor: CursorState,
+    overlay: Overlay,
 }
 
 /// The window's pixels (0xRRGGBB) and what they show.
@@ -482,7 +498,7 @@ impl Canvas {
         layout: Option<&Layout>,
         screens: &HashMap<PaneId, Screen>,
         banner: Option<&str>,
-        cursor: CursorState,
+        overlay: &Overlay,
     ) -> Vec<Rect> {
         let Look {
             pad,
@@ -509,7 +525,9 @@ impl Canvas {
             self.px.fill(background);
             damage.push(self.full());
         }
-        let cursor_changed = previous.as_ref().is_some_and(|d| d.cursor != cursor);
+        let cursor_changed = previous.as_ref().is_some_and(|d| {
+            (d.overlay.visible, d.overlay.focused) != (overlay.visible, overlay.focused)
+        });
         // The banner has its own line: the panes start below it.
         let top = banner.map_or(0, |_| banner_height(glyphs));
         let mut frame = Frame {
@@ -563,15 +581,27 @@ impl Canvas {
                 y0,
                 cols: screen.cols.min(rect.cols) as u32,
                 rows: screen.rows.min(rect.rows) as u32,
-                active: focused && cursor.focused,
-                cursor_visible: cursor.visible,
+                active: focused && overlay.focused,
+                cursor_visible: overlay.visible,
                 shape: look.cursor,
+                overlay,
             };
             let cursor_row = |r: u32| screen.cursor.is_some_and(|k| u32::from(k.row) == r);
+            let hover_changed = |r: u16| {
+                previous.as_ref().is_some_and(|d| {
+                    d.overlay
+                        .hovered(rect.id, r)
+                        .ne(overlay.hovered(rect.id, r))
+                })
+            };
             // A changed row also changes what its glyphs overhang into
             // the rows next to it.
             let changed: Vec<bool> = (0..pane.rows)
-                .map(|r| row_changed(old, screen, r as u16) || (cursor_changed && cursor_row(r)))
+                .map(|r| {
+                    row_changed(old, screen, r as u16)
+                        || (cursor_changed && cursor_row(r))
+                        || hover_changed(r as u16)
+                })
                 .collect();
             for r in 0..pane.rows {
                 let near = r.saturating_sub(1) as usize..=(r as usize + 1).min(changed.len() - 1);
@@ -614,7 +644,7 @@ impl Canvas {
             look: *look,
             cell,
             banner: banner.map(str::to_owned),
-            cursor,
+            overlay: overlay.clone(),
         });
         if everything {
             damage.truncate(1);
@@ -813,6 +843,7 @@ struct Pane<'a> {
     cursor_visible: bool,
     /// Unless the program chose one.
     shape: CursorShape,
+    overlay: &'a Overlay,
 }
 
 impl Pane<'_> {
@@ -916,6 +947,14 @@ impl Pane<'_> {
                     .find(|(cols, _)| cols.contains(&(c as u16)))
                     .map_or(fg, |&(_, color)| self.palette.color(color, self.defaults));
                 draw_underline(frame, underline, (cx, cy + ch), cw, line, color);
+            }
+            // The link under the pointer, in the text's colour.
+            if self
+                .overlay
+                .hovered(self.screen.pane, r as u16)
+                .any(|cols| cols.contains(&(c as u16)))
+            {
+                frame.fill(cx, cy + ch - 2 * line, cw, line, fg);
             }
             match shape {
                 Some(CursorShape::Beam) => frame.fill(cx, cy, bar, ch, color),
@@ -1051,9 +1090,10 @@ mod tests {
     use super::*;
     use crate::proto::{self, Cell, Color};
 
-    const ON: CursorState = CursorState {
+    const ON: Overlay = Overlay {
         visible: true,
         focused: true,
+        hover: None,
     };
 
     fn screen(pane: PaneId, lines: &[&str], cursor: (u16, u16)) -> Screen {
@@ -1154,11 +1194,11 @@ mod tests {
         };
         let mut partial = Canvas::default();
         partial.resize(w, h);
-        partial.draw(&mut glyphs, &look, Some(&layout), &before, None, ON);
-        let damage = partial.draw(&mut glyphs, &look, Some(&layout), &after, None, ON);
+        partial.draw(&mut glyphs, &look, Some(&layout), &before, None, &ON);
+        let damage = partial.draw(&mut glyphs, &look, Some(&layout), &after, None, &ON);
         let mut full = Canvas::default();
         full.resize(w, h);
-        full.draw(&mut glyphs, &look, Some(&layout), &after, None, ON);
+        full.draw(&mut glyphs, &look, Some(&layout), &after, None, &ON);
         assert!(partial.px == full.px, "partial redraw differs");
         // Rows 0-3 of pane 1 only: 1 and 3 changed, 0 and 2 are next to them.
         assert_eq!(damage.len(), 4);
@@ -1166,19 +1206,19 @@ mod tests {
         // Nothing changed: nothing drawn.
         assert!(
             partial
-                .draw(&mut glyphs, &look, Some(&layout), &after, None, ON)
+                .draw(&mut glyphs, &look, Some(&layout), &after, None, &ON)
                 .is_empty()
         );
         // A banner covers the top and leaves nothing behind once dismissed.
         let banner = Some("config.toml line 3: unknown field `famliy`");
-        partial.draw(&mut glyphs, &look, Some(&layout), &after, banner, ON);
+        partial.draw(&mut glyphs, &look, Some(&layout), &after, banner, &ON);
         let band = banner_rect(&glyphs, w);
         let top = (band.h - 1) as usize * w as usize;
         let banner_px = OPAQUE | BANNER_BG;
         assert!(partial.px[..w as usize].iter().all(|&p| p == banner_px));
         assert!(partial.px[top..top + w as usize].contains(&banner_px));
         assert!(partial.px[..top].iter().any(|&p| p != banner_px));
-        partial.draw(&mut glyphs, &look, Some(&layout), &after, None, ON);
+        partial.draw(&mut glyphs, &look, Some(&layout), &after, None, &ON);
         assert!(partial.px == full.px, "the dismissed banner left a trace");
     }
 
@@ -1210,7 +1250,7 @@ mod tests {
         };
         let mut canvas = Canvas::default();
         canvas.resize(200, 40);
-        canvas.draw(&mut glyphs, &look, Some(&layout), &screens, None, ON);
+        canvas.draw(&mut glyphs, &look, Some(&layout), &screens, None, &ON);
         let (cw, ch) = (glyphs.cell_w, glyphs.cell_h);
         let at = |col: u32, x: u32| canvas.px[((4 + ch / 2) * 200 + 4 + col * cw + x) as usize];
         let alpha = |p: u32| p >> 24;
@@ -1252,10 +1292,10 @@ mod tests {
             cursor,
         };
         let (cw, ch) = (glyphs.cell_w, glyphs.cell_h);
-        let draw = |glyphs: &mut Glyphs, shape, state| {
+        let draw = |glyphs: &mut Glyphs, shape, state: Overlay| {
             let mut canvas = Canvas::default();
             canvas.resize(12 * cw, 3 * ch);
-            canvas.draw(glyphs, &look(shape), Some(&layout), &screens, None, state);
+            canvas.draw(glyphs, &look(shape), Some(&layout), &screens, None, &state);
             canvas
         };
         let fg = OPAQUE | Palette::default().fg;
@@ -1280,16 +1320,17 @@ mod tests {
             probe(&draw(&mut glyphs, CursorShape::Underline, ON)),
             (false, false, true)
         );
-        let off = CursorState {
+        let off = Overlay {
             visible: false,
             ..ON
         };
-        let hidden = draw(&mut glyphs, CursorShape::Block, off);
+        let hidden = draw(&mut glyphs, CursorShape::Block, off.clone());
         assert_eq!(probe(&hidden), (false, false, false));
         // Unfocused: a hollow block, blinking or not.
-        let unfocused = CursorState {
+        let unfocused = Overlay {
             visible: false,
             focused: false,
+            hover: None,
         };
         let hollow = draw(&mut glyphs, CursorShape::Beam, unfocused);
         let edge = hollow.px[((ch + ch / 2) * hollow.width + 2 * cw) as usize];
@@ -1303,7 +1344,7 @@ mod tests {
             Some(&layout),
             &screens,
             None,
-            off,
+            &off,
         );
         assert_eq!(damage.len(), 3, "the cursor's row and its neighbours");
         assert!(canvas.px == hidden.px);
@@ -1340,7 +1381,14 @@ mod tests {
         let (cw, ch) = (glyphs.cell_w, glyphs.cell_h);
         let mut canvas = Canvas::default();
         canvas.resize(21 * cw, 3 * ch);
-        canvas.draw(&mut glyphs, &look, Some(&layout), &HashMap::new(), None, ON);
+        canvas.draw(
+            &mut glyphs,
+            &look,
+            Some(&layout),
+            &HashMap::new(),
+            None,
+            &ON,
+        );
         let px = |x: u32, y: u32| canvas.px[(y * canvas.width + x) as usize] & 0xff_ffff;
         let (vx, hy) = (10 * cw + (cw - 1) / 2, ch + (ch - 1) / 2);
         assert_eq!(px(vx, ch / 2), DIVIDER, "between 1 and 2");
@@ -1411,7 +1459,7 @@ mod tests {
         let mut canvas = Canvas::default();
         canvas.resize(12 * cw, ch);
         let screens = HashMap::from([(1, screen)]);
-        canvas.draw(&mut glyphs, &look, Some(&layout), &screens, None, ON);
+        canvas.draw(&mut glyphs, &look, Some(&layout), &screens, None, &ON);
         let bg = Palette::default().bg;
         // Per style, two cells wide: the rows with ink, and the colours.
         let ink = |i: u32| {
@@ -1476,6 +1524,70 @@ mod tests {
             "{dashes:?}"
         );
         assert!(dashes.contains(&3));
+    }
+
+    #[test]
+    fn the_hovered_link_is_underlined_and_only_its_rows_redrawn() {
+        let Ok(mut glyphs) = Glyphs::load(16.0, None) else {
+            return eprintln!("no font, skipped");
+        };
+        let mut screen = screen(1, &["", "", "", "", ""], (0, 0));
+        screen.cursor = None;
+        screen.cells.fill(Cell {
+            ch: ' ',
+            fg: Color::Fg,
+            bg: Color::Bg,
+            flags: 0,
+        });
+        let layout = Layout {
+            cols: 12,
+            rows: 5,
+            focused: Some(1),
+            panes: vec![PaneRect {
+                id: 1,
+                x: 0,
+                y: 0,
+                cols: 12,
+                rows: 5,
+            }],
+        };
+        let look = Look {
+            pad: 0,
+            window_bg: WINDOW_BG,
+            palette: Palette::default(),
+            alpha: 255,
+            cursor: CursorShape::Block,
+        };
+        let (cw, ch) = (glyphs.cell_w, glyphs.cell_h);
+        let screens = HashMap::from([(1, screen)]);
+        let mut canvas = Canvas::default();
+        canvas.resize(12 * cw, 5 * ch);
+        canvas.draw(&mut glyphs, &look, Some(&layout), &screens, None, &ON);
+        let plain = canvas.px.clone();
+        let over = Overlay {
+            hover: Some((1, vec![(0, 9..12), (1, 0..4)])),
+            ..ON
+        };
+        let damage = canvas.draw(&mut glyphs, &look, Some(&layout), &screens, None, &over);
+        // Rows 0 and 1, and row 2 for what they overhang.
+        assert_eq!(damage.len(), 3);
+        let fg = Palette::default().fg;
+        let lit = |c: &Canvas, col: u32, row: u32| {
+            c.px[((row * ch + ch - 2) * c.width + col * cw + cw / 2) as usize] & 0xff_ffff == fg
+        };
+        for (row, col, on) in [
+            (0, 8, false),
+            (0, 9, true),
+            (0, 11, true),
+            (1, 0, true),
+            (1, 3, true),
+            (1, 4, false),
+        ] {
+            assert_eq!(lit(&canvas, col, row), on, "row {row} col {col}");
+        }
+        // Off again: as before.
+        canvas.draw(&mut glyphs, &look, Some(&layout), &screens, None, &ON);
+        assert!(canvas.px == plain);
     }
 
     #[test]
