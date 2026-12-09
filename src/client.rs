@@ -1,12 +1,12 @@
 //! Client side shared by `ctl` and the UI: connect, handshake, start a daemon.
 
-use std::io::Read;
 use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use tokio::io::AsyncReadExt;
 
 use crate::proto::{self, ClientMsg, ServerMsg};
 use crate::ready;
@@ -84,18 +84,15 @@ pub async fn spawn_daemon(paths: &Paths, socket: Option<&Path>, flags: &[String]
     // Only the daemon holds the write end now, so its exit means EOF here.
     drop(ready_wr);
 
-    let mut ready_rd = std::fs::File::from(ready_rd);
-    let wait = tokio::task::spawn_blocking(move || {
-        let mut byte = [0u8; 1];
-        ready_rd.read(&mut byte)
-    });
-    match tokio::time::timeout(READY_TIMEOUT, wait).await {
-        Ok(Ok(Ok(1))) => Ok(()),
-        Ok(Ok(Ok(_))) => {
+    // Non-blocking, so the timeout really ends the wait.
+    let mut ready_rd = tokio::net::unix::pipe::Receiver::from_owned_fd(ready_rd)?;
+    let mut byte = [0u8; 1];
+    match tokio::time::timeout(READY_TIMEOUT, ready_rd.read(&mut byte)).await {
+        Ok(Ok(1)) => Ok(()),
+        Ok(Ok(_)) => {
             let status = child.wait()?;
             bail!("daemon exited with {status}, see {}", log_path.display())
         }
-        Ok(Ok(Err(e))) => Err(e).context("waiting for the daemon"),
         Ok(Err(e)) => Err(e).context("waiting for the daemon"),
         Err(_) => bail!(
             "daemon did not come up within {}s, see {}",
