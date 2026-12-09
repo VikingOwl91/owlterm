@@ -21,6 +21,7 @@ macro_rules! outln {
 mod client;
 mod ctl;
 mod daemon;
+mod palette;
 mod proto;
 mod ready;
 mod transport;

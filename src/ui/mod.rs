@@ -47,6 +47,7 @@ use smithay_client_toolkit::shm::{Shm, ShmHandler};
 use smithay_client_toolkit::{delegate_registry, registry_handlers};
 use tokio::sync::mpsc;
 
+use crate::palette::Palette;
 use crate::proto::{
     self, Bootstrap, ClientMsg, Direction, KeyAction, Layout, PaneId, Screen, ServerMsg, SplitDir,
 };
@@ -197,6 +198,7 @@ pub fn run(paths: Paths, args: UiArgs) -> Result<()> {
         font_family: config.font.family.clone(),
         padding: config.window.padding.unwrap_or(render::PADDING),
         window_bg: window_bg(config),
+        palette: Palette::new(&config.term()),
         config_stamp: loaded.stamp,
         config_problems: loaded.problems,
         notices,
@@ -310,6 +312,8 @@ struct App {
     padding: u32,
     /// Around and between the panes.
     window_bg: u32,
+    /// The colours this window draws with.
+    palette: Palette,
     /// The config file as last read, to see when it changes.
     config_stamp: Option<config::Stamp>,
     /// Why the config file did not load, shown in the banner.
@@ -410,10 +414,14 @@ impl App {
         self.canvas.resize(width, height);
         let pad = self.pad();
         let banner = self.banner();
+        let look = render::Look {
+            pad,
+            window_bg: self.window_bg,
+            palette: self.palette,
+        };
         let damage = self.canvas.draw(
             &mut self.glyphs,
-            pad,
-            self.window_bg,
+            &look,
             self.layout.as_ref(),
             &self.screens,
             banner.as_deref(),
@@ -705,6 +713,7 @@ impl App {
         }
         self.padding = config.window.padding.unwrap_or(render::PADDING);
         self.window_bg = window_bg(config);
+        self.palette = Palette::new(&config.term());
         self.send(ClientMsg::Config(config.term()));
         self.canvas.invalidate();
         if self.configured {

@@ -10,9 +10,10 @@ use swash::scale::{Render, ScaleContext, Source, StrikeWith};
 use swash::zeno::{Angle, Transform};
 use swash::{CacheKey, FontRef};
 
+use crate::palette::Palette;
 #[cfg(test)]
-use crate::proto::{Cell, PaneRect};
-use crate::proto::{FLAG_BOLD, FLAG_ITALIC, FLAG_UNDERLINE, Layout, PaneId, Screen};
+use crate::proto::PaneRect;
+use crate::proto::{FLAG_BOLD, FLAG_ITALIC, Layout, PaneId, Screen, Underline};
 
 /// Space around the grid, in logical pixels, unless configured.
 pub const PADDING: u32 = 4;
@@ -409,12 +410,21 @@ pub struct Rect {
     pub h: u32,
 }
 
+/// How a window looks, whatever it shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Look {
+    /// Space around the panes, in buffer pixels.
+    pub pad: u32,
+    /// Around and between the panes.
+    pub window_bg: u32,
+    pub palette: Palette,
+}
+
 /// What is on the canvas, to redraw only what changes.
 struct Drawn {
     layout: Layout,
     screens: HashMap<PaneId, Screen>,
-    pad: u32,
-    window_bg: u32,
+    look: Look,
     cell: (u32, u32),
     banner: Option<String>,
 }
@@ -450,12 +460,12 @@ impl Canvas {
     pub fn draw(
         &mut self,
         glyphs: &mut Glyphs,
-        pad: u32,
-        window_bg: u32,
+        look: &Look,
         layout: Option<&Layout>,
         screens: &HashMap<PaneId, Screen>,
         banner: Option<&str>,
     ) -> Vec<Rect> {
+        let Look { pad, window_bg, .. } = *look;
         let cell = (glyphs.cell_w, glyphs.cell_h);
         let Some(layout) = layout else {
             self.px.fill(window_bg);
@@ -464,8 +474,7 @@ impl Canvas {
         };
         let previous = self.drawn.take().filter(|d| {
             d.layout == *layout
-                && d.pad == pad
-                && d.window_bg == window_bg
+                && d.look == *look
                 && d.cell == cell
                 && d.banner.as_deref() == banner
         });
@@ -512,6 +521,8 @@ impl Canvas {
             let old = previous.as_ref().and_then(|d| d.screens.get(&rect.id));
             let pane = Pane {
                 screen,
+                palette: &look.palette,
+                defaults: look.palette.defaults(screen),
                 x0,
                 y0,
                 cols: screen.cols.min(rect.cols) as u32,
@@ -561,8 +572,7 @@ impl Canvas {
         self.drawn = Some(Drawn {
             layout: layout.clone(),
             screens: screens.clone(),
-            pad,
-            window_bg,
+            look: *look,
             cell,
             banner: banner.map(str::to_owned),
         });
@@ -623,22 +633,44 @@ fn draw_line(frame: &mut Frame, glyphs: &mut Glyphs, x: u32, y: u32, text: &str,
     }
 }
 
-/// Whether row `r` must be drawn again: no earlier screen of this size,
-/// other cells, or the cursor left or entered it.
+/// Whether row `r` must be drawn again: no earlier screen of this size or
+/// with other colours, other cells or spans, other selected cells, or the
+/// cursor left or entered it.
 fn row_changed(old: Option<&Screen>, new: &Screen, r: u16) -> bool {
-    let Some(old) = old.filter(|o| (o.cols, o.rows) == (new.cols, new.rows)) else {
+    let Some(old) = old.filter(|o| {
+        (o.cols, o.rows, o.fg, o.bg, o.cursor_color)
+            == (new.cols, new.rows, new.fg, new.bg, new.cursor_color)
+    }) else {
         return true;
     };
     let cols = new.cols as usize;
     let range = r as usize * cols..(r as usize + 1) * cols;
-    let on_row = |s: &Screen| s.cursor.is_some_and(|(_, cr)| cr == r);
+    let on_row = |s: &Screen| s.cursor.is_some_and(|c| c.row == r);
+    let spans = |s: &Screen| {
+        s.spans
+            .iter()
+            .filter(|s| s.row == r)
+            .copied()
+            .collect::<Vec<_>>()
+    };
     old.cells[range.clone()] != new.cells[range]
         || (old.cursor != new.cursor && (on_row(old) || on_row(new)))
+        || selected_columns(old, r) != selected_columns(new, r)
+        || spans(old) != spans(new)
+}
+
+/// The selected columns of row `r`, first and last.
+fn selected_columns(screen: &Screen, r: u16) -> Option<(u16, u16)> {
+    let line = i32::from(r) - screen.offset as i32;
+    screen.selection?.columns(line, screen.cols)
 }
 
 /// A pane's screen at its place in the window.
 struct Pane<'a> {
     screen: &'a Screen,
+    palette: &'a Palette,
+    /// The screen's default foreground and background.
+    defaults: (u32, u32),
     x0: u32,
     y0: u32,
     cols: u32,
@@ -647,25 +679,32 @@ struct Pane<'a> {
 }
 
 impl Pane<'_> {
+    /// Cell `c` of row `r`, and its colours as drawn.
+    fn cell(&self, r: u32, c: u32) -> (&crate::proto::Cell, (u32, u32)) {
+        let cell = &self.screen.cells[r as usize * self.screen.cols as usize + c as usize];
+        let selected = selected_columns(self.screen, r as u16)
+            .is_some_and(|(first, last)| (first..=last).contains(&(c as u16)));
+        (cell, self.palette.cell(cell, self.defaults, selected))
+    }
+
     /// Draws row `r`'s band: its backgrounds, then the glyphs of the rows
     /// around it as well, as tall or italic glyphs reach across the line.
     fn draw_band(&self, frame: &mut Frame, glyphs: &mut Glyphs, r: u32, line: u32) {
         let (cw, ch) = (glyphs.cell_w, glyphs.cell_h);
-        let stride = self.screen.cols as usize;
         for c in 0..self.cols {
-            let cell = &self.screen.cells[r as usize * stride + c as usize];
-            frame.fill(self.x0 + c * cw, self.y0 + r * ch, cw, ch, cell.bg);
+            let (_, (_, bg)) = self.cell(r, c);
+            frame.fill(self.x0 + c * cw, self.y0 + r * ch, cw, ch, bg);
         }
         for row in r.saturating_sub(1)..(r + 2).min(self.rows) {
             self.draw_text(frame, glyphs, row, line);
         }
         if !self.focused
-            && let Some((c, cr)) = self.screen.cursor
-            && (c as u32) < self.cols
-            && cr as u32 == r
+            && let Some(cursor) = self.screen.cursor
+            && (cursor.col as u32) < self.cols
+            && cursor.row as u32 == r
         {
             frame.outline(
-                self.x0 + c as u32 * cw,
+                self.x0 + cursor.col as u32 * cw,
                 self.y0 + r * ch,
                 cw,
                 ch,
@@ -678,16 +717,19 @@ impl Pane<'_> {
     /// The cursor block, glyphs and underlines of row `r`.
     fn draw_text(&self, frame: &mut Frame, glyphs: &mut Glyphs, r: u32, line: u32) {
         let (cw, ch) = (glyphs.cell_w, glyphs.cell_h);
-        let stride = self.screen.cols as usize;
         for c in 0..self.cols {
-            let cell = self.screen.cells[r as usize * stride + c as usize];
+            let (cell, (fg, bg)) = self.cell(r, c);
             let (cx, cy) = (self.x0 + c * cw, self.y0 + r * ch);
-            let cursor_here = self.focused && self.screen.cursor == Some((c as u16, r as u16));
+            let cursor_here = self.focused
+                && self
+                    .screen
+                    .cursor
+                    .is_some_and(|k| (k.col, k.row) == (c as u16, r as u16));
             let fg = if cursor_here {
-                frame.fill(cx, cy, cw, ch, cell.fg);
-                cell.bg
+                frame.fill(cx, cy, cw, ch, self.screen.cursor_color.unwrap_or(fg));
+                bg
             } else {
-                cell.fg
+                fg
             };
             if cell.ch != ' ' {
                 let ascent = glyphs.ascent;
@@ -705,7 +747,7 @@ impl Pane<'_> {
                     frame.image(gx, gy, image, fg);
                 }
             }
-            if cell.flags & FLAG_UNDERLINE != 0 {
+            if cell.underline() != Underline::None {
                 frame.fill(cx, cy + ch - 2 * line, cw, line, fg);
             }
         }
@@ -820,6 +862,7 @@ pub fn write_ppm(path: &std::path::Path, canvas: &Canvas) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::proto::{self, Cell, Color};
 
     fn screen(pane: PaneId, lines: &[&str], cursor: (u16, u16)) -> Screen {
         let (cols, rows) = (12u16, lines.len() as u16);
@@ -827,16 +870,20 @@ mod tests {
         for (r, line) in lines.iter().enumerate() {
             let mut chars = line.chars();
             for c in 0..cols {
-                cells.push(Cell {
+                let mut cell = Cell {
                     ch: chars.next().unwrap_or(' '),
-                    fg: 0xd8d8d8,
+                    fg: Color::Fg,
                     bg: if (r + c as usize).is_multiple_of(5) {
-                        0x334455
+                        Color::Rgb(0x334455)
                     } else {
-                        0x1c1c1c
+                        Color::Bg
                     },
-                    flags: [0, FLAG_BOLD, FLAG_ITALIC, FLAG_UNDERLINE][(r + c as usize) % 4],
-                });
+                    flags: [0, FLAG_BOLD, FLAG_ITALIC, 0][(r + c as usize) % 4],
+                };
+                if (r + c as usize) % 4 == 3 {
+                    cell.set_underline(Underline::Single);
+                }
+                cells.push(cell);
             }
         }
         Screen {
@@ -844,8 +891,23 @@ mod tests {
             cols,
             rows,
             cells,
-            cursor: Some(cursor),
+            wrapped: vec![false; rows as usize],
+            cursor: Some(proto::Cursor {
+                col: cursor.0,
+                row: cursor.1,
+                shape: None,
+                blink: None,
+            }),
             title: String::new(),
+            offset: 0,
+            history: 0,
+            modes: 0,
+            fg: None,
+            bg: None,
+            cursor_color: None,
+            selection: None,
+            spans: Vec::new(),
+            links: Vec::new(),
         }
     }
 
@@ -891,13 +953,18 @@ mod tests {
             (2, screen(2, &["other", "pane", "", "x"], (0, 3))),
         ]);
         let (w, h) = (400, 120);
+        let look = Look {
+            pad: 4,
+            window_bg: WINDOW_BG,
+            palette: Palette::default(),
+        };
         let mut partial = Canvas::default();
         partial.resize(w, h);
-        partial.draw(&mut glyphs, 4, WINDOW_BG, Some(&layout), &before, None);
-        let damage = partial.draw(&mut glyphs, 4, WINDOW_BG, Some(&layout), &after, None);
+        partial.draw(&mut glyphs, &look, Some(&layout), &before, None);
+        let damage = partial.draw(&mut glyphs, &look, Some(&layout), &after, None);
         let mut full = Canvas::default();
         full.resize(w, h);
-        full.draw(&mut glyphs, 4, WINDOW_BG, Some(&layout), &after, None);
+        full.draw(&mut glyphs, &look, Some(&layout), &after, None);
         assert!(partial.px == full.px, "partial redraw differs");
         // Rows 0-3 of pane 1 only: 1 and 3 changed, 0 and 2 are next to them.
         assert_eq!(damage.len(), 4);
@@ -905,18 +972,18 @@ mod tests {
         // Nothing changed: nothing drawn.
         assert!(
             partial
-                .draw(&mut glyphs, 4, WINDOW_BG, Some(&layout), &after, None)
+                .draw(&mut glyphs, &look, Some(&layout), &after, None)
                 .is_empty()
         );
         // A banner covers the top and leaves nothing behind once dismissed.
         let banner = Some("config.toml line 3: unknown field `famliy`");
-        partial.draw(&mut glyphs, 4, WINDOW_BG, Some(&layout), &after, banner);
+        partial.draw(&mut glyphs, &look, Some(&layout), &after, banner);
         let band = banner_rect(&glyphs, w);
         let top = (band.h - 1) as usize * w as usize;
         assert!(partial.px[..w as usize].iter().all(|&p| p == BANNER_BG));
         assert!(partial.px[top..top + w as usize].contains(&BANNER_BG));
         assert!(partial.px[..top].iter().any(|&p| p != BANNER_BG));
-        partial.draw(&mut glyphs, 4, WINDOW_BG, Some(&layout), &after, None);
+        partial.draw(&mut glyphs, &look, Some(&layout), &after, None);
         assert!(partial.px == full.px, "the dismissed banner left a trace");
     }
 

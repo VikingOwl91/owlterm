@@ -9,11 +9,12 @@ pub type PaneId = u32;
 /// The newest protocol this build speaks. An additive change (a message
 /// appended) raises only this; senders check `Agreed::version` before using
 /// what the peer may not know.
-pub const PROTOCOL: u16 = 8;
+pub const PROTOCOL: u16 = 9;
 /// The oldest protocol this build speaks. A change older peers cannot read
 /// raises it to `PROTOCOL`; the local socket is named after it, so daemons
-/// of different epochs run side by side.
-pub const MIN_PROTOCOL: u16 = 8;
+/// of different epochs run side by side. postcard is positional: changing
+/// any message's fields is such a change, as one build speaks one shape.
+pub const MIN_PROTOCOL: u16 = 9;
 /// Optional features, one bit each; a connection uses those both sides set.
 pub const CAPABILITIES: u64 = 0;
 const MAX_FRAME: usize = 16 << 20;
@@ -296,6 +297,9 @@ pub struct MouseInput {
     /// 1, 2 or 3 for a single, double or triple click.
     pub clicks: u8,
     pub mods: Mods,
+    /// On a press: the window selects with this button itself until its
+    /// release, so no motion follows and the program gets none of it.
+    pub local: bool,
 }
 
 impl KeyInput {
@@ -354,6 +358,13 @@ pub enum ClientMsg {
     Copy,
     /// Settings from the window's config file for every pane.
     Config(TermConfig),
+    /// Moves the moving end of the selection a window follows itself
+    /// (`MouseInput::local`), on release and before a copy.
+    SelectTo {
+        pane: PaneId,
+        point: GridPoint,
+        right_half: bool,
+    },
 }
 
 /// A `Bootstrap` inside the framed protocol, for `Rehandshake`.
@@ -462,28 +473,188 @@ pub struct PaneRect {
     pub rows: u16,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct Screen {
     pub pane: PaneId,
     pub cols: u16,
     pub rows: u16,
     /// Row-major, `cols * rows` entries.
     pub cells: Vec<Cell>,
-    pub cursor: Option<(u16, u16)>,
+    /// Per row: it continues on the next one.
+    pub wrapped: Vec<bool>,
+    pub cursor: Option<Cursor>,
     pub title: String,
+    /// Lines scrolled back from the bottom, and lines of history.
+    pub offset: u32,
+    pub history: u32,
+    /// `MODE_*` bits.
+    pub modes: u8,
+    /// Colours a program set (OSC 10, 11, 12), over every window's own.
+    pub fg: Option<u32>,
+    pub bg: Option<u32>,
+    pub cursor_color: Option<u32>,
+    pub selection: Option<SelectionRange>,
+    /// What few cells have: underline colours and links, by row.
+    pub spans: Vec<Span>,
+    /// The links' URIs, which `SpanKind::Link` indexes.
+    pub links: Vec<String>,
 }
 
-pub const FLAG_BOLD: u8 = 1;
-pub const FLAG_UNDERLINE: u8 = 2;
-pub const FLAG_ITALIC: u8 = 4;
+/// The program wants mouse events.
+pub const MODE_MOUSE: u8 = 1;
+pub const MODE_VI: u8 = 2;
+pub const MODE_ALT_SCREEN: u8 = 4;
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Cursor {
+    pub col: u16,
+    pub row: u16,
+    /// What a program asked for (DECSCUSR); None leaves it to the window.
+    pub shape: Option<CursorShape>,
+    pub blink: Option<bool>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CursorShape {
+    Block,
+    Beam,
+    Underline,
+}
+
+/// A place in a pane's text: line 0 is the top of the screen when it is
+/// scrolled to the bottom, history lines are negative. Row `r` of a screen
+/// is line `r - offset`.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct GridPoint {
+    pub line: i32,
+    pub col: u16,
+}
+
+/// A selection as it covers cells, expanded to words or lines.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SelectionRange {
+    pub start: GridPoint,
+    pub end: GridPoint,
+    pub block: bool,
+}
+
+impl SelectionRange {
+    #[cfg_attr(not(feature = "wayland"), allow(dead_code))]
+    /// The columns it covers on `line`, first and last.
+    pub fn columns(&self, line: i32, cols: u16) -> Option<(u16, u16)> {
+        if line < self.start.line || line > self.end.line || cols == 0 {
+            return None;
+        }
+        let last = cols - 1;
+        if self.block {
+            return Some((self.start.col.min(last), self.end.col.min(last)));
+        }
+        let first = if line == self.start.line {
+            self.start.col
+        } else {
+            0
+        };
+        let end = if line == self.end.line {
+            self.end.col
+        } else {
+            last
+        };
+        (first <= end).then_some((first.min(last), end.min(last)))
+    }
+}
+
+/// Cells `start..end` of row `row` have `kind`.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Span {
+    pub row: u16,
+    pub start: u16,
+    pub end: u16,
+    pub kind: SpanKind,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpanKind {
+    /// SGR 58; without one an underline has the text's colour.
+    UnderlineColor(Color),
+    /// An OSC 8 link, as an index into `Screen::links`. Cells of one link
+    /// share the index, across rows too.
+    Link(u16),
+}
+
+pub const FLAG_BOLD: u16 = 1;
+pub const FLAG_ITALIC: u16 = 1 << 1;
+pub const FLAG_DIM: u16 = 1 << 2;
+pub const FLAG_INVERSE: u16 = 1 << 3;
+pub const FLAG_STRIKE: u16 = 1 << 4;
+/// The first half of a double-width character; the second is a blank.
+pub const FLAG_WIDE: u16 = 1 << 5;
+const UNDERLINE_SHIFT: u16 = 8;
+const UNDERLINE_MASK: u16 = 0b111 << UNDERLINE_SHIFT;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Underline {
+    None,
+    Single,
+    Double,
+    Curly,
+    Dotted,
+    Dashed,
+}
+
+impl Underline {
+    #[cfg_attr(not(feature = "wayland"), allow(dead_code))]
+    const ALL: [Underline; 6] = [
+        Underline::None,
+        Underline::Single,
+        Underline::Double,
+        Underline::Curly,
+        Underline::Dotted,
+        Underline::Dashed,
+    ];
+
+    /// Its bits in `Cell::flags`.
+    pub fn flag(self) -> u16 {
+        (self as u16) << UNDERLINE_SHIFT
+    }
+}
+
+/// A colour as the program set it, resolved by each window against its own
+/// palette (`palette::Palette::cell`).
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Color {
+    /// The default foreground or background.
+    Fg,
+    Bg,
+    /// ANSI colours 0-15; bold makes 0-7 bright.
+    Ansi(u8),
+    /// The 256-colour palette.
+    Index(u8),
+    /// 0xRRGGBB.
+    Rgb(u32),
+}
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Cell {
     pub ch: char,
-    /// 0xRRGGBB, already resolved against the palette and inverse.
-    pub fg: u32,
-    pub bg: u32,
-    pub flags: u8,
+    pub fg: Color,
+    pub bg: Color,
+    /// `FLAG_*` bits and an `Underline`.
+    pub flags: u16,
+}
+
+impl Cell {
+    #[cfg_attr(not(feature = "wayland"), allow(dead_code))]
+    pub fn underline(&self) -> Underline {
+        let i = (self.flags & UNDERLINE_MASK) >> UNDERLINE_SHIFT;
+        Underline::ALL
+            .get(usize::from(i))
+            .copied()
+            .unwrap_or(Underline::Single)
+    }
+
+    pub fn set_underline(&mut self, underline: Underline) {
+        self.flags = self.flags & !UNDERLINE_MASK | underline.flag();
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -588,6 +759,90 @@ mod tests {
         assert!(answer.answer);
         assert_eq!(Bootstrap::from(answer), Bootstrap::OURS);
         assert_eq!(answer.reply(), None, "an answer gets none");
+    }
+
+    /// One of each wire shape. postcard is positional, so a change to any
+    /// field changes these bytes: then the change needs a new protocol
+    /// (`MIN_PROTOCOL`), and this test new bytes.
+    fn samples() -> (Screen, ClientMsg) {
+        let mut cell = Cell {
+            ch: 'é',
+            fg: Color::Ansi(1),
+            bg: Color::Rgb(0x123456),
+            flags: FLAG_BOLD | FLAG_WIDE,
+        };
+        cell.set_underline(Underline::Curly);
+        let screen = Screen {
+            pane: 7,
+            cols: 2,
+            rows: 1,
+            cells: vec![
+                cell,
+                Cell {
+                    ch: ' ',
+                    fg: Color::Fg,
+                    bg: Color::Index(200),
+                    flags: 0,
+                },
+            ],
+            wrapped: vec![true],
+            cursor: Some(Cursor {
+                col: 1,
+                row: 0,
+                shape: Some(CursorShape::Beam),
+                blink: None,
+            }),
+            title: "t".into(),
+            offset: 3,
+            history: 300,
+            modes: MODE_MOUSE | MODE_VI,
+            fg: None,
+            bg: Some(0x000080),
+            cursor_color: None,
+            selection: Some(SelectionRange {
+                start: GridPoint { line: -2, col: 1 },
+                end: GridPoint { line: 0, col: 0 },
+                block: false,
+            }),
+            spans: vec![
+                Span {
+                    row: 0,
+                    start: 0,
+                    end: 1,
+                    kind: SpanKind::UnderlineColor(Color::Bg),
+                },
+                Span {
+                    row: 0,
+                    start: 1,
+                    end: 2,
+                    kind: SpanKind::Link(0),
+                },
+            ],
+            links: vec!["u".into()],
+        };
+        let msg = ClientMsg::SelectTo {
+            pane: 7,
+            point: GridPoint { line: -1, col: 2 },
+            right_half: true,
+        };
+        (screen, msg)
+    }
+
+    #[test]
+    fn wire_shapes_stay_put() {
+        let (screen, msg) = samples();
+        let screen = postcard::to_stdvec(&ServerMsg::Screen(screen)).unwrap();
+        let msg = postcard::to_stdvec(&msg).unwrap();
+        assert_eq!(MIN_PROTOCOL, 9, "new protocol, new bytes below");
+        assert_eq!(
+            screen,
+            [
+                4, 7, 2, 1, 2, 2, 195, 169, 2, 1, 4, 214, 232, 72, 161, 6, 1, 32, 0, 3, 200, 0, 1,
+                1, 1, 1, 0, 1, 1, 0, 1, 116, 3, 172, 2, 3, 0, 1, 128, 1, 0, 1, 3, 1, 0, 0, 0, 2, 0,
+                0, 1, 0, 1, 0, 1, 2, 1, 0, 1, 1, 117
+            ]
+        );
+        assert_eq!(msg, [17, 7, 1, 2, 1]);
     }
 
     #[tokio::test]

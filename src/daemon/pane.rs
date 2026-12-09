@@ -20,7 +20,7 @@ use alacritty_terminal::term::{
     ClipboardType, Config, Term, TermMode, point_to_viewport, viewport_to_point,
 };
 use alacritty_terminal::vi_mode::ViMotion;
-use alacritty_terminal::vte::ansi::{Color, NamedColor, Processor, Rgb};
+use alacritty_terminal::vte::ansi::{Color, CursorShape, CursorStyle, NamedColor, Processor, Rgb};
 use anyhow::{Context, Result};
 use tokio::io::unix::AsyncFd;
 use tokio::sync::{broadcast, mpsc, watch};
@@ -28,7 +28,8 @@ use tokio::sync::{broadcast, mpsc, watch};
 use super::bindings::{self, Action, Jump};
 use super::search::Search;
 use super::{keys, xtversion};
-use crate::proto::{self, PaneId, Screen};
+use crate::palette::{Palette, dim};
+use crate::proto::{self, PaneId, Screen, Underline};
 
 pub struct Size {
     pub cols: u16,
@@ -447,8 +448,29 @@ impl Pane {
 
     /// Moves the end of the selection; false if there is none.
     pub fn extend_selection(&self, col: u16, row: u16, right_half: bool) -> bool {
-        let mut term = self.term.lock().unwrap();
+        let term = self.term.lock().unwrap();
         let (point, side) = cell_point(&term, col, row, right_half);
+        self.move_selection(term, point, side)
+    }
+
+    /// Moves the moving end of the selection to a place in the text,
+    /// clamped to it: what a window that follows a drag itself sends.
+    pub fn select_to(&self, at: proto::GridPoint, right_half: bool) -> bool {
+        let term = self.term.lock().unwrap();
+        let line = at
+            .line
+            .clamp(term.topmost_line().0, term.bottommost_line().0);
+        let col = usize::from(at.col).min(term.columns() - 1);
+        let side = if right_half { Side::Right } else { Side::Left };
+        self.move_selection(term, Point::new(Line(line), Column(col)), side)
+    }
+
+    fn move_selection(
+        &self,
+        mut term: std::sync::MutexGuard<'_, Term<Listener>>,
+        point: Point,
+        side: Side,
+    ) -> bool {
         let vi = term.mode().contains(TermMode::VI);
         let Some(selection) = term.selection.as_mut() else {
             return false;
@@ -523,7 +545,6 @@ impl Pane {
     /// The visible screen, with owlterm's own marks drawn over it.
     pub fn snapshot(&self) -> Screen {
         let term = self.term.lock().unwrap();
-        let palette = self.palette();
         let mut screen = self.screen(&term);
         let offset = term.grid().display_offset();
         let rows = term.screen_lines();
@@ -536,7 +557,7 @@ impl Pane {
             };
             let top = Line(-(offset as i32));
             let bottom = top + (rows as i32 - 1);
-            let mut paint = |m: &Match, bg: u32, flags: u8| {
+            let mut paint = |m: &Match, bg: u32, underline: Underline| {
                 if m.end().line < top || m.start().line > bottom {
                     return;
                 }
@@ -544,21 +565,21 @@ impl Pane {
                 let first = to_cell(*m.start()).unwrap_or(0);
                 let last = to_cell(*m.end()).unwrap_or(screen.cells.len() - 1);
                 for cell in &mut screen.cells[first..=last] {
-                    cell.fg = MATCH_FG;
-                    cell.bg = bg;
-                    cell.flags |= flags;
+                    cell.fg = proto::Color::Rgb(MATCH_FG);
+                    cell.bg = proto::Color::Rgb(bg);
+                    cell.flags &= !proto::FLAG_INVERSE;
+                    if underline != Underline::None {
+                        cell.set_underline(underline);
+                    }
                 }
             };
             for m in &matches {
-                paint(m, MATCH_BG, 0);
+                paint(m, MATCH_BG, Underline::None);
             }
             if let Some(m) = &focused {
-                paint(m, FOCUSED_MATCH_BG, proto::FLAG_UNDERLINE);
+                paint(m, FOCUSED_MATCH_BG, Underline::Single);
             }
             if search.editing {
-                let colors = term.colors();
-                let fg = resolve_index(NamedColor::Background as usize, colors, &palette);
-                let bg = resolve_index(NamedColor::Foreground as usize, colors, &palette);
                 // The bar covers the last row, or the first when the focused
                 // match is there.
                 let on_last = focused
@@ -567,83 +588,138 @@ impl Pane {
                     .is_some_and(|p| p.line + 1 == rows);
                 let row = if on_last { 0 } else { rows - 1 };
                 let prompt = search.prompt();
-                bar(&mut screen, row, &prompt, fg, bg);
+                bar(&mut screen, row, &prompt);
                 let col = prompt.chars().count().min(usize::from(screen.cols) - 1);
-                screen.cursor = Some((col as u16, row as u16));
+                if let Some(cursor) = &mut screen.cursor {
+                    (cursor.col, cursor.row) = (col as u16, row as u16);
+                } else {
+                    screen.cursor = Some(proto::Cursor {
+                        col: col as u16,
+                        row: row as u16,
+                        shape: None,
+                        blink: None,
+                    });
+                }
             }
         }
         let vi = term.mode().contains(TermMode::VI);
         if offset > 0 || vi {
-            let colors = term.colors();
-            let fg = resolve_index(NamedColor::Background as usize, colors, &palette);
-            let bg = resolve_index(NamedColor::Foreground as usize, colors, &palette);
             let mode = if vi { "VI " } else { "" };
             let mark = format!("[{mode}{offset}/{}]", term.grid().history_size());
-            overlay(&mut screen, 0, &mark, fg, bg);
+            overlay(&mut screen, 0, &mark);
         }
         screen
     }
 
     /// The visible screen as the program left it.
     fn screen(&self, term: &Term<Listener>) -> Screen {
-        let palette = self.palette();
         let grid = term.grid();
         let (cols, rows) = (grid.columns(), grid.screen_lines());
         let colors = term.colors();
         let offset = grid.display_offset();
-        let selection = term.selection.as_ref().and_then(|s| s.to_range(term));
         let mut cells = Vec::with_capacity(cols * rows);
-        for line in 0..rows {
-            let line = Line(line as i32) - offset;
+        let mut wrapped = Vec::with_capacity(rows);
+        let mut spans: Vec<proto::Span> = Vec::new();
+        // (id, uri): cells of one link share both.
+        let mut links: Vec<(String, String)> = Vec::new();
+        for r in 0..rows {
+            let line = Line(r as i32) - offset;
             let row = &grid[line];
+            wrapped.push(row[Column(cols - 1)].flags.contains(Flags::WRAPLINE));
             for col in 0..cols {
                 let cell = &row[Column(col)];
                 let bold = cell.flags.contains(Flags::BOLD);
-                let mut fg = resolve(cell.fg, colors, &palette, bold);
-                let mut bg = resolve(cell.bg, colors, &palette, false);
-                let selected = selection.is_some_and(|r| r.contains(Point::new(line, Column(col))));
-                if cell.flags.contains(Flags::INVERSE) != selected {
-                    std::mem::swap(&mut fg, &mut bg);
-                }
-                let hidden = cell
-                    .flags
-                    .intersects(Flags::HIDDEN | Flags::WIDE_CHAR_SPACER);
-                let mut flags = 0;
-                if bold {
-                    flags |= proto::FLAG_BOLD;
-                }
-                if cell.flags.intersects(Flags::ALL_UNDERLINES) {
-                    flags |= proto::FLAG_UNDERLINE;
-                }
-                if cell.flags.contains(Flags::ITALIC) {
-                    flags |= proto::FLAG_ITALIC;
-                }
-                cells.push(proto::Cell {
-                    ch: if hidden { ' ' } else { cell.c },
+                let (fg, dim) = wire_color(cell.fg, colors, bold);
+                let (bg, _) = wire_color(cell.bg, colors, false);
+                let mut out = proto::Cell {
+                    ch: cell.c,
                     fg,
                     bg,
-                    flags,
-                });
+                    flags: wire_flags(cell.flags),
+                };
+                if dim {
+                    out.flags |= proto::FLAG_DIM;
+                }
+                if cell
+                    .flags
+                    .intersects(Flags::HIDDEN | Flags::WIDE_CHAR_SPACER)
+                {
+                    out.ch = ' ';
+                }
+                let (r, col) = (r as u16, col as u16);
+                if let Some(color) = cell.underline_color() {
+                    let kind = proto::SpanKind::UnderlineColor(wire_color(color, colors, false).0);
+                    add_span(&mut spans, r, col, kind);
+                }
+                if let Some(link) = cell.hyperlink() {
+                    let key = (link.id().to_owned(), link.uri().to_owned());
+                    let index = links.iter().position(|l| *l == key).unwrap_or_else(|| {
+                        links.push(key);
+                        links.len() - 1
+                    });
+                    add_span(&mut spans, r, col, proto::SpanKind::Link(index as u16));
+                }
+                cells.push(out);
             }
         }
-        let cursor = if term.mode().contains(TermMode::VI) {
+        let mode = *term.mode();
+        let cursor = if mode.contains(TermMode::VI) {
             Some(term.vi_mode_cursor.point)
         } else {
-            term.mode()
-                .contains(TermMode::SHOW_CURSOR)
+            mode.contains(TermMode::SHOW_CURSOR)
                 .then_some(grid.cursor.point)
         };
+        let (shape, blink) = cursor_style(term.cursor_style());
         let cursor = cursor
             .and_then(|point| point_to_viewport(offset, point))
             .filter(|p| p.line < rows)
-            .map(|p| (p.column.0 as u16, p.line as u16));
+            .map(|p| proto::Cursor {
+                col: p.column.0 as u16,
+                row: p.line as u16,
+                shape,
+                blink,
+            });
+        let point = |p: Point| proto::GridPoint {
+            line: p.line.0,
+            col: p.column.0 as u16,
+        };
+        let selection = term
+            .selection
+            .as_ref()
+            .and_then(|s| s.to_range(term))
+            .map(|r| proto::SelectionRange {
+                start: point(r.start),
+                end: point(r.end),
+                block: r.is_block,
+            });
+        let mut modes = 0;
+        if super::mouse::Modes::new(mode).reporting() {
+            modes |= proto::MODE_MOUSE;
+        }
+        if mode.contains(TermMode::VI) {
+            modes |= proto::MODE_VI;
+        }
+        if mode.contains(TermMode::ALT_SCREEN) {
+            modes |= proto::MODE_ALT_SCREEN;
+        }
+        let set = |named: NamedColor| colors[named].map(pack);
         Screen {
             pane: self.id,
             cols: cols as u16,
             rows: rows as u16,
             cells,
+            wrapped,
             cursor,
             title: self.title(),
+            offset: offset as u32,
+            history: grid.history_size() as u32,
+            modes,
+            fg: set(NamedColor::Foreground),
+            bg: set(NamedColor::Background),
+            cursor_color: set(NamedColor::Cursor),
+            selection,
+            spans,
+            links: links.into_iter().map(|(_, uri)| uri).collect(),
         }
     }
 
@@ -695,14 +771,6 @@ fn set_nonblocking(fd: &OwnedFd) -> Result<()> {
     Ok(())
 }
 
-const DEFAULT_FG: u32 = 0xd8d8d8;
-const DEFAULT_BG: u32 = 0x1c1c1c;
-/// ANSI colours 0-15. Colours 1-15 keep at least 4.5:1 contrast against
-/// the default background.
-const DEFAULT_ANSI: [u32; 16] = [
-    0x1c1c1c, 0xdd6666, 0x55aa55, 0xccaa44, 0x6688dd, 0xc06ac0, 0x55aaaa, 0xc8c8c8, //
-    0x858585, 0xff7777, 0x77dd77, 0xffdd66, 0x77aaff, 0xdd77dd, 0x77dddd, 0xffffff,
-];
 const DEFAULT_SCROLLBACK: usize = 10_000;
 /// Whatever a client asks for.
 const MAX_SCROLLBACK: usize = 100_000;
@@ -715,6 +783,7 @@ const FOCUSED_MATCH_BG: u32 = 0xf4bf75;
 fn term_options(config: &proto::TermConfig) -> Config {
     Config {
         kitty_keyboard: true,
+        default_cursor_style: UNSET_CURSOR,
         scrolling_history: config.scrollback.map_or(DEFAULT_SCROLLBACK, |lines| {
             (lines as usize).min(MAX_SCROLLBACK)
         }),
@@ -722,66 +791,105 @@ fn term_options(config: &proto::TermConfig) -> Config {
     }
 }
 
-/// The base colours from the config, under the program's OSC 4/10/11
-/// changes.
-#[derive(Clone, Copy, Debug)]
-struct Palette {
-    fg: u32,
-    bg: u32,
-    ansi: [u32; 16],
-}
-
-impl Palette {
-    fn new(config: &proto::TermConfig) -> Palette {
-        let mut ansi = DEFAULT_ANSI;
-        for (slot, color) in ansi.iter_mut().zip(config.ansi) {
-            if let Some(color) = color {
-                *slot = color;
-            }
-        }
-        Palette {
-            fg: config.foreground.unwrap_or(DEFAULT_FG),
-            bg: config.background.unwrap_or(DEFAULT_BG),
-            ansi,
-        }
-    }
-
-    /// The 256-colour palette: the ANSI colours, then xterm's cube and grey
-    /// ramp.
-    fn indexed(&self, i: u8) -> u32 {
-        match i {
-            0..=15 => self.ansi[i as usize],
-            16..=231 => {
-                let i = i - 16;
-                let level = |v: u8| if v == 0 { 0 } else { 55 + v as u32 * 40 };
-                level(i / 36) << 16 | level((i / 6) % 6) << 8 | level(i % 6)
-            }
-            _ => {
-                let v = 8 + (i - 232) as u32 * 10;
-                v << 16 | v << 8 | v
-            }
-        }
-    }
-}
-
 fn pack(rgb: Rgb) -> u32 {
     (rgb.r as u32) << 16 | (rgb.g as u32) << 8 | rgb.b as u32
 }
 
-fn resolve(color: Color, colors: &Colors, palette: &Palette, bold: bool) -> u32 {
+/// A cell colour for the wire, and whether it is a dim one. A program's
+/// OSC 4 change goes as the colour itself; OSC 10 and 11 go with the
+/// screen, so `Fg` and `Bg` stay.
+fn wire_color(color: Color, colors: &Colors, bold: bool) -> (proto::Color, bool) {
+    let ansi =
+        |i: usize| colors[i].map_or(proto::Color::Ansi(i as u8), |c| proto::Color::Rgb(pack(c)));
     match color {
-        Color::Spec(rgb) => pack(rgb),
-        Color::Indexed(i) => colors[i as usize]
-            .map(pack)
-            .unwrap_or_else(|| palette.indexed(i)),
+        Color::Spec(rgb) => (proto::Color::Rgb(pack(rgb)), false),
+        Color::Indexed(i) => (
+            colors[i as usize].map_or(proto::Color::Index(i), |c| proto::Color::Rgb(pack(c))),
+            false,
+        ),
         Color::Named(named) => {
-            let mut idx = named as usize;
-            if bold && idx < 8 {
-                idx += 8;
+            let i = named as usize;
+            let dim = NamedColor::DimBlack as usize..=NamedColor::DimWhite as usize;
+            match named {
+                // What the window shows for bold 0-7 is 8-15: its change counts.
+                _ if i < 8 && bold && colors[i + 8].is_some() => (ansi(i + 8), false),
+                _ if i < 16 => (ansi(i), false),
+                _ if dim.contains(&i) => (ansi(i - NamedColor::DimBlack as usize), true),
+                NamedColor::Background => (proto::Color::Bg, false),
+                NamedColor::DimForeground => (proto::Color::Fg, true),
+                _ => (proto::Color::Fg, false),
             }
-            resolve_index(idx, colors, palette)
         }
     }
+}
+
+fn wire_flags(flags: Flags) -> u16 {
+    let mut out = 0;
+    for (flag, bit) in [
+        (Flags::BOLD, proto::FLAG_BOLD),
+        (Flags::ITALIC, proto::FLAG_ITALIC),
+        (Flags::DIM, proto::FLAG_DIM),
+        (Flags::INVERSE, proto::FLAG_INVERSE),
+        (Flags::STRIKEOUT, proto::FLAG_STRIKE),
+        (Flags::WIDE_CHAR, proto::FLAG_WIDE),
+    ] {
+        if flags.contains(flag) {
+            out |= bit;
+        }
+    }
+    let underline = if flags.contains(Flags::DOUBLE_UNDERLINE) {
+        Underline::Double
+    } else if flags.contains(Flags::UNDERCURL) {
+        Underline::Curly
+    } else if flags.contains(Flags::DOTTED_UNDERLINE) {
+        Underline::Dotted
+    } else if flags.contains(Flags::DASHED_UNDERLINE) {
+        Underline::Dashed
+    } else if flags.contains(Flags::UNDERLINE) {
+        Underline::Single
+    } else {
+        Underline::None
+    };
+    out | underline.flag()
+}
+
+/// Cell `col` of row `row` has `kind`: the span before it grows if it
+/// ends there with the same kind.
+fn add_span(spans: &mut Vec<proto::Span>, row: u16, col: u16, kind: proto::SpanKind) {
+    if let Some(last) = spans
+        .iter_mut()
+        .rev()
+        .find(|s| s.row == row && s.end == col && s.kind == kind)
+    {
+        last.end += 1;
+    } else {
+        spans.push(proto::Span {
+            row,
+            start: col,
+            end: col + 1,
+            kind,
+        });
+    }
+}
+
+/// No style a program set: the window's own applies. alacritty knows no
+/// "unset", so this one, which no escape sequence sets, stands for it.
+const UNSET_CURSOR: CursorStyle = CursorStyle {
+    shape: CursorShape::Hidden,
+    blinking: false,
+};
+
+/// A cursor style for the wire: None for what the program left unset.
+fn cursor_style(style: CursorStyle) -> (Option<proto::CursorShape>, Option<bool>) {
+    let shape = match style.shape {
+        CursorShape::Block | CursorShape::HollowBlock => Some(proto::CursorShape::Block),
+        CursorShape::Beam => Some(proto::CursorShape::Beam),
+        CursorShape::Underline => Some(proto::CursorShape::Underline),
+        CursorShape::Hidden => None,
+    };
+    // Mode 12 sets blinking on the unset style; resetting it restores it.
+    let blink = (style != UNSET_CURSOR).then_some(style.blinking);
+    (shape, blink)
 }
 
 /// A palette slot (0-255 indexed, then the named slots from 256 on), with
@@ -819,11 +927,6 @@ fn unpack(c: u32) -> Rgb {
         g: (c >> 8) as u8,
         b: c as u8,
     }
-}
-
-fn dim(c: u32) -> u32 {
-    let f = |shift: u32| (((c >> shift) & 0xff) * 2 / 3) << shift;
-    f(16) | f(8) | f(0)
 }
 
 /// Feeds program output to the terminal. A panic in the engine drops the
@@ -873,26 +976,30 @@ fn toggle_selection(term: &mut Term<Listener>, ty: SelectionType) {
     }
 }
 
-/// Fills row `row` of the screen with `text`, left-aligned, in the given
-/// colours; a text too long for it shows its end.
-fn bar(screen: &mut Screen, row: usize, text: &str, fg: u32, bg: u32) {
+/// The search bar and the scroll mark: the default colours swapped.
+const BAR_CELL: proto::Cell = proto::Cell {
+    ch: ' ',
+    fg: proto::Color::Bg,
+    bg: proto::Color::Fg,
+    flags: 0,
+};
+
+/// Fills row `row` of the screen with `text`, left-aligned; a text too
+/// long for it shows its end.
+fn bar(screen: &mut Screen, row: usize, text: &str) {
     let cols = usize::from(screen.cols);
     let chars: Vec<char> = text.chars().collect();
     let shown = &chars[chars.len().saturating_sub(cols - 1)..];
     let cells = &mut screen.cells[row * cols..(row + 1) * cols];
     for (i, cell) in cells.iter_mut().enumerate() {
-        *cell = proto::Cell {
-            ch: shown.get(i).copied().unwrap_or(' '),
-            fg,
-            bg,
-            flags: 0,
-        };
+        *cell = BAR_CELL;
+        cell.ch = shown.get(i).copied().unwrap_or(' ');
     }
 }
 
-/// Writes `text` right-aligned into row `row` of the screen, in the given
-/// colours, as far as it fits.
-fn overlay(screen: &mut Screen, row: usize, text: &str, fg: u32, bg: u32) {
+/// Writes `text` right-aligned into row `row` of the screen, as far as it
+/// fits.
+fn overlay(screen: &mut Screen, row: usize, text: &str) {
     let cols = usize::from(screen.cols);
     let chars: Vec<char> = text.chars().collect();
     let len = chars.len().min(cols);
@@ -903,9 +1010,7 @@ fn overlay(screen: &mut Screen, row: usize, text: &str, fg: u32, bg: u32) {
     {
         *cell = proto::Cell {
             ch: *ch,
-            fg,
-            bg,
-            flags: 0,
+            ..BAR_CELL
         };
     }
 }
@@ -965,6 +1070,10 @@ mod tests {
 
     struct Quiet;
     impl EventListener for Quiet {}
+
+    fn cursor_at(screen: &Screen) -> Option<(u16, u16)> {
+        screen.cursor.map(|c| (c.col, c.row))
+    }
 
     #[test]
     fn keyboard_mode_query_reports_set_flags() {
@@ -1081,15 +1190,111 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn snapshot_inverts_selected_cells() {
+    async fn snapshot_carries_the_selection_and_inverse_cells() {
         let pane = pane_showing("ab \\033[7mcd", "cd").await;
         pane.select(SelectionType::Simple, 1, 0, false);
         pane.extend_selection(3, 0, true);
         let screen = pane.snapshot();
-        let inverted = |c: &proto::Cell| c.fg != screen.cells[0].fg;
-        let row: Vec<bool> = screen.cells[..5].iter().map(inverted).collect();
+        let selection = screen.selection.expect("a selection");
+        assert_eq!(selection.columns(0, screen.cols), Some((1, 3)));
+        let inverse = |c: &proto::Cell| c.flags & proto::FLAG_INVERSE != 0;
+        let row: Vec<bool> = screen.cells[..5].iter().map(inverse).collect();
+        assert_eq!(row, [false, false, false, true, true]);
+        // Each window swaps colours for selected and inverse cells.
+        let palette = Palette::default();
+        let defaults = palette.defaults(&screen);
+        let drawn: Vec<bool> = (0..5)
+            .map(|c| {
+                let selected = (1..=3).contains(&c);
+                palette.cell(&screen.cells[c], defaults, selected).0 != palette.fg
+            })
+            .collect();
         // b and the blank selected, c selected and already inverse, d inverse.
-        assert_eq!(row, [false, true, true, false, true]);
+        assert_eq!(drawn, [false, true, true, false, true]);
+    }
+
+    #[tokio::test]
+    async fn snapshot_carries_colours_styles_and_links() {
+        let text = concat!(
+            "\\033[1;31mA\\033[0m\\033[38;5;100mB\\033[0m\\033[38;2;1;2;3mC\\033[0m",
+            "\\033[2;32mD\\033[0m\\033[4:3;58;5;9mE\\033[0m",
+            "\\033]8;;https://x.test\\033\\\\LL\\033]8;;\\033\\\\",
+            "\\033[5 q\\033[?1000hZ",
+        );
+        let pane = pane_showing(text, "Z").await;
+        let screen = pane.snapshot();
+        let c = &screen.cells;
+        assert_eq!(
+            (c[0].fg, c[0].flags),
+            (proto::Color::Ansi(1), proto::FLAG_BOLD)
+        );
+        assert_eq!(c[1].fg, proto::Color::Index(100));
+        assert_eq!(c[2].fg, proto::Color::Rgb(0x010203));
+        assert_eq!(
+            (c[3].fg, c[3].flags),
+            (proto::Color::Ansi(2), proto::FLAG_DIM)
+        );
+        assert_eq!(c[4].underline(), Underline::Curly);
+        assert_eq!(c[5].bg, proto::Color::Bg);
+        let spans: Vec<_> = screen
+            .spans
+            .iter()
+            .map(|s| (s.start, s.end, s.kind))
+            .collect();
+        assert_eq!(
+            spans,
+            [
+                (
+                    4,
+                    5,
+                    proto::SpanKind::UnderlineColor(proto::Color::Index(9))
+                ),
+                (5, 7, proto::SpanKind::Link(0)),
+            ]
+        );
+        assert_eq!(screen.links, ["https://x.test"]);
+        let cursor = screen.cursor.unwrap();
+        assert_eq!(
+            (cursor.shape, cursor.blink),
+            (Some(proto::CursorShape::Beam), Some(true))
+        );
+        assert_eq!(screen.modes, proto::MODE_MOUSE);
+        assert_eq!((screen.fg, screen.bg), (None, None));
+    }
+
+    #[tokio::test]
+    async fn program_colours_and_wraps_go_with_the_screen() {
+        let text = concat!(
+            "\\033]4;1;rgb:12/34/56\\033\\\\\\033]11;rgb:00/00/80\\033\\\\",
+            "\\033[31mR\\033[0m0123456789012345678901234Z",
+        );
+        let pane = pane_showing(text, "Z").await;
+        let screen = pane.snapshot();
+        // OSC 4 goes as the colour itself, OSC 11 with the screen.
+        assert_eq!(screen.cells[0].fg, proto::Color::Rgb(0x123456));
+        assert_eq!(screen.bg, Some(0x000080));
+        assert_eq!(&screen.wrapped[..2], [true, false]);
+        // Nothing set the cursor style: the window's applies.
+        let cursor = screen.cursor.unwrap();
+        assert_eq!((cursor.shape, cursor.blink), (None, None));
+    }
+
+    #[tokio::test]
+    async fn select_to_moves_the_end_and_clamps() {
+        let pane = pane_showing("abcdefgh", "h").await;
+        pane.select(SelectionType::Simple, 1, 0, false);
+        let to = |line, col| proto::GridPoint { line, col };
+        assert!(pane.select_to(to(0, 4), true));
+        let range = pane.snapshot().selection.unwrap();
+        assert_eq!((range.start, range.end), (to(0, 1), to(0, 4)));
+        // Far outside the text: its first line, its last column.
+        assert!(pane.select_to(to(-1000, 900), true));
+        let range = pane.snapshot().selection.unwrap();
+        assert_eq!((range.start, range.end), (to(0, 1), to(0, 19)));
+        // Below it: its last line.
+        assert!(pane.select_to(to(1000, 0), true));
+        let range = pane.snapshot().selection.unwrap();
+        assert_eq!((range.start, range.end), (to(0, 1), to(3, 0)));
     }
 
     #[tokio::test]
@@ -1109,7 +1314,7 @@ mod tests {
                 })
                 .collect()
         };
-        assert_eq!(pane.snapshot().cursor, Some((0, 3)));
+        assert_eq!(cursor_at(&pane.snapshot()), Some((0, 3)));
         assert!(pane.scroll(Scroll::Delta(2)));
         let screen = pane.snapshot();
         assert_eq!(
@@ -1122,16 +1327,16 @@ mod tests {
             ]
         );
         // The cursor is below the view.
-        assert_eq!(screen.cursor, None);
+        assert_eq!(cursor_at(&screen), None);
         // Dumps show the text only.
         assert_eq!(pane.text(), "26\n27\n28\n29\n");
         pane.scroll(Scroll::Delta(-1));
-        assert_eq!(pane.snapshot().cursor, None);
+        assert_eq!(cursor_at(&pane.snapshot()), None);
         assert!(pane.scroll(Scroll::Top));
         assert_eq!(rows(&pane.snapshot())[0], format!("{:<13}[27/27]", 1));
         assert!(!pane.scroll(Scroll::Top));
         assert!(pane.scroll(Scroll::Bottom));
-        assert_eq!(pane.snapshot().cursor, Some((0, 3)));
+        assert_eq!(cursor_at(&pane.snapshot()), Some((0, 3)));
     }
 
     #[tokio::test]
@@ -1146,11 +1351,11 @@ mod tests {
         assert_eq!(pane.apply(Action::ToggleVi), None);
         assert_eq!(pane.selection_text(), None);
         let screen = pane.snapshot();
-        assert_eq!(screen.cursor, Some((11, 1)));
+        assert_eq!(cursor_at(&screen), Some((11, 1)));
         assert!(row0(&screen).ends_with("[VI 0/0]"));
         pane.apply(Action::Motion(ViMotion::First));
         pane.apply(Action::Motion(ViMotion::Up));
-        assert_eq!(pane.snapshot().cursor, Some((0, 0)));
+        assert_eq!(cursor_at(&pane.snapshot()), Some((0, 0)));
         pane.apply(Action::ToggleSelection(SelectionType::Simple));
         pane.apply(Action::Motion(ViMotion::SemanticRightEnd));
         assert_eq!(pane.apply(Action::Copy).as_deref(), Some("hello"));
@@ -1163,18 +1368,18 @@ mod tests {
         // A copy with nothing selected copies nothing.
         assert_eq!(pane.apply(Action::Copy), None);
         pane.apply(Action::Jump(Jump::Bottom));
-        assert_eq!(pane.snapshot().cursor.map(|(_, row)| row), Some(3));
+        assert_eq!(pane.snapshot().cursor.map(|c| c.row), Some(3));
         pane.apply(Action::Motion(ViMotion::Up));
         pane.apply(Action::Motion(ViMotion::Up));
         pane.apply(Action::Motion(ViMotion::First));
-        assert_eq!(pane.snapshot().cursor, Some((0, 1)));
+        assert_eq!(cursor_at(&pane.snapshot()), Some((0, 1)));
         assert_eq!(pane.apply(Action::Ignore), None);
         // Leaving keeps a selection and shows the terminal cursor again.
         pane.apply(Action::ToggleSelection(SelectionType::Semantic));
         pane.apply(Action::ToggleVi);
         assert_eq!(pane.selection_text().as_deref(), Some("foo-bar"));
         let screen = pane.snapshot();
-        assert_eq!(screen.cursor, Some((11, 1)));
+        assert_eq!(cursor_at(&screen), Some((11, 1)));
         assert!(!row0(&screen).contains("VI"));
     }
 
@@ -1204,7 +1409,7 @@ mod tests {
         assert!(pane.binding_mode().search);
         let screen = pane.snapshot();
         assert_eq!(rows(&screen)[3], format!("{:<20}", "Backward Search:"));
-        assert_eq!(screen.cursor, Some((17, 3)));
+        assert_eq!(cursor_at(&screen), Some((17, 3)));
         pane.apply(Action::SearchInput("needle".into()));
         // The nearest match above is in view, focused: highlighted and
         // underlined.
@@ -1217,9 +1422,10 @@ mod tests {
         assert!(
             cells[..6]
                 .iter()
-                .all(|c| c.bg == FOCUSED_MATCH_BG && c.flags & proto::FLAG_UNDERLINE != 0)
+                .all(|c| c.bg == proto::Color::Rgb(FOCUSED_MATCH_BG)
+                    && c.underline() == Underline::Single)
         );
-        assert_ne!(cells[6].bg, FOCUSED_MATCH_BG);
+        assert_ne!(cells[6].bg, proto::Color::Rgb(FOCUSED_MATCH_BG));
         // Enter goes on in the search's direction.
         pane.apply(Action::SearchFocus { forward: true });
         let screen = pane.snapshot();
@@ -1228,7 +1434,12 @@ mod tests {
         pane.apply(Action::SearchCancel);
         assert!(!pane.binding_mode().search);
         assert_eq!(pane.selection_text().as_deref(), Some("needle"));
-        assert!(pane.snapshot().cells.iter().all(|c| c.bg != MATCH_BG));
+        assert!(
+            pane.snapshot()
+                .cells
+                .iter()
+                .all(|c| c.bg != proto::Color::Rgb(MATCH_BG))
+        );
     }
 
     #[tokio::test]
@@ -1239,8 +1450,8 @@ mod tests {
         pane.apply(Action::SearchStart(Direction::Left));
         pane.apply(Action::SearchInput("00".into()));
         let screen = pane.snapshot();
-        assert_eq!(screen.cells[4].bg, FOCUSED_MATCH_BG);
-        assert_eq!(screen.cells[5].bg, FOCUSED_MATCH_BG);
+        assert_eq!(screen.cells[4].bg, proto::Color::Rgb(FOCUSED_MATCH_BG));
+        assert_eq!(screen.cells[5].bg, proto::Color::Rgb(FOCUSED_MATCH_BG));
         pane.apply(Action::SearchCancel);
         assert_eq!(pane.selection_text().as_deref(), Some("00"));
 
@@ -1297,7 +1508,7 @@ mod tests {
         assert!(!pane.binding_mode().search);
         let cursor_line = |pane: &Pane| {
             let screen = pane.snapshot();
-            let (_, row) = screen.cursor.unwrap();
+            let row = screen.cursor.unwrap().row;
             rows(&screen)[usize::from(row)].clone()
         };
         // Forward from the bottom wraps to the top.
@@ -1307,9 +1518,19 @@ mod tests {
         pane.apply(Action::SearchNext { forward: false });
         assert!(cursor_line(&pane).starts_with("needle 5"));
         // Matches stay highlighted until vi mode ends.
-        assert!(pane.snapshot().cells.iter().any(|c| c.bg == MATCH_BG));
+        assert!(
+            pane.snapshot()
+                .cells
+                .iter()
+                .any(|c| c.bg == proto::Color::Rgb(MATCH_BG))
+        );
         pane.apply(Action::ToggleVi);
-        assert!(pane.snapshot().cells.iter().all(|c| c.bg != MATCH_BG));
+        assert!(
+            pane.snapshot()
+                .cells
+                .iter()
+                .all(|c| c.bg != proto::Color::Rgb(MATCH_BG))
+        );
     }
 
     #[test]

@@ -292,7 +292,12 @@ impl Server {
         // vi mode is on.
         let report = match held {
             Some(g) => g.report,
-            None => modes.reporting() && !input.mods.shift && !mode.contains(TermMode::VI),
+            None => {
+                modes.reporting()
+                    && !input.mods.shift
+                    && !mode.contains(TermMode::VI)
+                    && !input.local
+            }
         };
         if input.action == MouseAction::Press && !wheel {
             self.focus_pane(pane_id);
@@ -733,6 +738,17 @@ async fn handle(
                     }
                 }
                 ClientMsg::Mouse(input) => srv.mouse(input, &mut grab),
+                ClientMsg::SelectTo {
+                    pane,
+                    point,
+                    right_half,
+                } => {
+                    if let Ok(pane) = srv.pane(Some(pane))
+                        && pane.select_to(point, right_half)
+                    {
+                        srv.notify();
+                    }
+                }
                 ClientMsg::Config(config) => srv.configure(config),
                 ClientMsg::Copy => {
                     if let Some(text) = srv.selection_text() {

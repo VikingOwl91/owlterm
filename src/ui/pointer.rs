@@ -80,6 +80,7 @@ impl App {
         clicks: u8,
     ) {
         self.send(ClientMsg::Mouse(MouseInput {
+            local: false,
             pane: cell.pane,
             col: cell.col,
             row: cell.row,

@@ -199,7 +199,9 @@ font, padding and colours at once, `scrollback.lines` as described below.
 A file that no longer loads keeps the settings in use and shows why; a
 fixed one clears that line.
 
-Colours and history live in the daemon: each window sends its file's
+Each window draws with its own colours: two windows on one pane may show
+it in two themes. Colours a program sets (OSC 4, 10, 11) win in every
+window. History lives in the daemon: each window sends its file's
 settings when it attaches, so a remote daemon follows the local file.
 Programs asking for the colours (OSC 4, 10, 11) get the configured ones.
 
@@ -209,12 +211,12 @@ Programs asking for the colours (OSC 4, 10, 11) get the configured ones.
 - Full-screen snapshots per pane on change (coalesced, latest wins), no diffs.
 - Scroll position, selection, vi mode and search are per pane and shared
   by all clients.
-- Colours come from the last window to attach with a `[colors]` section,
-  history length from the last one that sets `scrollback.lines`; a window
-  without them changes nothing. Running panes only ever get more history,
-  a smaller value applies to new panes. Padding and font are per window.
-  Removing a colour from the file keeps the daemon's current one until it
-  restarts.
+- Programs asking for the colours get those of the last window to attach
+  with a `[colors]` section, history length comes from the last one that
+  sets `scrollback.lines`; a window without them changes nothing. Running
+  panes only ever get more history, a smaller value applies to new panes.
+  Removing a colour from the file keeps the daemon's answer to queries
+  until it restarts.
 - New output moving a focused search match drops the focus (the other
   matches stay highlighted).
 - No primary selection (middle-click paste).
