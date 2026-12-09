@@ -1,3 +1,23 @@
+/// `print!`/`println!` for command output that may go into a pipe. A reader
+/// that stops early (`| head`) ends the process quietly instead of making
+/// it panic.
+macro_rules! out {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        if let Err(e) = write!(std::io::stdout(), $($arg)*) {
+            $crate::stdout_failed(e)
+        }
+    }};
+}
+macro_rules! outln {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        if let Err(e) = writeln!(std::io::stdout(), $($arg)*) {
+            $crate::stdout_failed(e)
+        }
+    }};
+}
+
 mod client;
 mod ctl;
 mod daemon;
@@ -150,6 +170,14 @@ fn main() -> Result<()> {
     }
 }
 
+fn stdout_failed(e: std::io::Error) -> ! {
+    if e.kind() == std::io::ErrorKind::BrokenPipe {
+        std::process::exit(0);
+    }
+    eprintln!("owlterm: writing to stdout: {e}");
+    std::process::exit(1);
+}
+
 fn runtime() -> Result<tokio::runtime::Runtime> {
     Ok(tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -170,22 +198,22 @@ async fn daemon_cmd(paths: Paths, socket: Option<PathBuf>, args: DaemonArgs) -> 
         }
         DaemonAction::Start => {
             client::spawn_daemon(&paths, socket.as_deref(), &daemon_run_flags(&args.run)).await?;
-            println!("daemon listening on {}", paths.socket.display());
+            outln!("daemon listening on {}", paths.socket.display());
             Ok(())
         }
         DaemonAction::Stop => {
             ctl::run(target, ctl::CtlCmd::Shutdown).await?;
-            println!("daemon stopped");
+            outln!("daemon stopped");
             Ok(())
         }
         DaemonAction::Status => match client::connect(&target).await {
             Ok(conn) => {
                 conn.close().await;
-                println!("running on {}", paths.socket.display());
+                outln!("running on {}", paths.socket.display());
                 ctl::run(target, ctl::CtlCmd::List).await
             }
             Err(e) => {
-                println!("not running ({e:#})");
+                outln!("not running ({e:#})");
                 std::process::exit(3);
             }
         },

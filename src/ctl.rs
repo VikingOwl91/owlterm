@@ -89,7 +89,7 @@ async fn command(conn: &mut Conn, cmd: CtlCmd) -> Result<()> {
             if let ServerMsg::Panes(panes) = reply(conn).await? {
                 for p in panes {
                     let mark = if p.focused { "*" } else { " " };
-                    println!("{mark}{:>3}  {}x{}  {}", p.id, p.cols, p.rows, p.title);
+                    outln!("{mark}{:>3}  {}x{}  {}", p.id, p.cols, p.rows, p.title);
                 }
             }
             return Ok(());
@@ -97,7 +97,7 @@ async fn command(conn: &mut Conn, cmd: CtlCmd) -> Result<()> {
         CtlCmd::Dump { pane } => {
             send(conn, ClientMsg::Dump { pane }).await?;
             if let ServerMsg::Text { text, .. } = reply(conn).await? {
-                print!("{text}");
+                out!("{text}");
             }
             return Ok(());
         }
@@ -146,9 +146,12 @@ async fn watch(conn: &mut Conn, frames: usize) -> Result<()> {
     let mut seen = 0;
     while seen < frames {
         match reply(conn).await? {
-            ServerMsg::Layout(l) => println!(
+            ServerMsg::Layout(l) => outln!(
                 "layout {}x{} focused={:?} panes={:?}",
-                l.cols, l.rows, l.focused, l.panes
+                l.cols,
+                l.rows,
+                l.focused,
+                l.panes
             ),
             ServerMsg::Screen(s) => {
                 seen += 1;
@@ -160,9 +163,13 @@ async fn watch(conn: &mut Conn, frames: usize) -> Result<()> {
                     .map(|l| l.trim_end().to_owned())
                     .filter(|l| !l.is_empty())
                     .collect();
-                println!(
+                outln!(
                     "screen pane={} {}x{} cursor={:?} text={:?}",
-                    s.pane, s.cols, s.rows, s.cursor, text
+                    s.pane,
+                    s.cols,
+                    s.rows,
+                    s.cursor,
+                    text
                 );
             }
             _ => {}
