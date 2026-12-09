@@ -81,6 +81,14 @@ daemon runs. Typing `exit` in a session's last pane ends the session and
 closes its windows, no others. Two windows on one session (`attach` to one
 that is shown) show the same panes; the last to resize sets the size.
 
+`owlterm attach` typed at the prompt of an owlterm window opens no new
+window: that window switches to the session, and the command returns. The
+session it was typed in is ended if it was a lone shell running nothing
+but the attach (no background job, no split); otherwise it stays,
+detached. Panes know their daemon by `OWLTERM_PANE` and `OWLTERM_DAEMON`.
+Run in the background, from a pane of another daemon (or one from before
+protocol 11) or outside owlterm, `attach` opens a window as before.
+
 `owlterm ctl` commands without `--pane` go to the session a window last
 used (marked `*` in `ctl sessions`).
 

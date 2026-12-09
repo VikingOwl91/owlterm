@@ -139,6 +139,8 @@ pub struct SpawnOpts<'a> {
     /// Where OSC 52 copies go.
     pub clipboard: &'a broadcast::Sender<String>,
     pub config: &'a proto::TermConfig,
+    /// The daemon's instance, for OWLTERM_DAEMON.
+    pub instance: &'a str,
 }
 
 impl Pane {
@@ -166,6 +168,7 @@ impl Pane {
             .env("TERM_PROGRAM", "owlterm")
             .env("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION"))
             .env("OWLTERM_PANE", id.to_string())
+            .env("OWLTERM_DAEMON", opts.instance)
             .env_remove(crate::ready::ENV)
             .stdin(pty.slave.try_clone()?)
             .stdout(pty.slave.try_clone()?)
@@ -532,6 +535,62 @@ impl Pane {
         unsafe { libc::ioctl(self.master.get_ref().as_raw_fd(), libc::TIOCSWINSZ, &ws) };
         self.generation.fetch_add(1, Ordering::Relaxed);
         true
+    }
+
+    /// Whether process group `pgid` runs in the foreground: the command
+    /// typed last.
+    pub fn foreground_is(&self, pgid: u32) -> bool {
+        // SAFETY: tcgetpgrp only reads the terminal's foreground group.
+        let foreground = unsafe { libc::tcgetpgrp(self.master.get_ref().as_raw_fd()) };
+        u32::try_from(foreground) == Ok(pgid)
+    }
+
+    /// Whether the shell runs nothing but process `pid` and what that runs
+    /// under: no other job, foreground or background, and nothing a job
+    /// left behind.
+    pub fn idle_but(&self, pid: u32) -> bool {
+        let Ok(procs) = std::fs::read_dir("/proc") else {
+            return false;
+        };
+        // The processes of the shell's terminal session, by parent.
+        let mut parents = std::collections::HashMap::new();
+        for entry in procs.flatten() {
+            let Some(id) = entry
+                .file_name()
+                .to_str()
+                .and_then(|n| n.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            // Gone meanwhile, or not ours to read.
+            let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+                continue;
+            };
+            // After the command name in parentheses: state, ppid, pgrp, session.
+            let Some((_, rest)) = stat.rsplit_once(')') else {
+                continue;
+            };
+            let fields: Vec<&str> = rest.split_whitespace().collect();
+            let number = |i: usize| fields.get(i).and_then(|f| f.parse::<u32>().ok());
+            // The shell leads the session: its pid is the session's id.
+            if let (Some(ppid), Some(session)) = (number(1), number(3))
+                && session == self.pid
+            {
+                parents.insert(id, ppid);
+            }
+        }
+        // From `pid` up through the shell; whatever is left runs beside
+        // it, and the shell itself is left unless `pid` runs under it.
+        let mut at = pid;
+        while let Some(parent) = parents.remove(&at) {
+            at = parent;
+        }
+        parents.is_empty()
+    }
+
+    #[cfg(test)]
+    pub fn pid(&self) -> u32 {
+        self.pid
     }
 
     /// Asks the shell to go away, as closing a terminal window would.
@@ -1117,6 +1176,7 @@ mod tests {
                 rows: 4,
                 clipboard: &broadcast::channel(1).0,
                 config: &Default::default(),
+                instance: "test",
             },
             Arc::new(watch::channel(0).0),
             exited,
@@ -1150,6 +1210,7 @@ mod tests {
                     rows: 4,
                     clipboard: &broadcast::channel(1).0,
                     config: &Default::default(),
+                    instance: "test",
                 };
                 let pane = Pane::spawn(1, opts, Arc::new(watch::channel(0).0), exited).unwrap();
                 tokio::time::sleep(std::time::Duration::from_millis(200)).await;
@@ -1506,6 +1567,42 @@ mod tests {
         pane.snapshot();
         pane.apply(Action::SearchCancel);
         assert_eq!(pane.selection_text().as_deref(), Some("needle"));
+    }
+
+    fn spawn_argv(argv: &[String]) -> Arc<Pane> {
+        let (exited, _gone) = mpsc::unbounded_channel();
+        let opts = SpawnOpts {
+            argv,
+            cwd: None,
+            cols: 20,
+            rows: 4,
+            clipboard: &broadcast::channel(1).0,
+            config: &Default::default(),
+            instance: "test",
+        };
+        Pane::spawn(1, opts, Arc::new(watch::channel(0).0), exited).unwrap()
+    }
+
+    #[tokio::test]
+    async fn an_idle_shell_runs_nothing_else() {
+        // cat leads its terminal's session and only process group.
+        let pane = spawn_argv(&["/bin/cat".to_string()]);
+        assert!(pane.foreground_is(pane.pid));
+        assert!(!pane.foreground_is(1), "another group in the foreground");
+        assert!(pane.idle_but(pane.pid));
+        assert!(!pane.idle_but(1), "not in its session");
+        pane.hangup();
+        // A job beside it.
+        let argv = ["/bin/sh", "-c", "sleep 2 & exec cat"].map(String::from);
+        let pane = spawn_argv(&argv);
+        for _ in 0..100 {
+            if !pane.idle_but(pane.pid) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(!pane.idle_but(pane.pid), "sleep runs beside it");
+        pane.hangup();
     }
 
     #[tokio::test]

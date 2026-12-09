@@ -11,11 +11,15 @@ pub type SessionId = u32;
 
 /// The newest protocol this build speaks. An additive change (a message
 /// appended) raises only this; senders check `Agreed::version` before using
-/// what the peer may not know. 10: sessions (`Join`, `Sessions`).
-pub const PROTOCOL: u16 = 10;
+/// what the peer may not know. 10: sessions (`Join`, `Sessions`); 11:
+/// `Switch`.
+pub const PROTOCOL: u16 = 11;
 /// The first protocol with sessions; older daemons show every window the
 /// same panes.
 pub const SESSIONS: u16 = 10;
+/// The first protocol with `Switch`.
+#[cfg_attr(not(feature = "wayland"), allow(dead_code))]
+pub const SWITCH: u16 = 11;
 /// The oldest protocol this build speaks. A change older peers cannot read
 /// raises it to `PROTOCOL`; the local socket is named after it, so daemons
 /// of different epochs run side by side. postcard is positional: changing
@@ -381,6 +385,20 @@ pub enum ClientMsg {
     },
     /// Asks for the sessions, answered with `Sessions` (`SESSIONS`).
     Sessions,
+    /// `owlterm attach` typed in a pane: the windows showing the pane's
+    /// session show `session` instead, or the one detached last. `pgid`
+    /// must be the pane's foreground group, so the attach was typed there.
+    /// The session left ends when it was only that pane's shell running
+    /// nothing but process `pid` (the attach). `instance` is the pane's
+    /// OWLTERM_DAEMON; for another daemon's pane nothing switches.
+    /// Answered with `Switched` (`SWITCH`).
+    Switch {
+        instance: String,
+        pane: PaneId,
+        session: Option<SessionId>,
+        pgid: u32,
+        pid: u32,
+    },
 }
 
 /// A `Bootstrap` inside the framed protocol, for `Rehandshake`.
@@ -471,6 +489,9 @@ pub enum ServerMsg {
     /// Text a program copied (OSC 52), for the window's clipboard.
     Clipboard(String),
     Sessions(Vec<SessionInfo>),
+    /// The session the windows show now; None if no window of this daemon
+    /// shows the pane, so the attach needs a window of its own.
+    Switched(Option<SessionId>),
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]

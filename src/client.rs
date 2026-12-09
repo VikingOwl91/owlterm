@@ -54,6 +54,42 @@ pub async fn sessions(conn: &mut Conn) -> Result<Vec<SessionInfo>> {
     }
 }
 
+/// `owlterm attach` typed in an owlterm pane: switches the window showing
+/// it to `wanted` (or the session detached last). Returns the session now
+/// shown, or None when not typed in a pane of the daemon on `conn` (or
+/// that daemon cannot switch), so the attach needs a window of its own.
+#[cfg_attr(not(feature = "wayland"), allow(dead_code))]
+pub async fn switch_here(
+    conn: &mut Conn,
+    wanted: Option<proto::SessionId>,
+) -> Result<Option<proto::SessionId>> {
+    let pane = std::env::var("OWLTERM_PANE")
+        .ok()
+        .and_then(|p| p.parse::<proto::PaneId>().ok());
+    let (Some(pane), Ok(instance)) = (pane, std::env::var("OWLTERM_DAEMON")) else {
+        return Ok(None);
+    };
+    if conn.agreed.is_none_or(|a| a.version < proto::SWITCH) {
+        return Ok(None);
+    }
+    // SAFETY: getpgrp cannot fail.
+    let pgid = unsafe { libc::getpgrp() } as u32;
+    let msg = ClientMsg::Switch {
+        instance,
+        pane,
+        session: wanted,
+        pgid,
+        pid: std::process::id(),
+    };
+    proto::write_msg(&mut conn.wr, &msg).await?;
+    match proto::read_msg::<_, ServerMsg>(&mut conn.rd).await? {
+        Some(ServerMsg::Switched(session)) => Ok(session),
+        Some(ServerMsg::Error(e)) => bail!("{e}"),
+        Some(other) => bail!("unexpected reply: {other:?}"),
+        None => bail!("daemon closed the connection"),
+    }
+}
+
 /// Why this owlterm and a daemon cannot talk, and what to update.
 fn mismatch(target: &Target, peer: &Bootstrap) -> String {
     let ours = Bootstrap::OURS;

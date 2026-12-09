@@ -188,7 +188,17 @@ pub fn run(paths: Paths, args: UiArgs) -> Result<()> {
     let mut conn = rt.block_on(client::connect(&target))?;
     // Which session, before a window shows up for one that is not there.
     let join = match args.attach {
-        Some(wanted) => Some(rt.block_on(pick_session(&mut conn, wanted))?),
+        Some(wanted) => {
+            // Typed in an owlterm window: that window switches, none opens.
+            if rt
+                .block_on(client::switch_here(&mut conn, wanted))?
+                .is_some()
+            {
+                rt.block_on(conn.close());
+                return Ok(());
+            }
+            Some(rt.block_on(pick_session(&mut conn, wanted))?)
+        }
         None => None,
     };
     // To close the connection when the window goes: a QUIC peer that

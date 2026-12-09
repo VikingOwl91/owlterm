@@ -188,6 +188,9 @@ pub struct Server {
     cwd: Option<std::path::PathBuf>,
     standalone: bool,
     token: String,
+    /// Tells this daemon's panes from another's: panes get it as
+    /// OWLTERM_DAEMON, `owlterm attach` typed in one sends it back.
+    instance: String,
 }
 
 /// A connection's window while it lives; its session is detached when the
@@ -228,6 +231,7 @@ impl Server {
             rows,
             clipboard: &self.clipboard,
             config: &inner.config,
+            instance: &self.instance,
         };
         let pane = Pane::spawn(id, opts, self.changed.clone(), self.exited.clone())?;
         inner.panes.insert(id, pane);
@@ -328,6 +332,89 @@ impl Server {
         drop(inner);
         if none && self.standalone {
             let _ = self.shutdown.send(true);
+        }
+    }
+
+    /// Moves the windows showing `pane`'s session to `target`, or to the
+    /// session detached last: `owlterm attach` typed in that pane, running
+    /// in its foreground as process group `pgid`. None if it was not typed
+    /// there or no window shows the pane. Also says whether the session
+    /// left behind is only that pane's shell, running nothing but the
+    /// attach (process `pid`): then the caller ends it once the attach
+    /// has its answer.
+    fn switch(
+        &self,
+        pane: PaneId,
+        target: Option<SessionId>,
+        pgid: u32,
+        pid: u32,
+    ) -> Result<Option<(SessionId, bool)>> {
+        let mut inner = self.inner.lock().unwrap();
+        // A pane gone since, or a program started from it elsewhere.
+        let (Some(shell), Some(&from)) = (inner.panes.get(&pane).cloned(), inner.owner.get(&pane))
+        else {
+            return Ok(None);
+        };
+        if !shell.foreground_is(pgid) {
+            return Ok(None);
+        }
+        let windows: Vec<WindowId> = inner
+            .windows
+            .iter()
+            .filter(|(_, w)| w.session == from)
+            .map(|(id, _)| *id)
+            .collect();
+        let Some(first) = windows.first() else {
+            return Ok(None);
+        };
+        let target = match target {
+            Some(id) if id == from => bail!("this window shows session {id} already"),
+            Some(id) if inner.sessions.contains_key(&id) => id,
+            Some(id) => bail!("no session {id}; `owlterm ctl sessions` lists them"),
+            None => inner
+                .sessions
+                .iter()
+                .filter_map(|(id, s)| Some((s.detached?, *id)))
+                .max()
+                .map(|(_, id)| id)
+                .context("no detached session; `owlterm ctl sessions` lists them")?,
+        };
+        let (cols, rows) = (inner.windows[first].cols, inner.windows[first].rows);
+        for window in &windows {
+            inner.windows.get_mut(window).expect("listed").session = target;
+        }
+        let s = inner.sessions.get_mut(&target).expect("checked");
+        s.claimed = true;
+        s.detached = None;
+        (s.cols, s.rows) = (cols, rows);
+        inner.active = Some(target);
+        self.relayout(&mut inner, target);
+        inner.detach_if_unseen(from);
+        let alone = inner
+            .sessions
+            .get(&from)
+            .is_some_and(|s| matches!(s.tree, Node::Leaf(_)));
+        drop(inner);
+        self.bump_layout();
+        // Reads /proc: not while holding the lock.
+        let idle = alone && shell.idle_but(pid);
+        Ok(Some((target, idle)))
+    }
+
+    /// Ends the session `owlterm attach` left, if it is still that one
+    /// pane and no window shows it.
+    fn end_left(&self, pane: PaneId) {
+        let inner = self.inner.lock().unwrap();
+        let alone = inner.owner.get(&pane).is_some_and(|session| {
+            inner.shown_by(*session) == 0
+                && inner
+                    .sessions
+                    .get(session)
+                    .is_some_and(|s| matches!(s.tree, Node::Leaf(_)))
+        });
+        drop(inner);
+        if alone {
+            self.remove_pane(pane);
         }
     }
 
@@ -721,11 +808,7 @@ pub async fn run(opts: DaemonOpts) -> Result<()> {
         std::fs::set_permissions(&paths.socket, std::fs::Permissions::from_mode(0o600))?;
     }
 
-    let token = {
-        use rand::Rng;
-        let bytes: [u8; 16] = rand::rng().random();
-        bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()
-    };
+    let token = random_hex();
     let quic = match opts
         .quic
         .map(|addr| (addr, transport::quic_server(addr, &paths)))
@@ -762,6 +845,7 @@ pub async fn run(opts: DaemonOpts) -> Result<()> {
         cwd: opts.cwd,
         standalone: opts.standalone,
         token,
+        instance: random_hex(),
     });
     // The terminal lives here, with or without a UI: start one shell now.
     server.start_session()?;
@@ -903,6 +987,8 @@ async fn handle(
     let mut window: Option<WindowGuard> = None;
     // The window this connection shows, once it attached.
     let mut shown: Option<WindowId> = None;
+    // A session `owlterm attach` left, ended once that command is gone.
+    let mut left: Option<PaneId> = None;
     let mut grab: Option<Grab> = None;
     // Keys whose press owlterm took, so their releases are dropped too.
     let mut consumed: Vec<Key> = Vec::new();
@@ -956,6 +1042,24 @@ async fn handle(
                     });
                     shown = Some(id);
                     tx.send(Out::Attach(id))?;
+                }
+                ClientMsg::Switch {
+                    instance,
+                    pane,
+                    session: target,
+                    pgid,
+                    pid,
+                } => {
+                    // A pane of another daemon: the attach opens a window.
+                    let switched = if instance == srv.instance {
+                        srv.switch(pane, target, pgid, pid)?
+                    } else {
+                        None
+                    };
+                    if let Some((_, true)) = switched {
+                        left = Some(pane);
+                    }
+                    reply(ServerMsg::Switched(switched.map(|(id, _)| id)))?;
                 }
                 ClientMsg::Sessions => reply(ServerMsg::Sessions(srv.sessions()))?,
                 ClientMsg::Resize { cols, rows } => srv.resize(shown, cols, rows)?,
@@ -1058,7 +1162,17 @@ async fn handle(
     }
     drop(tx);
     let _ = writer.await;
+    if let Some(pane) = left {
+        srv.end_left(pane);
+    }
     Ok(())
+}
+
+/// 16 random bytes in hex.
+fn random_hex() -> String {
+    use rand::Rng;
+    let bytes: [u8; 16] = rand::rng().random();
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn in_use(e: &anyhow::Error) -> bool {
@@ -1151,6 +1265,7 @@ mod tests {
             cwd: None,
             standalone: false,
             token: String::new(),
+            instance: "test".into(),
         })
     }
 
@@ -1255,6 +1370,70 @@ mod tests {
         assert!(srv.sessions().is_empty());
         drop(window);
         assert_eq!(srv.status().windows, 0);
+    }
+
+    /// `owlterm attach` typed in `pane`, as its shell would run it: in
+    /// the foreground. Each pane runs cat, which leads its own group; the
+    /// attach is cat itself (`idle`) or no process of the pane.
+    fn attach_in(
+        srv: &Server,
+        pane: PaneId,
+        target: Option<SessionId>,
+        idle: bool,
+    ) -> Result<Option<(SessionId, bool)>> {
+        let cat = srv.pane(None, Some(pane)).unwrap().pid();
+        srv.switch(pane, target, cat, if idle { cat } else { 0 })
+    }
+
+    #[tokio::test]
+    async fn attach_in_a_pane_switches_its_window() {
+        let srv = server();
+        let a = srv.attach_new(80, 24).unwrap();
+        let b = srv.attach_new(100, 30).unwrap();
+        let (sa, sb) = (session(&srv, a), session(&srv, b));
+        drop(guard(&srv, b));
+        // Not in the foreground: typed elsewhere, as in a program started
+        // from the pane. Nothing switches.
+        assert_eq!(srv.switch(1, None, 1, 1).unwrap(), None);
+        assert_eq!(session(&srv, a), sa);
+        assert_eq!(srv.switch(99, None, 1, 1).unwrap(), None, "a pane gone");
+        let (now, idle) = attach_in(&srv, 1, None, false).unwrap().unwrap();
+        assert_eq!((now, idle), (sb, false));
+        assert_eq!(session(&srv, a), sb);
+        assert_eq!(panes(&srv, a), [(2, 80, 24)], "at the window's size");
+        assert_eq!(info(&srv, sa).windows, 0);
+        assert!(info(&srv, sa).detached.is_some());
+        assert_eq!((info(&srv, sb).windows, info(&srv, sb).detached), (1, None));
+        // Back by id; to the shown session, or one that is not there, no.
+        assert!(attach_in(&srv, 2, Some(sb), false).is_err());
+        assert!(attach_in(&srv, 2, Some(99), false).is_err());
+        assert_eq!(
+            attach_in(&srv, 2, Some(sa), true).unwrap().unwrap(),
+            (sa, true)
+        );
+        assert_eq!(panes(&srv, a), [(1, 80, 24)]);
+        // A pane no window shows: the attach needs a window.
+        assert_eq!(attach_in(&srv, 2, Some(sa), false).unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn the_session_left_ends_only_when_still_alone() {
+        let srv = server();
+        let a = srv.attach_new(80, 24).unwrap();
+        let b = srv.attach_new(80, 24).unwrap();
+        let (sa, sb) = (session(&srv, a), session(&srv, b));
+        drop(guard(&srv, b));
+        attach_in(&srv, 1, Some(sb), true).unwrap();
+        // Shown again meanwhile: it stays.
+        attach_in(&srv, 2, None, true).unwrap();
+        assert_eq!(session(&srv, a), sa);
+        srv.end_left(1);
+        assert!(srv.pane(None, Some(1)).is_ok());
+        // Alone: it ends.
+        attach_in(&srv, 1, Some(sb), true).unwrap();
+        srv.end_left(1);
+        assert!(srv.pane(None, Some(1)).is_err());
+        assert_eq!(srv.sessions().len(), 1);
     }
 
     #[tokio::test]
