@@ -12,7 +12,7 @@ mod pointer;
 mod render;
 mod scale;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
 use std::time::{Duration, Instant};
 
@@ -29,11 +29,11 @@ use smithay_client_toolkit::reexports::calloop::{EventLoop, LoopHandle, channel}
 use smithay_client_toolkit::reexports::calloop_wayland_source::WaylandSource;
 use smithay_client_toolkit::reexports::client::globals::registry_queue_init;
 use smithay_client_toolkit::reexports::client::protocol::{
-    wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface,
+    wl_callback, wl_display, wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface,
 };
 use smithay_client_toolkit::reexports::protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::WpCursorShapeDeviceV1;
 use smithay_client_toolkit::seat::pointer::cursor_shape::CursorShapeManager;
-use smithay_client_toolkit::reexports::client::{Connection, QueueHandle};
+use smithay_client_toolkit::reexports::client::{Connection, Dispatch, QueueHandle};
 use smithay_client_toolkit::registry::{ProvidesRegistryState, RegistryState};
 use smithay_client_toolkit::seat::keyboard::{
     KeyEvent, KeyboardHandler, Keymap, Keysym, Modifiers, RawModifiers,
@@ -212,7 +212,9 @@ pub fn run(paths: Paths, args: UiArgs) -> Result<()> {
         shm,
         window,
         keyboard: None,
-        released_keyboards: Vec::new(),
+        released_keyboards: VecDeque::new(),
+        confirmed_keyboards: Vec::new(),
+        display: wl.display(),
         data_manager: DataDeviceManagerState::bind(&globals, &qh).ok(),
         data_device: None,
         offered: None,
@@ -271,12 +273,9 @@ pub fn run(paths: Paths, args: UiArgs) -> Result<()> {
 
     while !app.exit {
         event_loop.dispatch(Duration::from_millis(100), &mut app)?;
-        if !app.released_keyboards.is_empty() {
-            // Let the compositor confirm the release first, then drop the
-            // last handle here, outside dispatch: see remove_capability.
-            wl.roundtrip()?;
-            app.released_keyboards.clear();
-        }
+        // The last handle on a released keyboard goes here, outside
+        // dispatch: see remove_capability.
+        app.confirmed_keyboards.clear();
     }
     Ok(())
 }
@@ -322,8 +321,12 @@ struct App {
     pool: SlotPool,
     window: Window,
     keyboard: Option<wl_keyboard::WlKeyboard>,
-    /// Released keyboards, dropped after dispatch: see remove_capability.
-    released_keyboards: Vec<wl_keyboard::WlKeyboard>,
+    /// Released keyboards the compositor has not confirmed yet, oldest
+    /// first: see remove_capability.
+    released_keyboards: VecDeque<wl_keyboard::WlKeyboard>,
+    /// Confirmed ones, dropped when the dispatch returns.
+    confirmed_keyboards: Vec<wl_keyboard::WlKeyboard>,
+    display: wl_display::WlDisplay,
     /// Clipboard access; None if the compositor lacks wl_data_device_manager.
     data_manager: Option<DataDeviceManagerState>,
     data_device: Option<DataDevice>,
@@ -941,9 +944,13 @@ impl SeatHandler for App {
             // unregister its key-repeat timer from inside calloop, which
             // panics; sctk drops it when the compositor confirms the
             // release. Holding a handle keeps the data alive until the
-            // main loop can drop it safely.
+            // main loop can drop it safely. The sync confirms the release
+            // without reading events outside calloop: a roundtrip here
+            // would queue events that nothing dispatched until the next one
+            // arrived, a frame callback among them.
             kb.release();
-            self.released_keyboards.push(kb);
+            self.released_keyboards.push_back(kb);
+            self.display.sync(&self.qh, KeyboardReleased);
         }
         if cap == Capability::Pointer
             && let Some(p) = self.wl_pointer.take()
@@ -1058,4 +1065,23 @@ impl ProvidesRegistryState for App {
 }
 
 delegate_registry!(App);
+
+/// Answers the sync sent after releasing a keyboard.
+struct KeyboardReleased;
+
+impl Dispatch<wl_callback::WlCallback, KeyboardReleased> for App {
+    fn event(
+        app: &mut App,
+        _: &wl_callback::WlCallback,
+        _: wl_callback::Event,
+        _: &KeyboardReleased,
+        _: &Connection,
+        _: &QueueHandle<App>,
+    ) {
+        // The compositor answers in order: the oldest release is done.
+        if let Some(kb) = app.released_keyboards.pop_front() {
+            app.confirmed_keyboards.push(kb);
+        }
+    }
+}
 smithay_client_toolkit::delegate_dispatch2!(App);
