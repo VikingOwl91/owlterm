@@ -138,6 +138,7 @@ pub fn run(paths: Paths, args: UiArgs) -> Result<()> {
         shm,
         window,
         keyboard: None,
+        released_keyboards: Vec::new(),
         mods: Modifiers::default(),
         glyphs,
         width: 800,
@@ -162,6 +163,12 @@ pub fn run(paths: Paths, args: UiArgs) -> Result<()> {
 
     while !app.exit {
         event_loop.dispatch(Duration::from_millis(100), &mut app)?;
+        if !app.released_keyboards.is_empty() {
+            // Let the compositor confirm the release first, then drop the
+            // last handle here, outside dispatch: see remove_capability.
+            wl.roundtrip()?;
+            app.released_keyboards.clear();
+        }
     }
     Ok(())
 }
@@ -207,6 +214,8 @@ struct App {
     pool: SlotPool,
     window: Window,
     keyboard: Option<wl_keyboard::WlKeyboard>,
+    /// Released keyboards, dropped after dispatch: see remove_capability.
+    released_keyboards: Vec<wl_keyboard::WlKeyboard>,
     mods: Modifiers,
     glyphs: Glyphs,
     width: u32,
@@ -523,7 +532,13 @@ impl SeatHandler for App {
         if cap == Capability::Keyboard
             && let Some(kb) = self.keyboard.take()
         {
+            // Dropping a keyboard's data while calloop dispatches can
+            // unregister its key-repeat timer from inside calloop, which
+            // panics; sctk drops it when the compositor confirms the
+            // release. Holding a handle keeps the data alive until the
+            // main loop can drop it safely.
             kb.release();
+            self.released_keyboards.push(kb);
         }
     }
     fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
