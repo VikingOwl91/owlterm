@@ -191,6 +191,11 @@ pub fn run(paths: Paths, args: UiArgs) -> Result<()> {
         Some(wanted) => Some(rt.block_on(pick_session(&mut conn, wanted))?),
         None => None,
     };
+    // To close the connection when the window goes: a QUIC peer that
+    // just vanishes counts as there for quinn's idle timeout (30 s), and
+    // its session would not show as detached until then.
+    let quic = conn.quic.clone();
+    let runtime = rt.handle().clone();
     let version = conn.agreed.map_or(0, |a| a.version);
     if version < proto::SESSIONS {
         eprintln!(
@@ -351,6 +356,14 @@ pub fn run(paths: Paths, args: UiArgs) -> Result<()> {
         // The last handle on a released keyboard goes here, outside
         // dispatch: see remove_capability.
         app.confirmed_keyboards.clear();
+    }
+    if let Some((endpoint, conn)) = quic {
+        conn.close(0u32.into(), b"window closed");
+        // Sends the close; a daemon that does not answer is not waited for.
+        let _ = runtime.block_on(tokio::time::timeout(
+            Duration::from_millis(500),
+            endpoint.wait_idle(),
+        ));
     }
     Ok(())
 }
