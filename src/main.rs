@@ -22,6 +22,7 @@ mod client;
 mod ctl;
 mod daemon;
 mod proto;
+mod ready;
 mod transport;
 #[cfg(feature = "wayland")]
 mod ui;

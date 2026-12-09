@@ -196,6 +196,8 @@ impl Server {
 }
 
 pub async fn run(opts: DaemonOpts) -> Result<()> {
+    // Claim the readiness fd first so no shell inherits it.
+    let ready = crate::ready::take_from_env();
     let paths = opts.paths;
     paths.ensure_dir()?;
     if tokio::net::UnixStream::connect(&paths.socket).await.is_ok() {
@@ -251,6 +253,10 @@ pub async fn run(opts: DaemonOpts) -> Result<()> {
     });
     // The terminal lives here, with or without a UI: start one shell now.
     server.ensure_pane()?;
+    // Both listeners are bound: connections queue until accepted below.
+    if let Some(fd) = ready {
+        crate::ready::notify(fd);
+    }
 
     let srv = server.clone();
     tokio::spawn(async move {

@@ -119,6 +119,7 @@ impl Pane {
             .env("TERM_PROGRAM", "owlterm")
             .env("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION"))
             .env("OWLTERM_PANE", id.to_string())
+            .env_remove(crate::ready::ENV)
             .stdin(pty.slave.try_clone()?)
             .stdout(pty.slave.try_clone()?)
             .stderr(pty.slave);

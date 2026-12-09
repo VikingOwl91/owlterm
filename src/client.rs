@@ -1,5 +1,7 @@
 //! Client side shared by `ctl` and the UI: connect, handshake, start a daemon.
 
+use std::io::Read;
+use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
@@ -7,6 +9,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 
 use crate::proto::{self, ClientMsg, ServerMsg};
+use crate::ready;
 use crate::transport::{self, Conn, Paths, Target};
 
 /// Connects and completes the Hello/Welcome handshake.
@@ -53,29 +56,53 @@ pub async fn spawn_daemon(paths: &Paths, socket: Option<&Path>, flags: &[String]
     cmd.stdin(Stdio::null())
         .stdout(log.try_clone()?)
         .stderr(log);
+
+    let (ready_rd, ready_wr) = ready::pipe()?;
+    let wr_fd = ready_wr.as_raw_fd();
+    cmd.env(ready::ENV, ready::CHILD_FD.to_string());
     {
         use std::os::unix::process::CommandExt;
-        // SAFETY: setsid is async-signal-safe.
+        // SAFETY: only async-signal-safe calls (setsid, dup2, fcntl).
         unsafe {
-            cmd.pre_exec(|| {
+            cmd.pre_exec(move || {
                 libc::setsid();
+                // dup2 clears close-on-exec on the target; if the fd already
+                // sits at CHILD_FD, clear it by hand.
+                let rc = if wr_fd == ready::CHILD_FD {
+                    libc::fcntl(wr_fd, libc::F_SETFD, 0)
+                } else {
+                    libc::dup2(wr_fd, ready::CHILD_FD)
+                };
+                if rc < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
                 Ok(())
             });
         }
     }
     let mut child = cmd.spawn().context("spawning the daemon")?;
+    // Only the daemon holds the write end now, so its exit means EOF here.
+    drop(ready_wr);
 
-    for _ in 0..100 {
-        if transport::connect(&target).await.is_ok() {
-            return Ok(());
+    let mut ready_rd = std::fs::File::from(ready_rd);
+    let wait = tokio::task::spawn_blocking(move || {
+        let mut byte = [0u8; 1];
+        ready_rd.read(&mut byte)
+    });
+    match tokio::time::timeout(READY_TIMEOUT, wait).await {
+        Ok(Ok(Ok(1))) => Ok(()),
+        Ok(Ok(Ok(_))) => {
+            let status = child.wait()?;
+            bail!("daemon exited with {status}, see {}", log_path.display())
         }
-        if let Some(status) = child.try_wait()? {
-            bail!("daemon exited with {status}, see {}", log_path.display());
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        Ok(Ok(Err(e))) => Err(e).context("waiting for the daemon"),
+        Ok(Err(e)) => Err(e).context("waiting for the daemon"),
+        Err(_) => bail!(
+            "daemon did not come up within {}s, see {}",
+            READY_TIMEOUT.as_secs(),
+            log_path.display()
+        ),
     }
-    bail!(
-        "daemon did not come up within 5s, see {}",
-        log_path.display()
-    )
 }
+
+const READY_TIMEOUT: Duration = Duration::from_secs(5);
