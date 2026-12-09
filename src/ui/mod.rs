@@ -511,7 +511,14 @@ impl App {
                 // The text under the pointer may have changed.
                 self.update_hover();
             }
-            ServerMsg::Error(e) => eprintln!("owlterm: daemon: {e}"),
+            ServerMsg::Error(e) => {
+                eprintln!("owlterm: daemon: {e}");
+                // Refused before it showed anything, as when the session
+                // to attach to ended meanwhile: nothing to show.
+                if self.attached && self.layout.is_none() {
+                    self.exit = true;
+                }
+            }
             ServerMsg::Clipboard(text) => return self.copy(text),
             ServerMsg::Rehandshake(theirs) => {
                 if let Some(ours) = theirs.reply() {
