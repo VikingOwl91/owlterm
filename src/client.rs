@@ -31,7 +31,11 @@ pub async fn connect(target: &Target) -> Result<Conn> {
 /// Starts `owlterm daemon run` detached from this process and waits until
 /// its socket accepts connections. Output goes to
 /// `$XDG_STATE_HOME/owlterm/daemon.log`.
-pub async fn spawn_daemon(paths: &Paths, socket: Option<&Path>, flags: &[String]) -> Result<()> {
+pub async fn spawn_daemon(
+    paths: &Paths,
+    socket: Option<&Path>,
+    flags: &[std::ffi::OsString],
+) -> Result<()> {
     let target = Target::Unix(paths.socket.clone());
     if transport::connect(&target).await.is_ok() {
         return Ok(());

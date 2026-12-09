@@ -32,6 +32,9 @@ only reads that file for builds started inside this repository; elsewhere
 
 ```sh
 owlterm                  # opens a window; starts a daemon if none is running
+owlterm -e btop          # a window of its own running btop (also: owlterm -- btop)
+owlterm --cwd ~/src      # a window of its own with a shell in ~/src
+owlterm --app-id float --title notes   # for compositor window rules
 owlterm daemon           # run the daemon in the foreground
 owlterm daemon start     # ... or in the background (log: $XDG_STATE_HOME/owlterm/daemon.log)
 owlterm daemon status
@@ -57,6 +60,12 @@ Keys in the window:
 
 Closing the window only detaches; the shells keep running. Typing `exit` in
 the last pane closes the window.
+
+`-e` and `--cwd` windows are different: they get a private daemon (socket
+in `$XDG_RUNTIME_DIR/owlterm/window-PID/`) that exits with the command or
+when the window closes, as app launchers and file managers expect. Splits
+in such a window run the shell. `--title` fixes the title; programs in the
+terminal cannot change it.
 
 ## Transports
 

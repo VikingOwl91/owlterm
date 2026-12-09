@@ -50,6 +50,13 @@ impl Paths {
         }
     }
 
+    /// A private instance for one window, removed when its daemon exits.
+    #[cfg(feature = "wayland")]
+    pub fn standalone() -> Self {
+        let dir = runtime_dir().join(format!("window-{}", std::process::id()));
+        Self::new(Some(dir.join("owlterm.sock")))
+    }
+
     /// Creates the socket's directory as 0700 if it is missing. An existing
     /// directory is left alone: it may be shared, like /tmp, or not ours.
     pub fn ensure_dir(&self) -> Result<()> {

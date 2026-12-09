@@ -26,6 +26,12 @@ pub struct DaemonOpts {
     pub paths: Paths,
     pub quic: Option<SocketAddr>,
     pub shell: String,
+    /// Runs in the first pane instead of the shell, if not empty.
+    pub command: Vec<String>,
+    /// Where panes start.
+    pub cwd: Option<std::path::PathBuf>,
+    /// Exit when the last pane closes or the last window detaches.
+    pub standalone: bool,
 }
 
 struct Inner {
@@ -35,6 +41,8 @@ struct Inner {
     cols: u16,
     rows: u16,
     next_id: PaneId,
+    /// The command for the next pane, used once.
+    command: Option<Vec<String>>,
 }
 
 pub struct Server {
@@ -44,7 +52,30 @@ pub struct Server {
     exited: mpsc::UnboundedSender<PaneId>,
     shutdown: watch::Sender<bool>,
     shell: String,
+    cwd: Option<std::path::PathBuf>,
+    standalone: bool,
+    /// Connections that attached a window.
+    windows: std::sync::atomic::AtomicUsize,
     token: String,
+}
+
+/// Counts an attached window while it lives; a standalone daemon exits
+/// with its last one.
+struct WindowGuard(Arc<Server>);
+
+impl WindowGuard {
+    fn new(srv: Arc<Server>) -> Self {
+        srv.windows.fetch_add(1, Ordering::Relaxed);
+        Self(srv)
+    }
+}
+
+impl Drop for WindowGuard {
+    fn drop(&mut self) {
+        if self.0.windows.fetch_sub(1, Ordering::Relaxed) == 1 && self.0.standalone {
+            let _ = self.0.shutdown.send(true);
+        }
+    }
 }
 
 impl Server {
@@ -55,8 +86,13 @@ impl Server {
     fn spawn_pane(&self, inner: &mut Inner, cols: u16, rows: u16) -> Result<PaneId> {
         let id = inner.next_id;
         inner.next_id += 1;
+        let argv = inner
+            .command
+            .take()
+            .unwrap_or_else(|| vec![self.shell.clone()]);
         let opts = SpawnOpts {
-            shell: &self.shell,
+            argv: &argv,
+            cwd: self.cwd.as_deref(),
             cols,
             rows,
         };
@@ -148,8 +184,12 @@ impl Server {
             inner.focused = inner.tree.as_ref().map(Node::first_leaf);
         }
         self.relayout(&mut inner);
+        let empty = inner.tree.is_none();
         drop(inner);
         self.bump_layout();
+        if empty && self.standalone {
+            let _ = self.shutdown.send(true);
+        }
     }
 
     fn focus(&self, dir: proto::Direction) {
@@ -199,6 +239,7 @@ pub async fn run(opts: DaemonOpts) -> Result<()> {
     // Claim the readiness fd first so no shell inherits it.
     let ready = crate::ready::take_from_env();
     let paths = opts.paths;
+    let opts_standalone = opts.standalone;
     paths.ensure_dir()?;
     if tokio::net::UnixStream::connect(&paths.socket).await.is_ok() {
         bail!(
@@ -244,11 +285,15 @@ pub async fn run(opts: DaemonOpts) -> Result<()> {
             cols: 80,
             rows: 24,
             next_id: 1,
+            command: (!opts.command.is_empty()).then_some(opts.command),
         }),
         changed: Arc::new(watch::channel(0).0),
         exited: exited_tx,
         shutdown: shutdown_tx,
         shell: opts.shell,
+        cwd: opts.cwd,
+        standalone: opts.standalone,
+        windows: Default::default(),
         token,
     });
     // The terminal lives here, with or without a UI: start one shell now.
@@ -324,6 +369,12 @@ pub async fn run(opts: DaemonOpts) -> Result<()> {
     let _ = std::fs::remove_file(&paths.socket);
     let _ = std::fs::remove_file(&paths.token);
     let _ = std::fs::remove_file(&paths.cert);
+    if opts_standalone {
+        // A standalone instance has a directory of its own.
+        if let Some(dir) = paths.socket.parent() {
+            let _ = std::fs::remove_dir(dir);
+        }
+    }
     Ok(())
 }
 
@@ -368,6 +419,7 @@ async fn handle(
     )
     .await?;
 
+    let mut window: Option<WindowGuard> = None;
     let (tx, rx) = mpsc::unbounded_channel::<Out>();
     let writer = tokio::spawn(writer(srv.clone(), wr, rx));
 
@@ -380,6 +432,7 @@ async fn handle(
             match msg {
                 ClientMsg::Hello { .. } => bail!("duplicate Hello"),
                 ClientMsg::Attach { cols, rows } => {
+                    window.get_or_insert_with(|| WindowGuard::new(srv.clone()));
                     srv.ensure_pane()?;
                     srv.resize(cols, rows);
                     tx.send(Out::Attach)?;

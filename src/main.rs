@@ -27,7 +27,10 @@ mod transport;
 #[cfg(feature = "wayland")]
 mod ui;
 
+use std::ffi::OsString;
 use std::net::SocketAddr;
+#[cfg(test)]
+use std::path::Path;
 use std::path::PathBuf;
 
 use anyhow::Result;
@@ -43,6 +46,10 @@ struct Cli {
     /// Daemon socket. The QUIC cert and token live in the same directory.
     #[arg(long, global = true, env = "OWLTERM_SOCKET")]
     socket: Option<PathBuf>,
+    /// Without a subcommand, owlterm opens a window: `owlterm ui`.
+    #[cfg(feature = "wayland")]
+    #[command(flatten)]
+    ui: UiArgs,
     #[command(subcommand)]
     cmd: Option<Cmd>,
 }
@@ -107,15 +114,34 @@ pub struct UiArgs {
     /// Debug: exit after writing the screenshot.
     #[arg(long, requires = "screenshot")]
     exit_after_screenshot: bool,
-}
-
-#[cfg(feature = "wayland")]
-impl UiArgs {
-    fn from_cli_defaults() -> Result<Self> {
-        use clap::FromArgMatches;
-        let matches = Self::augment_args(clap::Command::new("ui")).try_get_matches_from(["ui"])?;
-        Ok(Self::from_arg_matches(&matches)?)
-    }
+    /// Run CMD instead of the shell, in a window of its own that closes
+    /// with it. Everything after -e belongs to the command.
+    #[arg(
+        short = 'e',
+        long = "command",
+        num_args = 1..,
+        allow_hyphen_values = true,
+        value_name = "CMD",
+        conflicts_with = "quic"
+    )]
+    exec: Vec<String>,
+    /// Same as -e: `owlterm -- CMD [ARGS]...`.
+    #[arg(last = true, value_name = "CMD", conflicts_with_all = ["exec", "quic"])]
+    trailing: Vec<String>,
+    /// Start the shell (or CMD) in DIR, in a window of its own.
+    #[arg(
+        long = "working-directory",
+        visible_alias = "cwd",
+        value_name = "DIR",
+        conflicts_with = "quic"
+    )]
+    dir: Option<PathBuf>,
+    /// Wayland app_id, for compositor window rules.
+    #[arg(long, value_name = "ID", default_value = ui::APP_ID)]
+    app_id: String,
+    /// Fixed window title, which programs in the terminal cannot change.
+    #[arg(long)]
+    title: Option<String>,
 }
 
 #[derive(Args)]
@@ -137,6 +163,23 @@ struct DaemonRunArgs {
     /// Shell for new panes (default: $SHELL, then /bin/sh).
     #[arg(long, global = true)]
     shell: Option<String>,
+    /// Start panes in DIR.
+    #[arg(long, global = true, visible_alias = "cwd", value_name = "DIR")]
+    working_directory: Option<PathBuf>,
+    /// Exit when the last pane closes or the last window detaches.
+    #[arg(long, global = true)]
+    standalone: bool,
+    /// Run CMD in the first pane instead of the shell. Everything after
+    /// -e belongs to the command.
+    #[arg(
+        short = 'e',
+        long = "command",
+        global = true,
+        num_args = 1..,
+        allow_hyphen_values = true,
+        value_name = "CMD"
+    )]
+    command: Vec<String>,
 }
 
 #[derive(Subcommand, Clone, Copy)]
@@ -152,13 +195,11 @@ enum DaemonAction {
 }
 
 fn main() -> Result<()> {
-    let cli = Cli::parse();
+    let cli = parse_cli(std::env::args_os()).unwrap_or_else(|e| e.exit());
     let paths = Paths::new(cli.socket.clone());
     match cli.cmd {
-        // Bare `owlterm` is `owlterm ui` with its defaults, parsed by clap so
-        // the defaults live in one place.
         #[cfg(feature = "wayland")]
-        None => ui::run(paths, UiArgs::from_cli_defaults()?),
+        None => ui::run(paths, cli.ui),
         #[cfg(not(feature = "wayland"))]
         None => {
             Cli::parse_from(["owlterm", "--help"]);
@@ -169,6 +210,34 @@ fn main() -> Result<()> {
         Some(Cmd::Daemon(args)) => runtime()?.block_on(daemon_cmd(paths, cli.socket, args)),
         Some(Cmd::Ctl { conn, cmd }) => runtime()?.block_on(ctl::run(conn.target(&paths), cmd)),
     }
+}
+
+/// Parses the command line. Window options belong to bare `owlterm` (or
+/// `owlterm ui`); given before another subcommand they would be ignored,
+/// so that is an error.
+fn parse_cli<I, T>(args: I) -> Result<Cli, clap::Error>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<std::ffi::OsString> + Clone,
+{
+    use clap::{CommandFactory, FromArgMatches};
+    let mut command = Cli::command();
+    let matches = command.try_get_matches_from_mut(args)?;
+    #[cfg(feature = "wayland")]
+    if let Some((name, _)) = matches.subcommand() {
+        let window_args = UiArgs::augment_args(clap::Command::new("ui"));
+        if let Some(arg) = window_args.get_arguments().find(|arg| {
+            matches.value_source(arg.get_id().as_str())
+                == Some(clap::parser::ValueSource::CommandLine)
+        }) {
+            let flag = arg.get_long().unwrap_or(arg.get_id().as_str());
+            return Err(command.error(
+                clap::error::ErrorKind::ArgumentConflict,
+                format!("--{flag} is a window option and cannot be used with `{name}`"),
+            ));
+        }
+    }
+    Cli::from_arg_matches(&matches)
 }
 
 fn stdout_failed(e: std::io::Error) -> ! {
@@ -195,7 +264,15 @@ async fn daemon_cmd(paths: Paths, socket: Option<PathBuf>, args: DaemonArgs) -> 
                 .or_else(|| std::env::var("SHELL").ok())
                 .unwrap_or_else(|| "/bin/sh".into());
             let quic = (!args.run.no_quic).then_some(args.run.listen_quic);
-            daemon::run(daemon::DaemonOpts { paths, quic, shell }).await
+            daemon::run(daemon::DaemonOpts {
+                paths,
+                quic,
+                shell,
+                command: args.run.command,
+                cwd: args.run.working_directory,
+                standalone: args.run.standalone,
+            })
+            .await
         }
         DaemonAction::Start => {
             client::spawn_daemon(&paths, socket.as_deref(), &daemon_run_flags(&args.run)).await?;
@@ -221,13 +298,100 @@ async fn daemon_cmd(paths: Paths, socket: Option<PathBuf>, args: DaemonArgs) -> 
     }
 }
 
-fn daemon_run_flags(run: &DaemonRunArgs) -> Vec<String> {
-    let mut flags = vec!["--listen-quic".to_owned(), run.listen_quic.to_string()];
+fn daemon_run_flags(run: &DaemonRunArgs) -> Vec<OsString> {
+    let mut flags: Vec<OsString> = vec!["--listen-quic".into(), run.listen_quic.to_string().into()];
     if run.no_quic {
         flags.push("--no-quic".into());
     }
     if let Some(shell) = &run.shell {
-        flags.extend(["--shell".into(), shell.clone()]);
+        flags.extend(["--shell".into(), shell.into()]);
+    }
+    if let Some(dir) = &run.working_directory {
+        flags.extend(["--working-directory".into(), dir.into()]);
+    }
+    if run.standalone {
+        flags.push("--standalone".into());
+    }
+    // Last: everything after -e is the command.
+    if !run.command.is_empty() {
+        flags.push("-e".into());
+        flags.extend(run.command.iter().map(OsString::from));
     }
     flags
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
+        parse_cli(std::iter::once("owlterm").chain(args.iter().copied()))
+    }
+
+    #[cfg(feature = "wayland")]
+    #[test]
+    fn exec_takes_everything_after_it() {
+        let cli = parse(&["--title", "t", "-e", "nvim", "-c", "foo", "--title", "x"]).unwrap();
+        assert!(cli.cmd.is_none());
+        assert_eq!(cli.ui.title.as_deref(), Some("t"));
+        assert_eq!(cli.ui.exec, ["nvim", "-c", "foo", "--title", "x"]);
+    }
+
+    #[cfg(feature = "wayland")]
+    #[test]
+    fn double_dash_and_cwd() {
+        let cli = parse(&["--cwd", "/tmp", "--app-id", "float", "--", "btop", "--help"]).unwrap();
+        assert_eq!(cli.ui.trailing, ["btop", "--help"]);
+        assert_eq!(cli.ui.dir.as_deref(), Some(Path::new("/tmp")));
+        assert_eq!(cli.ui.app_id, "float");
+        assert_eq!(parse(&[]).unwrap().ui.app_id, ui::APP_ID);
+    }
+
+    #[cfg(feature = "wayland")]
+    #[test]
+    fn window_options_rejected_before_subcommands() {
+        assert!(parse(&["--title", "t", "daemon"]).is_err());
+        assert!(parse(&["-e", "true", "--", "x"]).is_ok_and(|c| c.ui.exec == ["true", "--", "x"]));
+        assert!(parse(&["--quic", "127.0.0.1:1", "-e", "true"]).is_err());
+        assert!(parse(&["--socket", "/s", "ctl", "list"]).is_ok());
+    }
+
+    #[test]
+    fn daemon_flags_round_trip() {
+        let cli = parse(&[
+            "daemon",
+            "start",
+            "--no-quic",
+            "--cwd",
+            "/tmp",
+            "--standalone",
+            "-e",
+            "htop",
+            "-d",
+            "10",
+        ])
+        .unwrap();
+        let Some(Cmd::Daemon(args)) = cli.cmd else {
+            panic!("not a daemon command")
+        };
+        assert!(matches!(args.action, Some(DaemonAction::Start)));
+        assert_eq!(args.run.command, ["htop", "-d", "10"]);
+        let flags = daemon_run_flags(&args.run);
+        let again = parse_cli(
+            ["owlterm", "daemon", "run"]
+                .map(OsString::from)
+                .into_iter()
+                .chain(flags),
+        )
+        .unwrap();
+        let Some(Cmd::Daemon(again)) = again.cmd else {
+            panic!("not a daemon command")
+        };
+        assert_eq!(again.run.command, ["htop", "-d", "10"]);
+        assert!(again.run.standalone && again.run.no_quic);
+        assert_eq!(
+            again.run.working_directory.as_deref(),
+            Some(Path::new("/tmp"))
+        );
+    }
 }

@@ -93,7 +93,9 @@ pub struct Pane {
 const RESIZE_SETTLE: std::time::Duration = std::time::Duration::from_millis(25);
 
 pub struct SpawnOpts<'a> {
-    pub shell: &'a str,
+    /// Program and arguments, never empty.
+    pub argv: &'a [String],
+    pub cwd: Option<&'a std::path::Path>,
     pub cols: u16,
     pub rows: u16,
 }
@@ -113,7 +115,11 @@ impl Pane {
         set_cloexec(&pty.slave)?;
         set_nonblocking(&pty.master)?;
 
-        let mut cmd = tokio::process::Command::new(opts.shell);
+        let mut cmd = tokio::process::Command::new(&opts.argv[0]);
+        cmd.args(&opts.argv[1..]);
+        if let Some(dir) = opts.cwd {
+            cmd.current_dir(dir);
+        }
         cmd.env("TERM", "xterm-256color")
             .env("COLORTERM", "truecolor")
             .env("TERM_PROGRAM", "owlterm")
@@ -134,7 +140,7 @@ impl Pane {
         }
         let mut child = cmd
             .spawn()
-            .with_context(|| format!("spawning {}", opts.shell))?;
+            .with_context(|| format!("spawning {}", opts.argv[0]))?;
         let pid = child.id().unwrap_or(0);
 
         let (input_tx, mut input_rx) = mpsc::unbounded_channel::<Vec<u8>>();

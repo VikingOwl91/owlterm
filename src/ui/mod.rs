@@ -8,6 +8,7 @@
 mod render;
 
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -42,7 +43,7 @@ use crate::transport::{Conn, Paths, Target};
 use crate::{UiArgs, client};
 use render::{Frame, Glyphs};
 
-const APP_ID: &str = "dev.owlterm.Owlterm";
+pub const APP_ID: &str = "dev.owlterm.Owlterm";
 
 enum NetEvent {
     Msg(ServerMsg),
@@ -50,14 +51,41 @@ enum NetEvent {
 }
 
 pub fn run(paths: Paths, args: UiArgs) -> Result<()> {
-    let target = args.conn.target(&paths);
+    let command = if args.exec.is_empty() {
+        args.trailing
+    } else {
+        args.exec
+    };
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
         .enable_all()
         .build()?;
-    if matches!(target, Target::Unix(_)) && !args.no_spawn {
-        rt.block_on(client::spawn_daemon(&paths, Some(&paths.socket), &[]))?;
-    }
+    // A command or a directory gets a window of its own, as launchers and
+    // file managers expect: a private daemon that ends with it.
+    let standalone = !command.is_empty() || args.dir.is_some();
+    let paths = if !standalone {
+        if matches!(args.conn.target(&paths), Target::Unix(_)) && !args.no_spawn {
+            rt.block_on(client::spawn_daemon(&paths, Some(&paths.socket), &[]))?;
+        }
+        paths
+    } else {
+        let paths = Paths::standalone();
+        let mut flags: Vec<OsString> = vec!["--no-quic".into(), "--standalone".into()];
+        if let Some(dir) = &args.dir {
+            let dir = std::path::absolute(dir)?;
+            if !dir.is_dir() {
+                anyhow::bail!("{} is not a directory", dir.display());
+            }
+            flags.extend(["--working-directory".into(), dir.into_os_string()]);
+        }
+        if !command.is_empty() {
+            flags.push("-e".into());
+            flags.extend(command.into_iter().map(OsString::from));
+        }
+        rt.block_on(client::spawn_daemon(&paths, Some(&paths.socket), &flags))?;
+        paths
+    };
+    let target = args.conn.target(&paths);
     let conn = rt.block_on(client::connect(&target))?;
 
     let (ui_tx, ui_rx) = channel::channel::<NetEvent>();
@@ -75,10 +103,13 @@ pub fn run(paths: Paths, args: UiArgs) -> Result<()> {
         .map_err(|e| anyhow::anyhow!("{e}"))?;
     event_loop
         .handle()
-        .insert_source(ui_rx, |event, _, app: &mut App| match event {
+        .insert_source(ui_rx, move |event, _, app: &mut App| match event {
             channel::Event::Msg(NetEvent::Msg(msg)) => app.on_server(msg),
             channel::Event::Msg(NetEvent::Closed(reason)) => {
-                eprintln!("owlterm: {reason}");
+                // A standalone daemon ends with its command; nothing to report.
+                if !standalone {
+                    eprintln!("owlterm: {reason}");
+                }
                 app.exit = true;
             }
             channel::Event::Closed => app.exit = true,
@@ -93,8 +124,8 @@ pub fn run(paths: Paths, args: UiArgs) -> Result<()> {
         WindowDecorations::RequestServer,
         &qh,
     );
-    window.set_title("owlterm");
-    window.set_app_id(APP_ID);
+    window.set_title(args.title.as_deref().unwrap_or("owlterm"));
+    window.set_app_id(&args.app_id);
     window.set_min_size(Some((200, 120)));
     window.commit();
 
@@ -120,6 +151,7 @@ pub fn run(paths: Paths, args: UiArgs) -> Result<()> {
         layout: None,
         screens: HashMap::new(),
         title: String::new(),
+        fixed_title: args.title.is_some(),
         net: net_tx,
         screenshot: args.screenshot,
         exit_after_screenshot: args.exit_after_screenshot,
@@ -188,6 +220,8 @@ struct App {
     layout: Option<Layout>,
     screens: HashMap<PaneId, Screen>,
     title: String,
+    /// Set by --title: the window keeps it.
+    fixed_title: bool,
     net: mpsc::UnboundedSender<ClientMsg>,
     screenshot: Option<std::path::PathBuf>,
     exit_after_screenshot: bool,
@@ -224,6 +258,9 @@ impl App {
     }
 
     fn update_title(&mut self) {
+        if self.fixed_title {
+            return;
+        }
         let focused = self.layout.as_ref().and_then(|l| l.focused);
         let title = focused
             .and_then(|id| self.screens.get(&id))
