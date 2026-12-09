@@ -10,6 +10,8 @@ use swash::scale::{Render, ScaleContext, Source, StrikeWith};
 use swash::zeno::{Angle, Transform};
 use swash::{CacheKey, FontRef};
 
+#[cfg(test)]
+use crate::proto::{Cell, PaneRect};
 use crate::proto::{FLAG_BOLD, FLAG_ITALIC, FLAG_UNDERLINE, Layout, PaneId, Screen};
 
 /// Space around the grid, in logical pixels, unless configured.
@@ -395,19 +397,280 @@ fn parse_charset(charset: &str) -> Vec<(u32, u32)> {
     ranges
 }
 
-pub struct Frame<'a> {
-    pub px: &'a mut [u32],
+/// A rectangle in buffer pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rect {
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+}
+
+/// What is on the canvas, to redraw only what changes.
+struct Drawn {
+    layout: Layout,
+    screens: HashMap<PaneId, Screen>,
+    pad: u32,
+    window_bg: u32,
+    cell: (u32, u32),
+}
+
+/// The window's pixels (0xRRGGBB) and what they show.
+#[derive(Default)]
+pub struct Canvas {
+    pub px: Vec<u32>,
     pub width: u32,
     pub height: u32,
+    drawn: Option<Drawn>,
+}
+
+impl Canvas {
+    /// Sizes the canvas; a new size needs a full redraw.
+    pub fn resize(&mut self, width: u32, height: u32) {
+        if (width, height) != (self.width, self.height) {
+            (self.width, self.height) = (width, height);
+            self.px.resize((width * height) as usize, 0);
+            self.drawn = None;
+        }
+    }
+
+    /// Makes the next draw a full one, as after a font change.
+    pub fn invalidate(&mut self) {
+        self.drawn = None;
+    }
+
+    /// Draws the window: every pane at its layout rectangle, the focused
+    /// one outlined, cursors on top. Only rows that changed since the last
+    /// draw are drawn again, unless the layout or the look changed.
+    /// Returns the damaged areas.
+    pub fn draw(
+        &mut self,
+        glyphs: &mut Glyphs,
+        pad: u32,
+        window_bg: u32,
+        layout: Option<&Layout>,
+        screens: &HashMap<PaneId, Screen>,
+    ) -> Vec<Rect> {
+        let cell = (glyphs.cell_w, glyphs.cell_h);
+        let Some(layout) = layout else {
+            self.px.fill(window_bg);
+            self.drawn = None;
+            return vec![self.full()];
+        };
+        let previous = self.drawn.take().filter(|d| {
+            d.layout == *layout && d.pad == pad && d.window_bg == window_bg && d.cell == cell
+        });
+        let mut damage = Vec::new();
+        if previous.is_none() {
+            self.px.fill(window_bg);
+            damage.push(self.full());
+        }
+        let mut frame = Frame {
+            px: &mut self.px,
+            width: self.width,
+            height: self.height,
+            clip: Rect {
+                x: 0,
+                y: 0,
+                w: self.width,
+                h: self.height,
+            },
+        };
+        let (cw, ch) = cell;
+        let (border, line) = (glyphs.px(2), glyphs.px(1));
+        for rect in &layout.panes {
+            let focused = layout.focused == Some(rect.id);
+            let (x0, y0) = (pad + rect.x as u32 * cw, pad + rect.y as u32 * ch);
+            let (w, h) = (rect.cols as u32 * cw, rect.rows as u32 * ch);
+            if previous.is_none() && layout.panes.len() > 1 {
+                let color = if focused { ACCENT } else { INACTIVE_BORDER };
+                frame.clip = frame.full();
+                frame.outline(
+                    x0.saturating_sub(border),
+                    y0.saturating_sub(border),
+                    w + 2 * border,
+                    h + 2 * border,
+                    border,
+                    color,
+                );
+            }
+            let Some(screen) = screens.get(&rect.id) else {
+                continue;
+            };
+            let old = previous.as_ref().and_then(|d| d.screens.get(&rect.id));
+            let pane = Pane {
+                screen,
+                x0,
+                y0,
+                cols: screen.cols.min(rect.cols) as u32,
+                rows: screen.rows.min(rect.rows) as u32,
+                focused,
+            };
+            // A changed row also changes what its glyphs overhang into
+            // the rows next to it.
+            let changed: Vec<bool> = (0..pane.rows)
+                .map(|r| row_changed(old, screen, r as u16))
+                .collect();
+            for r in 0..pane.rows {
+                let near = r.saturating_sub(1) as usize..=(r as usize + 1).min(changed.len() - 1);
+                if !changed[near].contains(&true) {
+                    continue;
+                }
+                let band = Rect {
+                    x: x0,
+                    y: y0 + r * ch,
+                    w: pane.cols * cw,
+                    h: ch,
+                };
+                frame.clip = band;
+                pane.draw_band(&mut frame, glyphs, r, line);
+                damage.push(band);
+            }
+        }
+        self.drawn = Some(Drawn {
+            layout: layout.clone(),
+            screens: screens.clone(),
+            pad,
+            window_bg,
+            cell,
+        });
+        damage
+    }
+
+    fn full(&self) -> Rect {
+        Rect {
+            x: 0,
+            y: 0,
+            w: self.width,
+            h: self.height,
+        }
+    }
+}
+
+/// Whether row `r` must be drawn again: no earlier screen of this size,
+/// other cells, or the cursor left or entered it.
+fn row_changed(old: Option<&Screen>, new: &Screen, r: u16) -> bool {
+    let Some(old) = old.filter(|o| (o.cols, o.rows) == (new.cols, new.rows)) else {
+        return true;
+    };
+    let cols = new.cols as usize;
+    let range = r as usize * cols..(r as usize + 1) * cols;
+    let on_row = |s: &Screen| s.cursor.is_some_and(|(_, cr)| cr == r);
+    old.cells[range.clone()] != new.cells[range]
+        || (old.cursor != new.cursor && (on_row(old) || on_row(new)))
+}
+
+/// A pane's screen at its place in the window.
+struct Pane<'a> {
+    screen: &'a Screen,
+    x0: u32,
+    y0: u32,
+    cols: u32,
+    rows: u32,
+    focused: bool,
+}
+
+impl Pane<'_> {
+    /// Draws row `r`'s band: its backgrounds, then the glyphs of the rows
+    /// around it as well, as tall or italic glyphs reach across the line.
+    fn draw_band(&self, frame: &mut Frame, glyphs: &mut Glyphs, r: u32, line: u32) {
+        let (cw, ch) = (glyphs.cell_w, glyphs.cell_h);
+        let stride = self.screen.cols as usize;
+        for c in 0..self.cols {
+            let cell = &self.screen.cells[r as usize * stride + c as usize];
+            frame.fill(self.x0 + c * cw, self.y0 + r * ch, cw, ch, cell.bg);
+        }
+        for row in r.saturating_sub(1)..(r + 2).min(self.rows) {
+            self.draw_text(frame, glyphs, row, line);
+        }
+        if !self.focused
+            && let Some((c, cr)) = self.screen.cursor
+            && (c as u32) < self.cols
+            && cr as u32 == r
+        {
+            frame.outline(
+                self.x0 + c as u32 * cw,
+                self.y0 + r * ch,
+                cw,
+                ch,
+                line,
+                0x808080,
+            );
+        }
+    }
+
+    /// The cursor block, glyphs and underlines of row `r`.
+    fn draw_text(&self, frame: &mut Frame, glyphs: &mut Glyphs, r: u32, line: u32) {
+        let (cw, ch) = (glyphs.cell_w, glyphs.cell_h);
+        let stride = self.screen.cols as usize;
+        for c in 0..self.cols {
+            let cell = self.screen.cells[r as usize * stride + c as usize];
+            let (cx, cy) = (self.x0 + c * cw, self.y0 + r * ch);
+            let cursor_here = self.focused && self.screen.cursor == Some((c as u16, r as u16));
+            let fg = if cursor_here {
+                frame.fill(cx, cy, cw, ch, cell.fg);
+                cell.bg
+            } else {
+                cell.fg
+            };
+            if cell.ch != ' ' {
+                let ascent = glyphs.ascent;
+                let mut style = 0;
+                if cell.flags & FLAG_BOLD != 0 {
+                    style |= BOLD;
+                }
+                if cell.flags & FLAG_ITALIC != 0 {
+                    style |= ITALIC;
+                }
+                if let Some(image) = glyphs.glyph(cell.ch, style) {
+                    // placement.top is measured up from the baseline.
+                    let gx = cx as i32 + image.placement.left;
+                    let gy = cy as i32 + ascent - image.placement.top;
+                    frame.image(gx, gy, image, fg);
+                }
+            }
+            if cell.flags & FLAG_UNDERLINE != 0 {
+                frame.fill(cx, cy + ch - 2 * line, cw, line, fg);
+            }
+        }
+    }
+}
+
+/// Drawing into the canvas, limited to `clip`.
+struct Frame<'a> {
+    px: &'a mut [u32],
+    width: u32,
+    height: u32,
+    clip: Rect,
 }
 
 impl Frame<'_> {
+    fn full(&self) -> Rect {
+        Rect {
+            x: 0,
+            y: 0,
+            w: self.width,
+            h: self.height,
+        }
+    }
+
     fn fill(&mut self, x: u32, y: u32, w: u32, h: u32, color: u32) {
-        let x1 = (x + w).min(self.width);
-        let y1 = (y + h).min(self.height);
-        for row in y.min(y1)..y1 {
+        let Rect {
+            x: cx,
+            y: cy,
+            w: cw,
+            h: ch,
+        } = self.clip;
+        let x0 = x.max(cx);
+        let y0 = y.max(cy);
+        let x1 = (x + w).min(cx + cw).min(self.width);
+        let y1 = (y + h).min(cy + ch).min(self.height);
+        if x0 >= x1 {
+            return;
+        }
+        for row in y0..y1 {
             let start = (row * self.width) as usize;
-            self.px[start + x.min(x1) as usize..start + x1 as usize].fill(color);
+            self.px[start + x0 as usize..start + x1 as usize].fill(color);
         }
     }
 
@@ -445,7 +708,13 @@ impl Frame<'_> {
     }
 
     fn blend(&mut self, x: i32, y: i32, fg: u32, alpha: u8) {
-        if x < 0 || y < 0 || x as u32 >= self.width || y as u32 >= self.height || alpha == 0 {
+        let c = self.clip;
+        if x < c.x as i32
+            || y < c.y as i32
+            || x >= (c.x + c.w).min(self.width) as i32
+            || y >= (c.y + c.h).min(self.height) as i32
+            || alpha == 0
+        {
             return;
         }
         let i = (y as u32 * self.width + x as u32) as usize;
@@ -453,97 +722,6 @@ impl Frame<'_> {
         let a = alpha as u32;
         let mix = |s: u32| ((((fg >> s) & 0xff) * a + ((bg >> s) & 0xff) * (255 - a)) / 255) << s;
         self.px[i] = mix(16) | mix(8) | mix(0);
-    }
-}
-
-/// Draws the whole window: every pane at its layout rectangle, the focused
-/// one outlined, cursors on top.
-pub fn draw(
-    frame: &mut Frame,
-    glyphs: &mut Glyphs,
-    pad: u32,
-    window_bg: u32,
-    layout: Option<&Layout>,
-    screens: &HashMap<PaneId, Screen>,
-) {
-    frame.px.fill(window_bg);
-    let Some(layout) = layout else { return };
-    let (cw, ch) = (glyphs.cell_w, glyphs.cell_h);
-    let (border, line) = (glyphs.px(2), glyphs.px(1));
-    for rect in &layout.panes {
-        let focused = layout.focused == Some(rect.id);
-        let (x0, y0) = (pad + rect.x as u32 * cw, pad + rect.y as u32 * ch);
-        let (w, h) = (rect.cols as u32 * cw, rect.rows as u32 * ch);
-        if layout.panes.len() > 1 {
-            let color = if focused { ACCENT } else { INACTIVE_BORDER };
-            frame.outline(
-                x0.saturating_sub(border),
-                y0.saturating_sub(border),
-                w + 2 * border,
-                h + 2 * border,
-                border,
-                color,
-            );
-        }
-        let Some(screen) = screens.get(&rect.id) else {
-            continue;
-        };
-        let cols = screen.cols.min(rect.cols) as u32;
-        let rows = screen.rows.min(rect.rows) as u32;
-        let stride = screen.cols as usize;
-
-        for r in 0..rows {
-            for c in 0..cols {
-                let cell = &screen.cells[r as usize * stride + c as usize];
-                frame.fill(x0 + c * cw, y0 + r * ch, cw, ch, cell.bg);
-            }
-        }
-        for r in 0..rows {
-            for c in 0..cols {
-                let cell = screen.cells[r as usize * stride + c as usize];
-                let (cx, cy) = (x0 + c * cw, y0 + r * ch);
-                let cursor_here = focused && screen.cursor == Some((c as u16, r as u16));
-                let fg = if cursor_here {
-                    frame.fill(cx, cy, cw, ch, cell.fg);
-                    cell.bg
-                } else {
-                    cell.fg
-                };
-                if cell.ch != ' ' {
-                    let ascent = glyphs.ascent;
-                    let mut style = 0;
-                    if cell.flags & FLAG_BOLD != 0 {
-                        style |= BOLD;
-                    }
-                    if cell.flags & FLAG_ITALIC != 0 {
-                        style |= ITALIC;
-                    }
-                    if let Some(image) = glyphs.glyph(cell.ch, style) {
-                        // placement.top is measured up from the baseline.
-                        let gx = cx as i32 + image.placement.left;
-                        let gy = cy as i32 + ascent - image.placement.top;
-                        frame.image(gx, gy, image, fg);
-                    }
-                }
-                if cell.flags & FLAG_UNDERLINE != 0 {
-                    frame.fill(cx, cy + ch - 2 * line, cw, line, fg);
-                }
-            }
-        }
-        if !focused
-            && let Some((c, r)) = screen.cursor
-            && (c as u32) < cols
-            && (r as u32) < rows
-        {
-            frame.outline(
-                x0 + c as u32 * cw,
-                y0 + r as u32 * ch,
-                cw,
-                ch,
-                line,
-                0x808080,
-            );
-        }
     }
 }
 
@@ -555,9 +733,9 @@ pub fn grid_size(glyphs: &Glyphs, pad: u32, width: u32, height: u32) -> (u16, u1
     (cols.max(2) as u16, rows.max(2) as u16)
 }
 
-pub fn write_ppm(path: &std::path::Path, frame: &Frame) -> Result<()> {
-    let mut out = format!("P6\n{} {}\n255\n", frame.width, frame.height).into_bytes();
-    for &p in frame.px.iter() {
+pub fn write_ppm(path: &std::path::Path, canvas: &Canvas) -> Result<()> {
+    let mut out = format!("P6\n{} {}\n255\n", canvas.width, canvas.height).into_bytes();
+    for &p in canvas.px.iter() {
         out.extend_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, p as u8]);
     }
     std::fs::write(path, out).with_context(|| format!("writing {}", path.display()))
@@ -566,6 +744,95 @@ pub fn write_ppm(path: &std::path::Path, frame: &Frame) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn screen(pane: PaneId, lines: &[&str], cursor: (u16, u16)) -> Screen {
+        let (cols, rows) = (12u16, lines.len() as u16);
+        let mut cells = Vec::new();
+        for (r, line) in lines.iter().enumerate() {
+            let mut chars = line.chars();
+            for c in 0..cols {
+                cells.push(Cell {
+                    ch: chars.next().unwrap_or(' '),
+                    fg: 0xd8d8d8,
+                    bg: if (r + c as usize).is_multiple_of(5) {
+                        0x334455
+                    } else {
+                        0x1c1c1c
+                    },
+                    flags: [0, FLAG_BOLD, FLAG_ITALIC, FLAG_UNDERLINE][(r + c as usize) % 4],
+                });
+            }
+        }
+        Screen {
+            pane,
+            cols,
+            rows,
+            cells,
+            cursor: Some(cursor),
+            title: String::new(),
+        }
+    }
+
+    #[test]
+    fn partial_redraw_matches_a_full_one() {
+        let Ok(mut glyphs) = Glyphs::load(16.0, None) else {
+            return eprintln!("no font, skipped");
+        };
+        let layout = Layout {
+            cols: 25,
+            rows: 4,
+            focused: Some(1),
+            panes: vec![
+                PaneRect {
+                    id: 1,
+                    x: 0,
+                    y: 0,
+                    cols: 12,
+                    rows: 4,
+                },
+                PaneRect {
+                    id: 2,
+                    x: 13,
+                    y: 0,
+                    cols: 12,
+                    rows: 4,
+                },
+            ],
+        };
+        // 𝄞 and ﷽ reach into the rows above and below theirs.
+        let before = HashMap::from([
+            (
+                1,
+                screen(1, &["Ågjpqy_ÉÖ⌠", "f𝄞ff", "⌡|g﷽jy", "plain"], (3, 1)),
+            ),
+            (2, screen(2, &["other", "pane", "", "x"], (0, 3))),
+        ]);
+        let after = HashMap::from([
+            (
+                1,
+                screen(1, &["Ågjpqy_ÉÖ⌠", "", "⌡|g﷽jy", "Éplain"], (5, 3)),
+            ),
+            (2, screen(2, &["other", "pane", "", "x"], (0, 3))),
+        ]);
+        let (w, h) = (400, 120);
+        let mut partial = Canvas::default();
+        partial.resize(w, h);
+        partial.draw(&mut glyphs, 4, WINDOW_BG, Some(&layout), &before);
+        let damage = partial.draw(&mut glyphs, 4, WINDOW_BG, Some(&layout), &after);
+        let mut full = Canvas::default();
+        full.resize(w, h);
+        full.draw(&mut glyphs, 4, WINDOW_BG, Some(&layout), &after);
+        assert!(partial.px == full.px, "partial redraw differs");
+        // Rows 0-3 of pane 1 only: 1 and 3 changed, 0 and 2 are next to them.
+        assert_eq!(damage.len(), 4);
+        assert!(damage.iter().all(|r| r.x == 4 && r.w == 12 * glyphs.cell_w));
+        // Nothing changed: nothing drawn.
+        assert!(
+            partial
+                .draw(&mut glyphs, 4, WINDOW_BG, Some(&layout), &after)
+                .is_empty()
+        );
+    }
 
     #[test]
     fn charset_coverage() {

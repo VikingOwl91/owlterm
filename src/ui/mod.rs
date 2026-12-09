@@ -51,7 +51,7 @@ use crate::proto::{
 };
 use crate::transport::{Conn, Paths, Target};
 use crate::{UiArgs, client};
-use render::{Frame, Glyphs};
+use render::{Canvas, Glyphs};
 
 pub const APP_ID: &str = "dev.owlterm.Owlterm";
 
@@ -181,7 +181,7 @@ pub fn run(paths: Paths, args: UiArgs) -> Result<()> {
         grid: (0, 0),
         frame_pending: false,
         dirty: false,
-        pixels: Vec::new(),
+        canvas: Canvas::default(),
         layout: None,
         screens: HashMap::new(),
         title: String::new(),
@@ -282,7 +282,7 @@ struct App {
     grid: (u16, u16),
     frame_pending: bool,
     dirty: bool,
-    pixels: Vec<u32>,
+    canvas: Canvas,
     layout: Option<Layout>,
     screens: HashMap<PaneId, Screen>,
     title: String,
@@ -349,15 +349,9 @@ impl App {
 
     fn draw(&mut self) {
         let (width, height) = self.scaling.buffer_size(self.width, self.height);
-        self.pixels.resize((width * height) as usize, 0);
+        self.canvas.resize(width, height);
         let pad = self.pad();
-        let mut frame = Frame {
-            px: &mut self.pixels,
-            width,
-            height,
-        };
-        render::draw(
-            &mut frame,
+        let damage = self.canvas.draw(
             &mut self.glyphs,
             pad,
             self.window_bg,
@@ -370,13 +364,17 @@ impl App {
             .as_ref()
             .is_some_and(|l| l.panes.iter().all(|r| self.screens.contains_key(&r.id)));
         if complete && let Some(path) = self.screenshot.take() {
-            match render::write_ppm(&path, &frame) {
+            match render::write_ppm(&path, &self.canvas) {
                 Ok(()) => eprintln!("owlterm: wrote {}", path.display()),
                 Err(e) => eprintln!("owlterm: {e:#}"),
             }
             if self.exit_after_screenshot {
                 self.exit = true;
             }
+        }
+        self.dirty = false;
+        if damage.is_empty() {
+            return;
         }
 
         let stride = width as i32 * 4;
@@ -389,19 +387,27 @@ impl App {
             Ok(b) => b,
             Err(e) => return eprintln!("owlterm: shm buffer: {e}"),
         };
-        for (dst, src) in canvas.as_chunks_mut::<4>().0.iter_mut().zip(&self.pixels) {
+        // A pool buffer may be one that never held the last frame: copy all
+        // of it, but tell the compositor only what changed.
+        for (dst, src) in canvas
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(&self.canvas.px)
+        {
             *dst = src.to_le_bytes();
         }
         let surface = self.window.wl_surface();
         self.scaling.present(surface, self.width, self.height);
-        surface.damage_buffer(0, 0, width as i32, height as i32);
+        for r in damage {
+            surface.damage_buffer(r.x as i32, r.y as i32, r.w as i32, r.h as i32);
+        }
         surface.frame(&self.qh, FrameCallbackData(surface.clone()));
         if buffer.attach_to(surface).is_err() {
             return;
         }
         self.window.commit();
         self.frame_pending = true;
-        self.dirty = false;
     }
 
     fn on_key(&mut self, event: KeyEvent, action: KeyAction) {
@@ -548,6 +554,7 @@ impl App {
             return eprintln!("owlterm: scale {factor}: {e:#}");
         }
         self.scaling.factor = factor;
+        self.canvas.invalidate();
         if self.configured {
             self.update_grid();
             self.request_redraw();
