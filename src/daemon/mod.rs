@@ -276,13 +276,22 @@ pub async fn run(opts: DaemonOpts) -> Result<()> {
                     Ok(c) => c,
                     Err(e) => return eprintln!("quic handshake failed: {e}"),
                 };
-                while let Ok((send, recv)) = conn.accept_bi().await {
-                    let srv = srv.clone();
-                    tokio::spawn(async move {
-                        if let Err(e) = handle(srv, Box::new(recv), Box::new(send), true).await {
-                            eprintln!("quic client: {e:#}");
-                        }
-                    });
+                // Clients use one stream per connection.
+                let Ok((send, recv)) = conn.accept_bi().await else {
+                    return;
+                };
+                match handle(srv, Box::new(recv), Box::new(send), true).await {
+                    // The client finished its side after it had every reply
+                    // it waited for. Closing from here makes the client the
+                    // receiving side of the close, so it can exit at once
+                    // instead of sitting out QUIC's closing period.
+                    Ok(()) => conn.close(0u32.into(), b"done"),
+                    // Leave the close to the client so the error it was
+                    // sent is not cut off.
+                    Err(e) => {
+                        eprintln!("quic client: {e:#}");
+                        conn.closed().await;
+                    }
                 }
             });
         }

@@ -99,18 +99,24 @@ pub struct Conn {
 }
 
 impl Conn {
-    /// Graceful close: finish our side, wait for the daemon to finish its
-    /// side, and only then tear down the QUIC connection.
+    /// Graceful close: finish our side and wait for the daemon to finish
+    /// its side. Over QUIC the daemon then closes the connection; closing
+    /// it from here instead would cost QUIC's closing period (3 PTO, about
+    /// 80 ms even on loopback).
     pub async fn close(mut self) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        const PATIENCE: std::time::Duration = std::time::Duration::from_secs(1);
         let _ = self.wr.shutdown().await;
+        if let Some((endpoint, conn)) = self.quic.take() {
+            if tokio::time::timeout(PATIENCE, conn.closed()).await.is_err() {
+                conn.close(0u32.into(), b"bye");
+                endpoint.wait_idle().await;
+            }
+            return;
+        }
         let mut sink = [0u8; 4096];
         let drain = async { while matches!(self.rd.read(&mut sink).await, Ok(n) if n > 0) {} };
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(1), drain).await;
-        if let Some((endpoint, conn)) = self.quic.take() {
-            conn.close(0u32.into(), b"bye");
-            endpoint.wait_idle().await;
-        }
+        let _ = tokio::time::timeout(PATIENCE, drain).await;
     }
 }
 
