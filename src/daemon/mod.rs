@@ -1207,6 +1207,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn copy_takes_only_its_own_sessions_selection() {
+        let srv = server();
+        let a = srv.attach_new(80, 24).unwrap();
+        let b = srv.attach_new(80, 24).unwrap();
+        let pane = srv.pane(Some(a), None).unwrap();
+        // cat's terminal echoes it.
+        pane.write(b"secret\n".to_vec());
+        for _ in 0..100 {
+            if pane.text().contains("secret") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        pane.select(SelectionType::Semantic, 1, 0, false);
+        assert_eq!(srv.selection_text(Some(a)).as_deref(), Some("secret"));
+        assert_eq!(srv.selection_text(Some(b)), None, "another window's copy");
+    }
+
+    #[tokio::test]
     async fn ctl_goes_to_the_window_used_last() {
         let srv = server();
         let a = srv.attach_new(80, 24).unwrap();
