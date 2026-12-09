@@ -1297,6 +1297,49 @@ mod tests {
         assert_eq!((range.start, range.end), (to(0, 1), to(3, 0)));
     }
 
+    /// The window's drag preview against the daemon's selection, for every
+    /// pair of some cells in view: a wrapped line, wide characters,
+    /// separators and brackets.
+    #[tokio::test]
+    async fn window_selection_preview_matches_the_daemon() {
+        use crate::select::{self, End, Kind};
+        let pane = pane_showing("ab cd(ef gh)ij,klmnopq 日本 rs:t\\n<x> [last] z", "z").await;
+        let screen = pane.snapshot();
+        assert_eq!(&screen.wrapped[..2], [true, false]);
+        let mut points = Vec::new();
+        for row in 0..3u16 {
+            for col in [0, 2, 5, 7, 11, 19] {
+                for right in [false, true] {
+                    points.push((col, row, right));
+                }
+            }
+        }
+        let kinds = [
+            (Kind::Simple, SelectionType::Simple),
+            (Kind::Block, SelectionType::Block),
+            (Kind::Word, SelectionType::Semantic),
+            (Kind::Line, SelectionType::Lines),
+        ];
+        let end = |(col, row, right): (u16, u16, bool)| End {
+            point: proto::GridPoint {
+                line: i32::from(row),
+                col,
+            },
+            right,
+        };
+        for (kind, ty) in kinds {
+            for &a in &points {
+                for &b in &points {
+                    pane.select(ty, a.0, a.1, a.2);
+                    pane.select_to(end(b).point, b.2);
+                    let daemon = pane.snapshot().selection;
+                    let window = select::range(&screen, kind, end(a), end(b));
+                    assert_eq!(window, daemon, "{kind:?} from {a:?} to {b:?}");
+                }
+            }
+        }
+    }
+
     #[tokio::test]
     async fn scrolls_through_history() {
         let lines: String = (1..=30).map(|i| format!("{i}\\n")).collect();

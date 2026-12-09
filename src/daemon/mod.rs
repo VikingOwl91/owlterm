@@ -45,6 +45,8 @@ struct Grab {
     pane: PaneId,
     button: Option<MouseButton>,
     report: bool,
+    /// The window follows the selection itself and sends its end.
+    local: bool,
 }
 
 pub struct DaemonOpts {
@@ -305,6 +307,7 @@ impl Server {
                 pane: pane_id,
                 button: input.button,
                 report,
+                local: input.local,
             });
         }
         if input.action == MouseAction::Release && held.is_some_and(|g| g.button == input.button) {
@@ -326,14 +329,17 @@ impl Server {
                 pane.write(bytes);
             }
         } else if input.button == Some(MouseButton::Left) {
-            self.select(&pane, input, col, row);
+            // A window following its drag sends the end by text position.
+            if input.action == MouseAction::Press || !held.is_some_and(|g| g.local) {
+                self.select(&pane, input, col, row);
+            }
         } else if wheel && input.action == MouseAction::Press {
             let up = input.button == Some(MouseButton::WheelUp);
             if !mode.contains(TermMode::ALT_SCREEN) {
                 let lines = if up { WHEEL_LINES } else { -WHEEL_LINES };
                 if pane.scroll(Scroll::Delta(lines)) {
                     // A drag in progress follows the text under the pointer.
-                    if held.is_some_and(|g| g.button == Some(MouseButton::Left)) {
+                    if held.is_some_and(|g| g.button == Some(MouseButton::Left) && !g.local) {
                         pane.extend_selection(col, row, input.right_half);
                     }
                     self.notify();

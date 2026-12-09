@@ -24,6 +24,9 @@ mod daemon;
 mod palette;
 mod proto;
 mod ready;
+// The window's drag preview, checked against the daemon in tests.
+#[cfg(any(feature = "wayland", test))]
+mod select;
 mod transport;
 #[cfg(feature = "wayland")]
 mod ui;

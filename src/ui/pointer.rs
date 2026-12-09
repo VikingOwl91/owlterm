@@ -1,6 +1,10 @@
 //! Pointer input: turns positions into pane cells and sends presses,
 //! releases, motion and wheel steps to the daemon, which reports them to
-//! the program or uses them itself.
+//! the program or uses them itself. A selecting drag the window follows
+//! itself: it shows the selection as it goes and tells the daemon where
+//! it ended, so a remote daemon sees no message per cell.
+
+use std::time::Duration;
 
 use smithay_client_toolkit::reexports::client::protocol::wl_pointer::WlPointer;
 use smithay_client_toolkit::reexports::client::{Connection, QueueHandle};
@@ -8,8 +12,14 @@ use smithay_client_toolkit::reexports::protocols::wp::cursor_shape::v1::client::
 use smithay_client_toolkit::seat::pointer::{AxisScroll, PointerEvent, PointerEventKind, PointerHandler};
 use smithay_client_toolkit::shell::WaylandSurface;
 
+use smithay_client_toolkit::reexports::calloop::timer::{TimeoutAction, Timer};
+
 use super::{App, keyboard};
-use crate::proto::{ClientMsg, MouseAction, MouseButton, MouseInput, PaneId};
+use crate::proto::{
+    ClientMsg, GridPoint, MODE_ALT_SCREEN, MODE_MOUSE, MODE_VI, MouseAction, MouseButton,
+    MouseInput, PaneId,
+};
+use crate::select::{self, End, Kind};
 
 // linux/input-event-codes.h
 const BTN_LEFT: u32 = 0x110;
@@ -40,6 +50,24 @@ pub struct Pointer {
     last_click: Option<(u32, Cell, u8)>,
     /// Touchpad scrolling not yet a whole line.
     scroll: f64,
+    drag: Option<Drag>,
+    /// A timer scrolls while a drag is past the pane's top or bottom.
+    autoscroll: bool,
+}
+
+impl Pointer {
+    pub fn drag_pane(&self) -> Option<PaneId> {
+        self.drag.map(|d| d.pane)
+    }
+}
+
+/// A selecting drag the window follows itself.
+#[derive(Clone, Copy, Debug)]
+struct Drag {
+    pane: PaneId,
+    kind: Kind,
+    anchor: End,
+    end: End,
 }
 
 impl App {
@@ -72,6 +100,131 @@ impl App {
         })
     }
 
+    /// Where `cell` is in its pane's text.
+    fn text_end(&self, cell: Cell) -> Option<End> {
+        let screen = self.screens.get(&cell.pane)?;
+        Some(End {
+            point: GridPoint {
+                line: i32::from(cell.row) - screen.offset as i32,
+                col: cell.col,
+            },
+            right: cell.right_half,
+        })
+    }
+
+    /// Whether a press on `pane` selects: not when the program gets it
+    /// (unless Shift is held) or in vi mode, where the daemon moves the vi
+    /// cursor along.
+    fn selects(&self, pane: PaneId) -> bool {
+        self.screens.get(&pane).is_some_and(|s| {
+            (s.modes & MODE_MOUSE == 0 || self.mods.shift) && s.modes & MODE_VI == 0
+        })
+    }
+
+    /// Shows the drag's selection; the pane's screen carries it until the
+    /// daemon's next one.
+    fn show_drag(&mut self) {
+        let Some(drag) = self.pointer.drag else {
+            return;
+        };
+        if let Some(screen) = self.screens.get_mut(&drag.pane) {
+            screen.selection = select::range(screen, drag.kind, drag.anchor, drag.end);
+            self.request_redraw();
+        }
+    }
+
+    /// Moves the drag's end to the pointer, as after the text scrolled.
+    pub fn follow_drag(&mut self) {
+        if let Some(cell) = self.cell_at(self.pointer.pos)
+            && let Some(end) = self.text_end(cell)
+            && let Some(drag) = &mut self.pointer.drag
+        {
+            drag.end = end;
+        }
+        self.show_drag();
+    }
+
+    /// Tells the daemon where the drag's end is, before a copy.
+    pub fn sync_drag(&self) {
+        if let Some(drag) = self.pointer.drag {
+            self.send(ClientMsg::SelectTo {
+                pane: drag.pane,
+                point: drag.end.point,
+                right_half: drag.end.right,
+            });
+        }
+    }
+
+    fn end_drag(&mut self) {
+        self.sync_drag();
+        self.pointer.drag = None;
+    }
+
+    /// Rows the pointer is above (negative) or below the drag's pane.
+    fn rows_outside(&self) -> i32 {
+        let (Some(drag), Some(layout)) = (self.pointer.drag, &self.layout) else {
+            return 0;
+        };
+        let Some(rect) = layout.panes.iter().find(|r| r.id == drag.pane) else {
+            return 0;
+        };
+        let scale = self.scaling.factor;
+        let top =
+            f64::from(self.pad() + self.top()) + f64::from(rect.y) * f64::from(self.glyphs.cell_h);
+        let bottom = top + f64::from(rect.rows) * f64::from(self.glyphs.cell_h);
+        let y = self.pointer.pos.1 * scale;
+        let cell = f64::from(self.glyphs.cell_h);
+        if y < top {
+            -(((top - y) / cell).floor() as i32 + 1)
+        } else if y >= bottom {
+            ((y - bottom) / cell).floor() as i32 + 1
+        } else {
+            0
+        }
+    }
+
+    /// Starts scrolling if a drag went past the pane's top or bottom.
+    fn autoscroll(&mut self) {
+        let Some(drag) = self.pointer.drag else {
+            return;
+        };
+        let alt = self
+            .screens
+            .get(&drag.pane)
+            .is_some_and(|s| s.modes & MODE_ALT_SCREEN != 0);
+        if self.pointer.autoscroll || alt || self.rows_outside() == 0 {
+            return;
+        }
+        self.pointer.autoscroll = true;
+        let timer = Timer::immediate();
+        let inserted = self
+            .loop_handle
+            .insert_source(timer, |_, _, app| app.autoscroll_tick());
+        if inserted.is_err() {
+            self.pointer.autoscroll = false;
+        }
+    }
+
+    /// One wheel step towards the pointer; faster the farther out it is.
+    fn autoscroll_tick(&mut self) -> TimeoutAction {
+        let rows = self.rows_outside();
+        let cell = self.cell_at(self.pointer.pos);
+        let (Some(cell), true) = (cell, rows != 0 && self.pointer.drag.is_some()) else {
+            self.pointer.autoscroll = false;
+            return TimeoutAction::Drop;
+        };
+        let button = if rows < 0 {
+            MouseButton::WheelUp
+        } else {
+            MouseButton::WheelDown
+        };
+        self.send_mouse(cell, Some(button), MouseAction::Press, 1);
+        let ms = 100u64
+            .saturating_sub(20 * u64::from(rows.unsigned_abs()))
+            .max(15);
+        TimeoutAction::ToDuration(Duration::from_millis(ms))
+    }
+
     fn send_mouse(
         &mut self,
         cell: Cell,
@@ -80,7 +233,9 @@ impl App {
         clicks: u8,
     ) {
         self.send(ClientMsg::Mouse(MouseInput {
-            local: false,
+            local: action == MouseAction::Press
+                && self.pointer.drag.is_some_and(|d| d.pane == cell.pane)
+                && button == Some(MouseButton::Left),
             pane: cell.pane,
             col: cell.col,
             row: cell.row,
@@ -96,10 +251,14 @@ impl App {
         let Some(cell) = self.cell_at(self.pointer.pos) else {
             return;
         };
+        self.autoscroll();
         if self.pointer.last == Some(cell) {
             return;
         }
         self.pointer.last = Some(cell);
+        if self.pointer.drag.is_some() {
+            return self.follow_drag();
+        }
         let held = self.pointer.held.map(|(b, _)| b);
         self.send_mouse(cell, held, MouseAction::Motion, 0);
     }
@@ -122,11 +281,31 @@ impl App {
         self.pointer.last_click = Some((time, cell, clicks));
         self.pointer.held = Some((button, cell.pane));
         self.pointer.last = Some(cell);
+        if button == MouseButton::Left
+            && self.selects(cell.pane)
+            && let Some(anchor) = self.text_end(cell)
+        {
+            // As the daemon does for a press it selects with.
+            let kind = match clicks {
+                2 => Kind::Word,
+                3 => Kind::Line,
+                _ if self.mods.ctrl => Kind::Block,
+                _ => Kind::Simple,
+            };
+            self.pointer.drag = Some(Drag {
+                pane: cell.pane,
+                kind,
+                anchor,
+                end: anchor,
+            });
+        }
         self.send_mouse(cell, Some(button), MouseAction::Press, clicks);
+        self.show_drag();
     }
 
     fn pointer_released(&mut self, button: MouseButton) {
         if self.pointer.held.is_some_and(|(b, _)| b == button) {
+            self.end_drag();
             if let Some(cell) = self.cell_at(self.pointer.pos).or(self.pointer.last) {
                 self.send_mouse(cell, Some(button), MouseAction::Release, 0);
             }
@@ -137,6 +316,7 @@ impl App {
     /// Releases a held button at the last cell sent: once the pointer has
     /// left or is gone, the compositor sends no release.
     pub fn pointer_cancel(&mut self) {
+        self.end_drag();
         if let Some((button, _)) = self.pointer.held.take()
             && let Some(cell) = self.pointer.last
         {

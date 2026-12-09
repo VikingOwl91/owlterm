@@ -361,7 +361,13 @@ impl App {
                 self.layout = Some(layout);
             }
             ServerMsg::Screen(screen) => {
-                self.screens.insert(screen.pane, screen);
+                let pane = screen.pane;
+                self.screens.insert(pane, screen);
+                // The daemon's screen has the selection from the press; the
+                // drag goes on from there, maybe in scrolled text.
+                if self.pointer.drag_pane() == Some(pane) {
+                    self.follow_drag();
+                }
             }
             ServerMsg::Error(e) => eprintln!("owlterm: daemon: {e}"),
             ServerMsg::Clipboard(text) => return self.copy(text),
@@ -505,7 +511,10 @@ impl App {
                 }
                 (_, Some('o')) => Some(ClientMsg::Split(SplitDir::Vertical)),
                 (_, Some('w')) => Some(ClientMsg::Close),
-                (_, Some('c')) => Some(ClientMsg::Copy),
+                (_, Some('c')) => {
+                    self.sync_drag();
+                    Some(ClientMsg::Copy)
+                }
                 (_, Some('v')) => None,
                 (Keysym::Left, _) | (_, Some('h')) => Some(ClientMsg::Focus(Direction::Left)),
                 (Keysym::Down, _) | (_, Some('j')) => Some(ClientMsg::Focus(Direction::Down)),

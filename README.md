@@ -149,7 +149,10 @@ On HiDPI outputs the window renders at the output's scale, fractional
 scales included (`wp_fractional_scale_v1`), so text stays sharp.
 
 Drag with the left button to select, double-click for a word, triple-click
-for a line, hold Ctrl for a block. Typing drops the selection. Programs
+for a line, hold Ctrl for a block. Dragging past the top or bottom of a
+pane scrolls it, faster the farther out. The window follows the drag
+itself and tells the daemon only where it ended, so selecting over a slow
+connection keeps up with the pointer. Typing drops the selection. Programs
 that ask for the mouse (xterm modes 1000, 1002, 1003 with the default,
 UTF-8 or SGR encoding) get clicks, drags, motion and the wheel; hold Shift
 to select anyway. On the alternate screen (full-screen programs like
