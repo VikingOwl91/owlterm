@@ -19,10 +19,11 @@ use tokio::net::UnixListener;
 use tokio::sync::{broadcast, mpsc, watch};
 
 use crate::proto::{
-    self, ClientMsg, Key, KeyInput, Layout, Mods, MouseAction, MouseButton, MouseInput, NamedKey,
-    PaneId, PaneInfo, ServerMsg,
+    self, ClientMsg, Key, KeyAction, KeyInput, Layout, Mods, MouseAction, MouseButton, MouseInput,
+    NamedKey, PaneId, PaneInfo, ServerMsg,
 };
 use crate::transport::{self, BoxRead, BoxWrite, Paths};
+use alacritty_terminal::selection::SelectionType;
 use layout::Node;
 use pane::{Pane, SpawnOpts};
 
@@ -279,6 +280,8 @@ impl Server {
             if let Some(bytes) = mouse::encode(event, modes) {
                 pane.write(bytes);
             }
+        } else if input.button == Some(MouseButton::Left) {
+            self.select(&pane, input, col, row);
         } else if wheel && alternate_scroll && input.action == MouseAction::Press {
             let key = match input.button {
                 Some(MouseButton::WheelUp) => NamedKey::Up,
@@ -290,6 +293,48 @@ impl Server {
             );
             pane.write(arrow.repeat(WHEEL_LINES));
         }
+    }
+
+    /// Selection with the left button: a press starts one (by word on a
+    /// double click, by line on a triple click, a block with Ctrl), motion
+    /// and the release move its end.
+    fn select(&self, pane: &Pane, input: MouseInput, col: u16, row: u16) {
+        let changed = if input.action == MouseAction::Press {
+            let ty = match input.clicks {
+                2 => SelectionType::Semantic,
+                3 => SelectionType::Lines,
+                _ if input.mods.ctrl => SelectionType::Block,
+                _ => SelectionType::Simple,
+            };
+            // One selection at a time, so copying has a single source.
+            let others: Vec<_> = self.inner.lock().unwrap().panes.values().cloned().collect();
+            for other in others {
+                self.clear_selection(&other);
+            }
+            pane.select(ty, col, row, input.right_half);
+            true
+        } else {
+            pane.extend_selection(col, row, input.right_half)
+        };
+        if changed {
+            self.changed.send_modify(|g| *g += 1);
+        }
+    }
+
+    fn clear_selection(&self, pane: &Pane) {
+        if pane.clear_selection() {
+            self.changed.send_modify(|g| *g += 1);
+        }
+    }
+
+    /// The selected text, from the focused pane or else any other.
+    fn selection_text(&self) -> Option<String> {
+        let inner = self.inner.lock().unwrap();
+        let focused = inner.focused.and_then(|id| inner.panes.get(&id));
+        focused
+            .into_iter()
+            .chain(inner.panes.values())
+            .find_map(|pane| pane.selection_text())
     }
 
     fn pane(&self, id: Option<PaneId>) -> Result<Arc<Pane>> {
@@ -533,6 +578,11 @@ async fn handle(
                     let pane = srv.pane(None)?;
                     let bytes = keys::encode(&input, pane.key_modes());
                     if !bytes.is_empty() {
+                        // Typing drops the selection; modifier keys alone
+                        // (reported in kitty mode) do not.
+                        if input.action != KeyAction::Release && !keys::is_modifier(input.key) {
+                            srv.clear_selection(&pane);
+                        }
                         pane.write(bytes);
                     }
                 }
@@ -551,8 +601,17 @@ async fn handle(
                     })?;
                 }
                 ClientMsg::Ping => reply(ServerMsg::Pong)?,
-                ClientMsg::Paste(text) => srv.pane(None)?.paste(&text),
+                ClientMsg::Paste(text) => {
+                    let pane = srv.pane(None)?;
+                    srv.clear_selection(&pane);
+                    pane.paste(&text);
+                }
                 ClientMsg::Mouse(input) => srv.mouse(input, &mut grab),
+                ClientMsg::Copy => {
+                    if let Some(text) = srv.selection_text() {
+                        reply(ServerMsg::Clipboard(text))?;
+                    }
+                }
                 ClientMsg::Shutdown => {
                     let _ = srv.shutdown.send(true);
                     reply(ServerMsg::Pong)?;

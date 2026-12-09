@@ -137,7 +137,7 @@ fn typed_text(input: &KeyInput) -> Option<&str> {
     .then_some(text)
 }
 
-fn is_modifier(key: Key) -> bool {
+pub fn is_modifier(key: Key) -> bool {
     use NamedKey::*;
     matches!(
         key,

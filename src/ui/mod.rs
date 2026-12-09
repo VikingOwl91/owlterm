@@ -400,6 +400,7 @@ impl App {
                 }
                 (_, Some('o')) => Some(ClientMsg::Split(SplitDir::Vertical)),
                 (_, Some('w')) => Some(ClientMsg::Close),
+                (_, Some('c')) => Some(ClientMsg::Copy),
                 (_, Some('v')) => None,
                 (Keysym::Left, _) | (_, Some('h')) => Some(ClientMsg::Focus(Direction::Left)),
                 (Keysym::Down, _) | (_, Some('j')) => Some(ClientMsg::Focus(Direction::Down)),

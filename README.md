@@ -56,6 +56,7 @@ Keys in the window:
 | Ctrl+Shift+Enter / Ctrl+Shift+E | split, new pane to the right |
 | Ctrl+Shift+O | split, new pane below |
 | Ctrl+Shift+W | close focused pane |
+| Ctrl+Shift+C | copy the selection |
 | Ctrl+Shift+V | paste the clipboard (bracketed when the program asks for it) |
 | Ctrl+Shift+arrows / H J K L | move focus |
 
@@ -98,11 +99,13 @@ legacy form use owlterm's legacy encoding, which differs from kitty's in
 some corners (Alt with non-ASCII letters, lock modifiers). Shortcuts
 owlterm handles itself never reach the program, releases included.
 
-Programs that ask for the mouse (xterm modes 1000, 1002, 1003 with the
-default, UTF-8 or SGR encoding) get clicks, drags, motion and the wheel;
-hold Shift to keep the mouse for owlterm. In full-screen programs that ask
-for alternate scrolling (1007), the wheel sends arrow keys. A click
-focuses the pane under the pointer.
+Drag with the left button to select, double-click for a word, triple-click
+for a line, hold Ctrl for a block. Typing drops the selection. Programs
+that ask for the mouse (xterm modes 1000, 1002, 1003 with the default,
+UTF-8 or SGR encoding) get clicks, drags, motion and the wheel; hold Shift
+to select anyway. On the alternate screen (full-screen programs like
+`less`) the wheel sends arrow keys, unless the program turns that off
+(mode 1007). A click focuses the pane under the pointer.
 
 Programs can copy to the clipboard with OSC 52 (also over SSH); reading it
 that way is refused. Wayland only lets the focused window set the
@@ -122,7 +125,8 @@ end
 
 - One layout shared by all clients; the last client to resize sets the size.
 - Full-screen snapshots per pane on change (coalesced, latest wins), no diffs.
-- No scrollback view, selection, copying, or HiDPI scaling.
+- No scrollback view, primary selection (middle-click paste), or HiDPI
+  scaling.
 - Fonts come from fontconfig: the `monospace` font with its bold and
   italic faces, and fontconfig's fallback order for missing glyphs. Styles
   the family lacks are synthesized, as are all styles with `OWLTERM_FONT`.

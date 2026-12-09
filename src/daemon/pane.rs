@@ -10,10 +10,11 @@ use std::sync::{Arc, Mutex};
 
 use alacritty_terminal::event::{Event, EventListener};
 use alacritty_terminal::grid::Dimensions;
-use alacritty_terminal::index::{Column, Line};
+use alacritty_terminal::index::{Column, Line, Point, Side};
+use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::color::Colors;
-use alacritty_terminal::term::{ClipboardType, Config, Term, TermMode};
+use alacritty_terminal::term::{ClipboardType, Config, Term, TermMode, viewport_to_point};
 use alacritty_terminal::vte::ansi::{Color, NamedColor, Processor, Rgb};
 use anyhow::{Context, Result};
 use tokio::io::unix::AsyncFd;
@@ -326,6 +327,44 @@ impl Pane {
         }
     }
 
+    /// Starts a selection at a cell of the visible screen.
+    pub fn select(&self, ty: SelectionType, col: u16, row: u16, right_half: bool) {
+        let mut term = self.term.lock().unwrap();
+        let (point, side) = cell_point(&term, col, row, right_half);
+        term.selection = Some(Selection::new(ty, point, side));
+        self.generation.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Moves the end of the selection; false if there is none.
+    pub fn extend_selection(&self, col: u16, row: u16, right_half: bool) -> bool {
+        let mut term = self.term.lock().unwrap();
+        let (point, side) = cell_point(&term, col, row, right_half);
+        let Some(selection) = term.selection.as_mut() else {
+            return false;
+        };
+        selection.update(point, side);
+        self.generation.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+
+    /// Drops the selection; false if there was none.
+    pub fn clear_selection(&self) -> bool {
+        let cleared = self.term.lock().unwrap().selection.take().is_some();
+        if cleared {
+            self.generation.fetch_add(1, Ordering::Relaxed);
+        }
+        cleared
+    }
+
+    /// The selected text, if any is selected.
+    pub fn selection_text(&self) -> Option<String> {
+        self.term
+            .lock()
+            .unwrap()
+            .selection_to_string()
+            .filter(|text| !text.is_empty())
+    }
+
     pub fn size(&self) -> (u16, u16) {
         let term = self.term.lock().unwrap();
         (term.columns() as u16, term.screen_lines() as u16)
@@ -371,15 +410,19 @@ impl Pane {
         let grid = term.grid();
         let (cols, rows) = (grid.columns(), grid.screen_lines());
         let colors = term.colors();
+        let offset = grid.display_offset();
+        let selection = term.selection.as_ref().and_then(|s| s.to_range(&term));
         let mut cells = Vec::with_capacity(cols * rows);
         for line in 0..rows {
-            let row = &grid[Line(line as i32)];
+            let line = Line(line as i32) - offset;
+            let row = &grid[line];
             for col in 0..cols {
                 let cell = &row[Column(col)];
                 let bold = cell.flags.contains(Flags::BOLD);
                 let mut fg = resolve(cell.fg, colors, bold);
                 let mut bg = resolve(cell.bg, colors, false);
-                if cell.flags.contains(Flags::INVERSE) {
+                let selected = selection.is_some_and(|r| r.contains(Point::new(line, Column(col))));
+                if cell.flags.contains(Flags::INVERSE) != selected {
                     std::mem::swap(&mut fg, &mut bg);
                 }
                 let hidden = cell
@@ -554,6 +597,16 @@ fn palette(i: u8) -> u32 {
 /// the caller's lock on `term` is still held, so it is not poisoned.
 /// alacritty_terminal 0.26 panics once a program pushes more than 4096
 /// keyboard modes (fixed upstream, unreleased).
+/// The grid point and side of a cell on the visible screen, clamped to it:
+/// a client may send cells from before a resize.
+fn cell_point(term: &Term<Listener>, col: u16, row: u16, right_half: bool) -> (Point, Side) {
+    let col = usize::from(col).min(term.columns() - 1);
+    let row = usize::from(row).min(term.screen_lines() - 1);
+    let point = viewport_to_point(term.grid().display_offset(), Point::new(row, Column(col)));
+    let side = if right_half { Side::Right } else { Side::Left };
+    (point, side)
+}
+
 fn advance(parser: &mut Processor, term: &mut Term<impl EventListener>, bytes: &[u8]) {
     let run = AssertUnwindSafe(|| parser.advance(&mut *term, bytes));
     if panic::catch_unwind(run).is_err() {
@@ -626,6 +679,69 @@ mod tests {
         // CSI = sets the flags without pushing.
         assert_eq!(ask(b"\x1b[=5u\x1b[?u"), "\x1b[?5u");
         assert_eq!(ask(b"\x1b[<u\x1b[?u"), "\x1b[?0u");
+    }
+
+    /// A pane that ran `printf text`, once `last` shows on its screen.
+    async fn pane_showing(text: &str, last: &str) -> Arc<Pane> {
+        let argv = ["printf".to_string(), text.to_string()];
+        let (exited, _gone) = mpsc::unbounded_channel();
+        let pane = Pane::spawn(
+            1,
+            SpawnOpts {
+                argv: &argv,
+                cwd: None,
+                cols: 20,
+                rows: 4,
+                clipboard: &broadcast::channel(1).0,
+            },
+            Arc::new(watch::channel(0).0),
+            exited,
+        )
+        .unwrap();
+        for _ in 0..200 {
+            if pane.text().contains(last) {
+                return pane;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("no {last:?} on screen: {:?}", pane.text());
+    }
+
+    #[tokio::test]
+    async fn selects_words_lines_and_drags() {
+        let pane = pane_showing("hello world\\r\\nfoo-bar baz", "baz").await;
+        pane.select(SelectionType::Semantic, 8, 0, false);
+        assert_eq!(pane.selection_text().as_deref(), Some("world"));
+        pane.select(SelectionType::Lines, 3, 1, false);
+        assert_eq!(pane.selection_text().as_deref(), Some("foo-bar baz\n"));
+        pane.select(SelectionType::Simple, 0, 0, false);
+        assert_eq!(pane.selection_text(), None);
+        assert!(pane.extend_selection(4, 0, true));
+        assert_eq!(pane.selection_text().as_deref(), Some("hello"));
+        // Past the edge, as a client a resize behind would send.
+        pane.extend_selection(500, 1, true);
+        assert_eq!(
+            pane.selection_text().as_deref(),
+            Some("hello world\nfoo-bar baz")
+        );
+        pane.select(SelectionType::Block, 1, 0, false);
+        pane.extend_selection(2, 1, true);
+        assert_eq!(pane.selection_text().as_deref(), Some("el\noo"));
+        assert!(pane.clear_selection());
+        assert!(!pane.clear_selection());
+        assert!(!pane.extend_selection(1, 1, true));
+    }
+
+    #[tokio::test]
+    async fn snapshot_inverts_selected_cells() {
+        let pane = pane_showing("ab \\033[7mcd", "cd").await;
+        pane.select(SelectionType::Simple, 1, 0, false);
+        pane.extend_selection(3, 0, true);
+        let screen = pane.snapshot();
+        let inverted = |c: &proto::Cell| c.fg != screen.cells[0].fg;
+        let row: Vec<bool> = screen.cells[..5].iter().map(inverted).collect();
+        // b and the blank selected, c selected and already inverse, d inverse.
+        assert_eq!(row, [false, true, true, false, true]);
     }
 
     #[test]
