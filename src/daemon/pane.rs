@@ -275,6 +275,8 @@ impl Pane {
                     }
                     Err(_would_block) => continue,
                 }
+                drop(guard);
+                tokio::task::yield_now().await;
             }
         });
 
@@ -1018,6 +1020,39 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         panic!("no {last:?} on screen: {:?}", pane.text());
+    }
+
+    #[test]
+    fn output_floods_leave_time_for_other_tasks() {
+        // One thread, so a reader that never yields would hold it for good.
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                let argv = ["yes".to_string()];
+                let (exited, _gone) = mpsc::unbounded_channel();
+                let opts = SpawnOpts {
+                    argv: &argv,
+                    cwd: None,
+                    cols: 20,
+                    rows: 4,
+                    clipboard: &broadcast::channel(1).0,
+                    config: &Default::default(),
+                };
+                let pane = Pane::spawn(1, opts, Arc::new(watch::channel(0).0), exited).unwrap();
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                let screen = pane.text();
+                pane.hangup();
+                done.send(screen).unwrap();
+            });
+        });
+        let screen = finished
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the pane's reader never let the runtime go");
+        assert!(screen.contains('y'), "{screen:?}");
     }
 
     #[tokio::test]
