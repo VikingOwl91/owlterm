@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use clap::{Subcommand, ValueEnum};
 
 use crate::client;
@@ -15,6 +15,9 @@ use crate::transport::{Conn, Target};
 pub enum CtlCmd {
     /// List panes.
     List,
+    /// List sessions: a window's panes, kept while no window shows them.
+    /// `owlterm attach ID` opens one.
+    Sessions,
     /// Split the focused pane.
     Split {
         #[arg(value_enum, default_value_t = Split::Right)]
@@ -96,6 +99,24 @@ async fn command(conn: &mut Conn, cmd: CtlCmd) -> Result<()> {
             }
             return Ok(());
         }
+        CtlCmd::Sessions => {
+            for s in client::sessions(conn).await? {
+                let mark = if s.active { "*" } else { " " };
+                let shown = match s.windows {
+                    0 => "detached".to_owned(),
+                    1 => "1 window".to_owned(),
+                    n => format!("{n} windows"),
+                };
+                let panes = if s.panes == 1 { "pane " } else { "panes" };
+                outln!(
+                    "{mark}{:>3}  {} {panes}  {shown:<9}  {}",
+                    s.id,
+                    s.panes,
+                    s.title
+                );
+            }
+            return Ok(());
+        }
         CtlCmd::Dump { pane } => {
             send(conn, ClientMsg::Dump { pane }).await?;
             if let ServerMsg::Text { text, .. } = reply(conn).await? {
@@ -149,7 +170,24 @@ async fn command(conn: &mut Conn, cmd: CtlCmd) -> Result<()> {
 }
 
 async fn watch(conn: &mut Conn, frames: usize) -> Result<()> {
-    send(conn, ClientMsg::Attach { cols: 80, rows: 24 }).await?;
+    // Watch the session ctl commands go to; a plain Attach would start one.
+    let (cols, rows) = (80, 24);
+    let attach = if conn.agreed.is_some_and(|a| a.version >= proto::SESSIONS) {
+        let sessions = client::sessions(conn).await?;
+        let session = sessions
+            .iter()
+            .find(|s| s.active)
+            .or(sessions.first())
+            .context("no session")?;
+        ClientMsg::Join {
+            session: session.id,
+            cols,
+            rows,
+        }
+    } else {
+        ClientMsg::Attach { cols, rows }
+    };
+    send(conn, attach).await?;
     let mut seen = 0;
     while seen < frames {
         match reply(conn).await? {

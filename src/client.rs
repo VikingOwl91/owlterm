@@ -8,7 +8,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use crate::proto::{self, Bootstrap, ClientMsg, Request, ServerMsg, Status};
+use crate::proto::{self, Bootstrap, ClientMsg, Request, ServerMsg, SessionInfo, Status};
 use crate::ready;
 use crate::transport::{self, Conn, Paths, Target};
 
@@ -33,6 +33,24 @@ pub async fn connect(target: &Target) -> Result<Conn> {
         Some(ServerMsg::Error(e)) => bail!("daemon refused: {e}"),
         Some(other) => bail!("unexpected handshake reply: {other:?}"),
         None => bail!("daemon closed the connection during the handshake"),
+    }
+}
+
+/// The daemon's sessions, asked on a connection that has not attached.
+pub async fn sessions(conn: &mut Conn) -> Result<Vec<SessionInfo>> {
+    let version = conn.agreed.map_or(0, |a| a.version);
+    if version < proto::SESSIONS {
+        bail!(
+            "the daemon speaks protocol {version}, from before sessions; \
+             `owlterm daemon stop` ends it and its shells, the next window starts a current one"
+        );
+    }
+    proto::write_msg(&mut conn.wr, &ClientMsg::Sessions).await?;
+    match proto::read_msg::<_, ServerMsg>(&mut conn.rd).await? {
+        Some(ServerMsg::Sessions(sessions)) => Ok(sessions),
+        Some(ServerMsg::Error(e)) => bail!("daemon: {e}"),
+        Some(other) => bail!("unexpected reply: {other:?}"),
+        None => bail!("daemon closed the connection"),
     }
 }
 

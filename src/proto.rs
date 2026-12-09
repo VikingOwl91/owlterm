@@ -5,11 +5,17 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub type PaneId = u32;
+/// A window's panes and their layout, kept in the daemon while no window
+/// shows them.
+pub type SessionId = u32;
 
 /// The newest protocol this build speaks. An additive change (a message
 /// appended) raises only this; senders check `Agreed::version` before using
-/// what the peer may not know.
-pub const PROTOCOL: u16 = 9;
+/// what the peer may not know. 10: sessions (`Join`, `Sessions`).
+pub const PROTOCOL: u16 = 10;
+/// The first protocol with sessions; older daemons show every window the
+/// same panes.
+pub const SESSIONS: u16 = 10;
 /// The oldest protocol this build speaks. A change older peers cannot read
 /// raises it to `PROTOCOL`; the local socket is named after it, so daemons
 /// of different epochs run side by side. postcard is positional: changing
@@ -325,8 +331,10 @@ pub enum ClientMsg {
     Hello {
         token: Option<String>,
     },
-    /// Subscribe to layout and screen updates. The size is the client's
-    /// whole window in cells.
+    /// Subscribe to layout and screen updates of a session of its own:
+    /// the one a fresh daemon started with if no window took it, else a
+    /// new one. The size is the client's whole window in cells. Daemons
+    /// before `SESSIONS` have one layout for every window.
     Attach {
         cols: u16,
         rows: u16,
@@ -365,6 +373,14 @@ pub enum ClientMsg {
         point: GridPoint,
         right_half: bool,
     },
+    /// Like `Attach`, for a session that exists (`SESSIONS`).
+    Join {
+        session: SessionId,
+        cols: u16,
+        rows: u16,
+    },
+    /// Asks for the sessions, answered with `Sessions` (`SESSIONS`).
+    Sessions,
 }
 
 /// A `Bootstrap` inside the framed protocol, for `Rehandshake`.
@@ -454,6 +470,22 @@ pub enum ServerMsg {
     Pong,
     /// Text a program copied (OSC 52), for the window's clipboard.
     Clipboard(String),
+    Sessions(Vec<SessionInfo>),
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct SessionInfo {
+    pub id: SessionId,
+    pub panes: u32,
+    /// Windows showing it; none when detached.
+    pub windows: u32,
+    /// Its focused pane's title.
+    pub title: String,
+    /// When its last window closed, as a count: the highest is the most
+    /// recently detached. None while a window shows it.
+    pub detached: Option<u64>,
+    /// Where ctl commands without a pane go.
+    pub active: bool,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]

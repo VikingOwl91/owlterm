@@ -58,7 +58,7 @@ use tokio::sync::mpsc;
 use crate::palette::Palette;
 use crate::proto::{
     self, Bootstrap, ClientMsg, CursorShape, Direction, KeyAction, Layout, PaneId, Screen,
-    ServerMsg, SplitDir,
+    ServerMsg, SessionId, SplitDir,
 };
 use crate::transport::{Conn, Paths, Target};
 use crate::{UiArgs, client};
@@ -110,6 +110,23 @@ fn window_bg(config: &config::Config) -> u32 {
         .map_or(render::WINDOW_BG, |config::Rgb(v)| v)
 }
 
+/// The session `owlterm attach` asked for, or the one detached last.
+async fn pick_session(conn: &mut Conn, wanted: Option<SessionId>) -> Result<SessionId> {
+    let sessions = client::sessions(conn).await?;
+    let found = match wanted {
+        Some(id) => sessions.iter().find(|s| s.id == id),
+        None => sessions
+            .iter()
+            .filter(|s| s.detached.is_some())
+            .max_by_key(|s| s.detached),
+    };
+    match (found, wanted) {
+        (Some(s), _) => Ok(s.id),
+        (None, Some(id)) => anyhow::bail!("no session {id}; `owlterm ctl sessions` lists them"),
+        (None, None) => anyhow::bail!("no detached session; `owlterm ctl sessions` lists them"),
+    }
+}
+
 enum NetEvent {
     Msg(ServerMsg),
     Closed(String),
@@ -128,10 +145,17 @@ pub fn run(paths: Paths, args: UiArgs) -> Result<()> {
     // A command or a directory gets a window of its own, as launchers and
     // file managers expect: a private daemon that ends with it.
     let standalone = !command.is_empty() || args.dir.is_some();
+    if standalone && args.attach.is_some() {
+        anyhow::bail!("attach opens a session as it is, without a command or a directory");
+    }
     // Older daemons still running panes beside the one this window uses.
     let mut notices = Vec::new();
     let paths = if !standalone {
-        if matches!(args.conn.target(&paths), Target::Unix(_)) && !args.no_spawn {
+        // Attaching needs a daemon that has the session already.
+        if matches!(args.conn.target(&paths), Target::Unix(_))
+            && !args.no_spawn
+            && args.attach.is_none()
+        {
             notices = rt.block_on(client::start_daemon(&paths, Some(&paths.socket), &[]))?;
         }
         paths
@@ -156,12 +180,26 @@ pub fn run(paths: Paths, args: UiArgs) -> Result<()> {
         eprintln!("owlterm: {notice}");
     }
     // Told in the window too, as a launcher's stderr goes nowhere.
-    let notices: Vec<String> = notices
+    let mut notices: Vec<String> = notices
         .into_iter()
         .map(|n| n.replacen("older", "Older", 1))
         .collect();
     let target = args.conn.target(&paths);
-    let conn = rt.block_on(client::connect(&target))?;
+    let mut conn = rt.block_on(client::connect(&target))?;
+    // Which session, before a window shows up for one that is not there.
+    let join = match args.attach {
+        Some(wanted) => Some(rt.block_on(pick_session(&mut conn, wanted))?),
+        None => None,
+    };
+    let version = conn.agreed.map_or(0, |a| a.version);
+    if version < proto::SESSIONS {
+        eprintln!(
+            "owlterm: the daemon speaks protocol {version}, from before sessions: every \
+             window shows the same panes until it restarts (`owlterm daemon stop` ends them)"
+        );
+        // Short enough for an 80-column banner.
+        notices.push("Older daemon: windows share panes until it restarts".to_owned());
+    }
 
     let (ui_tx, ui_rx) = channel::channel::<NetEvent>();
     let (net_tx, net_rx) = mpsc::unbounded_channel::<ClientMsg>();
@@ -260,6 +298,7 @@ pub fn run(paths: Paths, args: UiArgs) -> Result<()> {
         width: 800,
         height: 600,
         configured: false,
+        join,
         attached: false,
         grid: (0, 0),
         frame_pending: false,
@@ -420,6 +459,8 @@ struct App {
     width: u32,
     height: u32,
     configured: bool,
+    /// The session `owlterm attach` opens; a new one if None.
+    join: Option<SessionId>,
     attached: bool,
     grid: (u16, u16),
     frame_pending: bool,
@@ -974,9 +1015,14 @@ impl App {
         let (width, height) = self.scaling.buffer_size(self.width, self.height);
         let grid = render::grid_size(&self.glyphs, self.pad(), self.top(), width, height);
         if !self.attached {
-            self.send(ClientMsg::Attach {
-                cols: grid.0,
-                rows: grid.1,
+            let (cols, rows) = grid;
+            self.send(match self.join {
+                Some(session) => ClientMsg::Join {
+                    session,
+                    cols,
+                    rows,
+                },
+                None => ClientMsg::Attach { cols, rows },
             });
             self.attached = true;
         } else if grid != self.grid {

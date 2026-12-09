@@ -63,6 +63,14 @@ enum Cmd {
     /// Open a Wayland window attached to the daemon (the default).
     #[cfg(feature = "wayland")]
     Ui(UiArgs),
+    /// Open a window on a session left running when its window closed:
+    /// SESSION, or the one detached last. `owlterm ctl sessions` lists them.
+    #[cfg(feature = "wayland")]
+    Attach {
+        session: Option<proto::SessionId>,
+        #[command(flatten)]
+        ui: UiArgs,
+    },
     /// Run or manage the daemon that owns the terminals.
     Daemon(DaemonArgs),
     /// Drive the daemon from the command line, without a window.
@@ -146,6 +154,10 @@ pub struct UiArgs {
     /// Fixed window title, which programs in the terminal cannot change.
     #[arg(long)]
     title: Option<String>,
+    /// Set by `owlterm attach`: the session to show, or None for the one
+    /// detached last.
+    #[arg(skip)]
+    attach: Option<Option<proto::SessionId>>,
 }
 
 #[derive(Args)]
@@ -211,6 +223,11 @@ fn main() -> Result<()> {
         }
         #[cfg(feature = "wayland")]
         Some(Cmd::Ui(args)) => ui::run(paths, args),
+        #[cfg(feature = "wayland")]
+        Some(Cmd::Attach { session, mut ui }) => {
+            ui.attach = Some(session);
+            ui::run(paths, ui)
+        }
         Some(Cmd::Daemon(args)) => runtime()?.block_on(daemon_cmd(paths, cli.socket, args)),
         Some(Cmd::Ctl { conn, cmd }) => runtime()?.block_on(ctl::run(conn.target(&paths), cmd)),
     }

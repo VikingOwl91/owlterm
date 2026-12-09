@@ -32,6 +32,8 @@ only reads that file for builds started inside this repository; elsewhere
 
 ```sh
 owlterm                  # opens a window; starts a daemon if none is running
+owlterm attach           # reopens the session whose window closed last
+owlterm attach 3         # ... or session 3 (`owlterm ctl sessions` lists them)
 owlterm -e btop          # a window of its own running btop (also: owlterm -- btop)
 owlterm --cwd ~/src      # a window of its own with a shell in ~/src
 owlterm --app-id float --title notes   # for compositor window rules
@@ -40,13 +42,14 @@ owlterm daemon start     # ... or in the background (log: $XDG_STATE_HOME/owlter
 owlterm daemon status
 owlterm daemon stop
 
+owlterm ctl sessions
 owlterm ctl list
 owlterm ctl split right          # or: down
 owlterm ctl focus left
 owlterm ctl send 'ls -la\n'
 owlterm ctl key up --ctrl
 owlterm ctl dump --pane 2
-owlterm ctl watch --frames 3     # attach like a UI and print updates
+owlterm ctl watch --frames 3     # show a session like a UI and print updates
 ```
 
 Keys in the window:
@@ -69,8 +72,17 @@ Keys in the window:
 Panes are divided by a thin grey line; the focused pane's lines are blue
 and its cursor is solid, the others show a hollow block.
 
-Closing the window only detaches; the shells keep running. Typing `exit` in
-the last pane closes the window.
+Every window has a session of its own in the daemon: its panes, splits,
+focus and size. Closing the window only detaches it; the shells keep
+running, and `owlterm attach` opens the session again (the one detached
+last, or the one named). A new `owlterm` window always starts a new
+session, except that the first window takes the shell a freshly started
+daemon runs. Typing `exit` in a session's last pane ends the session and
+closes its windows, no others. Two windows on one session (`attach` to one
+that is shown) show the same panes; the last to resize sets the size.
+
+`owlterm ctl` commands without `--pane` go to the session a window last
+used (marked `*` in `ctl sessions`).
 
 `-e` and `--cwd` windows are different: they get a private daemon (socket
 in `$XDG_RUNTIME_DIR/owlterm/window-PID/`) that exits with the command or
@@ -236,10 +248,13 @@ Programs asking for the colours (OSC 4, 10, 11) get the configured ones.
 
 ## PoC limits
 
-- One layout shared by all clients; the last client to resize sets the size.
+- A detached session ends only with its last shell: attach and `exit`, as
+  there is no command to end one. A daemon from before sessions (protocol
+  9) keeps showing every window the same panes until it restarts; windows
+  say so.
 - Full-screen snapshots per pane on change (coalesced, latest wins), no diffs.
 - Scroll position, selection, vi mode and search are per pane and shared
-  by all clients.
+  by all windows on its session.
 - Programs asking for the colours get those of the last window to attach
   with a `[colors]` section, history length comes from the last one that
   sets `scrollback.lines`; a window without them changes nothing. Running
