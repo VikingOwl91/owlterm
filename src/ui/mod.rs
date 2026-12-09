@@ -584,6 +584,7 @@ impl SeatHandler for App {
                 device.destroy();
             }
             p.release();
+            self.pointer_cancel();
             self.pointer = pointer::Pointer::default();
         }
     }

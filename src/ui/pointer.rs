@@ -124,10 +124,20 @@ impl App {
 
     fn pointer_released(&mut self, button: MouseButton) {
         if self.pointer.held.is_some_and(|(b, _)| b == button) {
-            if let Some(cell) = self.cell_at(self.pointer.pos) {
+            if let Some(cell) = self.cell_at(self.pointer.pos).or(self.pointer.last) {
                 self.send_mouse(cell, Some(button), MouseAction::Release, 0);
             }
             self.pointer.held = None;
+        }
+    }
+
+    /// Releases a held button at the last cell sent: once the pointer has
+    /// left or is gone, the compositor sends no release.
+    pub fn pointer_cancel(&mut self) {
+        if let Some((button, _)) = self.pointer.held.take()
+            && let Some(cell) = self.pointer.last
+        {
+            self.send_mouse(cell, Some(button), MouseAction::Release, 0);
         }
     }
 
@@ -183,7 +193,10 @@ impl PointerHandler for App {
                     }
                     self.pointer_moved();
                 }
-                PointerEventKind::Leave { .. } => self.pointer.last = None,
+                PointerEventKind::Leave { .. } => {
+                    self.pointer_cancel();
+                    self.pointer.last = None;
+                }
                 PointerEventKind::Motion { .. } => self.pointer_moved(),
                 PointerEventKind::Press {
                     time,
