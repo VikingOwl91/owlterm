@@ -214,6 +214,15 @@ pub struct TermConfig {
     pub scrollback: Option<u32>,
 }
 
+impl TermConfig {
+    /// Whether any colour is set.
+    pub fn has_colors(&self) -> bool {
+        self.foreground.is_some()
+            || self.background.is_some()
+            || self.ansi.iter().any(Option::is_some)
+    }
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub enum ServerMsg {
     Welcome {

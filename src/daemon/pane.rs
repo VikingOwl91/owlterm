@@ -116,6 +116,8 @@ pub struct Pane {
     search: Mutex<Option<Search>>,
     /// Never held while locking `term`.
     palette: Mutex<Palette>,
+    /// Lines of history the terminal keeps. Locked after `term`.
+    history: Mutex<usize>,
 }
 
 /// How long a requested size must hold before the grid is reflowed and the
@@ -213,6 +215,7 @@ impl Pane {
             resize_req: watch::channel((opts.cols, opts.rows)).0,
             search: Mutex::new(None),
             palette: Mutex::new(Palette::new(opts.config)),
+            history: Mutex::new(term_options(opts.config).scrolling_history),
         });
 
         let resizer = Arc::downgrade(&pane);
@@ -320,21 +323,17 @@ impl Pane {
         true
     }
 
-    /// Takes a window's config: colours and history length.
+    /// Takes the daemon's config: colours, and more history if it asks
+    /// for more. History never shrinks under a running program.
     pub fn configure(&self, config: &proto::TermConfig) {
         let mut term = self.term.lock().unwrap();
         *self.palette.lock().unwrap() = Palette::new(config);
         let options = term_options(config);
-        // Less history drops the oldest lines, which the vi cursor, the
-        // selection or a search may point into.
-        if term.grid().history_size() > options.scrolling_history {
-            term.selection = None;
-            *self.search.lock().unwrap() = None;
+        let mut history = self.history.lock().unwrap();
+        if options.scrolling_history > *history {
+            *history = options.scrolling_history;
+            term.set_options(options);
         }
-        term.set_options(options);
-        let topmost = term.topmost_line();
-        let vi = &mut term.vi_mode_cursor.point;
-        vi.line = vi.line.max(topmost);
         self.generation.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -1221,32 +1220,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn less_history_keeps_vi_mode_selection_and_search_working() {
+    async fn history_grows_but_never_shrinks() {
         let pane = haystack().await;
-        pane.apply(Action::ToggleVi);
-        pane.apply(Action::Jump(Jump::Top));
-        pane.apply(Action::ToggleSelection(SelectionType::Simple));
-        pane.apply(Action::SearchStart(Direction::Left));
-        pane.apply(Action::SearchInput("needle".into()));
-        pane.apply(Action::SearchConfirm);
-        assert!(pane.term.lock().unwrap().vi_mode_cursor.point.line < Line(0));
-        pane.configure(&proto::TermConfig {
-            scrollback: Some(0),
+        let history = |pane: &Pane| pane.term.lock().unwrap().grid().history_size();
+        let before = history(&pane);
+        assert!(before > 0);
+        let lines = |n| proto::TermConfig {
+            scrollback: Some(n),
             ..Default::default()
-        });
-        {
-            let term = pane.term.lock().unwrap();
-            assert_eq!(term.grid().history_size(), 0);
-            assert_eq!(term.vi_mode_cursor.point.line, Line(0));
-            assert!(term.selection.is_none());
-        }
-        assert!(pane.search.lock().unwrap().is_none());
-        pane.snapshot();
-        pane.selection_text();
-        pane.apply(Action::Motion(ViMotion::Down));
-        pane.apply(Action::SearchNext { forward: true });
-        pane.apply(Action::Copy);
-        pane.snapshot();
+        };
+        pane.configure(&lines(0));
+        assert_eq!(history(&pane), before);
+        assert_eq!(*pane.history.lock().unwrap(), DEFAULT_SCROLLBACK);
+        pane.configure(&lines(50_000));
+        assert_eq!(*pane.history.lock().unwrap(), 50_000);
+        assert_eq!(history(&pane), before);
     }
 
     #[tokio::test]

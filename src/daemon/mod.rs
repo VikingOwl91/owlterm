@@ -232,13 +232,22 @@ impl Server {
         }
     }
 
-    /// Applies a window's config to every pane and to the ones to come.
+    /// Takes what a window's config sets: its colours if it has any, its
+    /// history length if it has one. Running panes get the colours and
+    /// more history, never less; new panes get both.
     fn configure(&self, config: TermConfig) {
         let mut inner = self.inner.lock().unwrap();
-        for pane in inner.panes.values() {
-            pane.configure(&config);
+        if config.has_colors() {
+            inner.config.foreground = config.foreground;
+            inner.config.background = config.background;
+            inner.config.ansi = config.ansi;
         }
-        inner.config = config;
+        if config.scrollback.is_some() {
+            inner.config.scrollback = config.scrollback;
+        }
+        for pane in inner.panes.values() {
+            pane.configure(&inner.config);
+        }
         drop(inner);
         self.notify();
     }

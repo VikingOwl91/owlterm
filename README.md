@@ -179,10 +179,11 @@ Programs asking for the colours (OSC 4, 10, 11) get the configured ones.
 - Full-screen snapshots per pane on change (coalesced, latest wins), no diffs.
 - Scroll position, selection, vi mode and search are per pane and shared
   by all clients.
-- Colours and history length come from the last window to attach; another
-  window with a different config keeps its own padding and font. The file
-  is read at start, there is no reload. A smaller `scrollback.lines` drops
-  the oldest history of running panes.
+- Colours come from the last window to attach with a `[colors]` section,
+  history length from the last one that sets `scrollback.lines`; a window
+  without them changes nothing. Running panes only ever get more history,
+  a smaller value applies to new panes. Padding and font are per window.
+  The file is read at start, there is no reload.
 - New output moving a focused search match drops the focus (the other
   matches stay highlighted).
 - No primary selection (middle-click paste).
