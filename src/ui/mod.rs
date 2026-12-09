@@ -362,7 +362,9 @@ impl App {
             ServerMsg::Error(e) => eprintln!("owlterm: daemon: {e}"),
             ServerMsg::Clipboard(text) => return self.copy(text),
             ServerMsg::Rehandshake(theirs) => {
-                self.send(ClientMsg::Rehandshake(Bootstrap::OURS.into()));
+                if let Some(ours) = theirs.reply() {
+                    self.send(ClientMsg::Rehandshake(ours));
+                }
                 let theirs = Bootstrap::from(theirs);
                 if Bootstrap::OURS.agree(&theirs).is_none() {
                     eprintln!(

@@ -656,7 +656,9 @@ async fn handle(
             match msg {
                 ClientMsg::Hello { .. } => bail!("duplicate Hello"),
                 ClientMsg::Rehandshake(theirs) => {
-                    reply(ServerMsg::Rehandshake(Bootstrap::OURS.into()))?;
+                    if let Some(ours) = theirs.reply() {
+                        reply(ServerMsg::Rehandshake(ours))?;
+                    }
                     if Bootstrap::OURS.agree(&theirs.into()).is_none() {
                         bail!(
                             "client moved to protocol {}",

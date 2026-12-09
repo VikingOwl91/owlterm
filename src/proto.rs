@@ -362,6 +362,25 @@ pub struct Handshake {
     pub min: u16,
     pub max: u16,
     pub caps: u64,
+    /// Set on the reply. Either side may open an exchange; only an
+    /// opening gets one, so an exchange is two messages.
+    pub answer: bool,
+}
+
+impl Handshake {
+    /// Ours, opening an exchange.
+    pub fn open() -> Handshake {
+        Bootstrap::OURS.into()
+    }
+
+    /// What to send back for this one: ours to an opening, nothing to an
+    /// answer.
+    pub fn reply(&self) -> Option<Handshake> {
+        (!self.answer).then(|| Handshake {
+            answer: true,
+            ..Handshake::open()
+        })
+    }
 }
 
 impl From<Bootstrap> for Handshake {
@@ -370,6 +389,7 @@ impl From<Bootstrap> for Handshake {
             min: b.min,
             max: b.max,
             caps: b.caps,
+            answer: false,
         }
     }
 }
@@ -550,11 +570,7 @@ mod tests {
     #[test]
     fn rehandshake_is_the_first_variant() {
         // Peers of any version must read it, so it never moves.
-        let h = Handshake {
-            min: 1,
-            max: 2,
-            caps: 3,
-        };
+        let h = Handshake::open();
         assert_eq!(
             postcard::to_stdvec(&ClientMsg::Rehandshake(h)).unwrap()[0],
             0
@@ -563,6 +579,15 @@ mod tests {
             postcard::to_stdvec(&ServerMsg::Rehandshake(h)).unwrap()[0],
             0
         );
+    }
+
+    #[test]
+    fn a_rehandshake_is_answered_once() {
+        let opening = Handshake::open();
+        let answer = opening.reply().expect("an opening gets an answer");
+        assert!(answer.answer);
+        assert_eq!(Bootstrap::from(answer), Bootstrap::OURS);
+        assert_eq!(answer.reply(), None, "an answer gets none");
     }
 
     #[tokio::test]
