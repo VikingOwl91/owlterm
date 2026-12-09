@@ -59,10 +59,27 @@ the last pane closes the window.
   written next to it, so one `--socket` moves a whole instance.
 - QUIC: on `127.0.0.1:7271` by default (`--listen-quic ADDR`, `--no-quic`).
   The daemon makes a fresh self-signed cert on every start and writes it to
-  `quic-cert.der`; clients pin that cert, nothing skips verification. Every
-  QUIC stream must present the random token from `quic-token` in its Hello.
+  `quic-cert.der`; clients pin that cert, nothing skips verification. A QUIC
+  connection carries one stream, which must present the random token from
+  `quic-token` in its Hello.
   Clients: `--quic ADDR [--cert FILE] [--token T | OWLTERM_TOKEN]`.
   QUIC gives shell access, so only bind it beyond loopback on purpose.
+
+## Shells
+
+Panes get `TERM=xterm-256color`, `COLORTERM=truecolor`,
+`TERM_PROGRAM=owlterm` and `TERM_PROGRAM_VERSION`, and the daemon answers
+XTVERSION (`CSI > q`) with `owlterm <version>`.
+
+owlterm reflows wrapped lines on resize. fish does not know that yet and
+redraws its prompt as well, which leaves prompt fragments behind while a
+window is resized slowly. Tell it in `config.fish`:
+
+```fish
+if test "$TERM_PROGRAM" = owlterm
+    set -g fish_handle_reflow 0
+end
+```
 
 ## PoC limits
 
