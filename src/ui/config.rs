@@ -237,11 +237,17 @@ pub fn stamp() -> Option<Stamp> {
 }
 
 fn path() -> Option<PathBuf> {
+    Some(dir()?.join("config.toml"))
+}
+
+/// Where config.toml is: `$XDG_CONFIG_HOME/owlterm`, `~/.config/owlterm`
+/// without it.
+pub fn dir() -> Option<PathBuf> {
     let base = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
         .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))?;
-    Some(base.join("owlterm").join("config.toml"))
+    Some(base.join("owlterm"))
 }
 
 #[cfg(test)]

@@ -64,6 +64,7 @@ Keys in the window:
 | Ctrl+Shift+V | paste the clipboard (bracketed when the program asks for it) |
 | Ctrl+Shift+arrows / H J K L | move focus |
 | Ctrl+click on a link | open it with `xdg-open` |
+| Ctrl+Shift+R | read the config file again |
 
 Panes are divided by a thin grey line; the focused pane's lines are blue
 and its cursor is solid, the others show a hollow block.
@@ -217,10 +218,13 @@ across its top, with the full message on stderr. A click on that line or
 Ctrl+Shift+Esc dismisses it. Notices about older daemons show there too.
 Keybindings are not configurable.
 
-Windows look at the file once a second and apply it when it changes:
-font, padding and colours at once, `scrollback.lines` as described below.
-A file that no longer loads keeps the settings in use and shows why; a
-fixed one clears that line.
+Windows watch the config directory (with inotify, so a save that renames
+a new file over the old one counts, and a directory made later is found)
+and apply the file 50 ms after it stops changing: font, padding, colours,
+opacity and cursor at once, `scrollback.lines` as described below.
+Ctrl+Shift+R reads it again by hand. A file that no longer loads keeps
+the settings in use and shows why; a fixed one clears that line. Where
+inotify is not available the window looks at the file once a second.
 
 Each window draws with its own colours: two windows on one pane may show
 it in two themes. Colours a program sets (OSC 4, 10, 11) win in every

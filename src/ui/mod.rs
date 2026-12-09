@@ -12,6 +12,7 @@ mod links;
 mod pointer;
 mod render;
 mod scale;
+mod watch;
 
 use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
@@ -25,8 +26,11 @@ use smithay_client_toolkit::data_device_manager::DataDeviceManagerState;
 use smithay_client_toolkit::data_device_manager::data_device::DataDevice;
 use smithay_client_toolkit::data_device_manager::data_source::CopyPasteSource;
 use smithay_client_toolkit::output::{OutputHandler, OutputState};
+use smithay_client_toolkit::reexports::calloop::generic::Generic;
 use smithay_client_toolkit::reexports::calloop::timer::{TimeoutAction, Timer};
-use smithay_client_toolkit::reexports::calloop::{EventLoop, LoopHandle, channel};
+use smithay_client_toolkit::reexports::calloop::{
+    EventLoop, Interest, LoopHandle, Mode, PostAction, channel,
+};
 use smithay_client_toolkit::reexports::calloop_wayland_source::WaylandSource;
 use smithay_client_toolkit::reexports::client::globals::registry_queue_init;
 use smithay_client_toolkit::reexports::client::protocol::{
@@ -65,6 +69,8 @@ pub const APP_ID: &str = "dev.owlterm.Owlterm";
 const FONT_SIZE: f32 = 16.0;
 /// How often to look whether the config file changed: a stat call.
 const CONFIG_POLL: Duration = Duration::from_secs(1);
+/// How long a config file must stay unchanged before it is read.
+const RELOAD_DELAY: Duration = Duration::from_millis(50);
 
 /// A blinking cursor's half period, and how long it blinks after the
 /// last key, output or focus.
@@ -242,6 +248,8 @@ pub fn run(paths: Paths, args: UiArgs) -> Result<()> {
         opaque: None,
         compositor,
         config_stamp: loaded.stamp,
+        config_watch: None,
+        reload_at: None,
         config_problems: loaded.problems,
         notices,
         scaling,
@@ -264,13 +272,36 @@ pub fn run(paths: Paths, args: UiArgs) -> Result<()> {
         qh: qh.clone(),
         loop_handle: event_loop.handle(),
     };
-    event_loop
-        .handle()
-        .insert_source(Timer::from_duration(CONFIG_POLL), |_, _, app| {
-            app.check_config();
-            TimeoutAction::ToDuration(CONFIG_POLL)
-        })
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    // inotify sees a save as it happens; looking once a second is the
+    // fallback where it cannot start.
+    match config::dir().map(watch::Watch::new) {
+        Some(Ok(watch)) => {
+            let fd = watch.fd().context("watching the config")?;
+            app.config_watch = Some(watch);
+            let source = Generic::new(fd, Interest::READ, Mode::Level);
+            event_loop
+                .handle()
+                .insert_source(source, |_, _, app| {
+                    if app.config_watch.as_mut().is_some_and(watch::Watch::read) {
+                        app.config_touched();
+                    }
+                    Ok(PostAction::Continue)
+                })
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+        }
+        Some(Err(e)) => {
+            eprintln!("owlterm: cannot watch the config ({e}): looking at it every second");
+            event_loop
+                .handle()
+                .insert_source(Timer::from_duration(CONFIG_POLL), |_, _, app| {
+                    app.check_config(false);
+                    TimeoutAction::ToDuration(CONFIG_POLL)
+                })
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+        }
+        // No home: no config.
+        None => {}
+    }
 
     while !app.exit {
         event_loop.dispatch(Duration::from_millis(100), &mut app)?;
@@ -370,6 +401,9 @@ struct App {
     compositor: CompositorState,
     /// The config file as last read, to see when it changes.
     config_stamp: Option<config::Stamp>,
+    config_watch: Option<watch::Watch>,
+    /// When to read the config, once it stops changing.
+    reload_at: Option<Instant>,
     /// Why the config file did not load, shown in the banner.
     config_problems: Vec<String>,
     /// Other things to tell, shown in the banner after those.
@@ -580,6 +614,10 @@ impl App {
                 return self.dismiss_banner();
             }
             let lower = sym.key_char().map(|c| c.to_ascii_lowercase());
+            if lower == Some('r') {
+                self.swallow(event.raw_code);
+                return self.check_config(true);
+            }
             let action = match (sym, lower) {
                 (Keysym::Return, _) | (_, Some('e')) => {
                     Some(ClientMsg::Split(SplitDir::Horizontal))
@@ -835,10 +873,41 @@ impl App {
         self.has_banner() && pos.1 * self.scaling.factor < f64::from(self.top())
     }
 
-    /// Reads the config file again if it changed. One that does not load
-    /// leaves the settings as they are; one that does clears its banner.
-    fn check_config(&mut self) {
-        if config::stamp() == self.config_stamp {
+    /// Reloads the config once saves have settled: an editor may write
+    /// the file in steps, each a change.
+    fn config_touched(&mut self) {
+        let waiting = self.reload_at.is_some();
+        self.reload_at = Some(Instant::now() + RELOAD_DELAY);
+        if waiting {
+            return;
+        }
+        let timer = Timer::from_duration(RELOAD_DELAY);
+        if self
+            .loop_handle
+            .insert_source(timer, |_, _, app| app.reload_tick())
+            .is_err()
+        {
+            self.reload_at = None;
+            self.check_config(false);
+        }
+    }
+
+    fn reload_tick(&mut self) -> TimeoutAction {
+        match self.reload_at {
+            Some(at) if Instant::now() < at => TimeoutAction::ToInstant(at),
+            _ => {
+                self.reload_at = None;
+                self.check_config(false);
+                TimeoutAction::Drop
+            }
+        }
+    }
+
+    /// Reads the config file again if it changed, or anyway with `force`
+    /// (Ctrl+Shift+R). One that does not load leaves the settings as they
+    /// are; one that does clears its banner.
+    fn check_config(&mut self, force: bool) {
+        if !force && config::stamp() == self.config_stamp {
             return;
         }
         let loaded = config::Config::load();
