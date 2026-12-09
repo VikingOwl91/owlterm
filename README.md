@@ -101,7 +101,9 @@ terminal cannot change it.
   `quic-cert.der`; clients pin that cert, nothing skips verification. A QUIC
   connection carries one stream, which must present the random token from
   `quic-token` in its Hello.
-  Clients: `--quic ADDR [--cert FILE] [--token T | OWLTERM_TOKEN]`.
+  Clients: `--quic ADDR [--cert FILE] [--token T | OWLTERM_TOKEN]`. A
+  remote window starts a session of its own like a local one;
+  `owlterm attach --quic ADDR [ID]` shows one that is already running.
   QUIC gives shell access, so only bind it beyond loopback on purpose.
   If the address is taken, the daemon logs it and runs without QUIC.
 
