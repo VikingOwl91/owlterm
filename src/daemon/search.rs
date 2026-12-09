@@ -212,8 +212,8 @@ impl Search {
         }
     }
 
-    /// The matches in view, and the focused one if it still matches: output
-    /// moves the text, not the match.
+    /// The matches in view, and the focused one if its text still matches:
+    /// output moves the text, not the match.
     pub fn visible<T>(&mut self, term: &Term<T>) -> (Vec<Match>, Option<Match>) {
         let Some(regex) = &mut self.regex else {
             return (Vec::new(), None);
@@ -228,7 +228,14 @@ impl Search {
             .skip_while(|m| m.end().line < top)
             .take_while(|m| m.start().line <= bottom)
             .collect();
-        if self.focused.as_ref().is_some_and(|f| !matches.contains(f)) {
+        // Checked on its own: a backward search can focus a match that
+        // overlaps one found going forward, and it may be out of view.
+        if let Some(focused) = &self.focused
+            && term
+                .regex_search_right(regex, *focused.start(), *focused.end())
+                .as_ref()
+                != Some(focused)
+        {
             self.focused = None;
         }
         (matches, self.focused.clone())

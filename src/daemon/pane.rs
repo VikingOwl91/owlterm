@@ -15,6 +15,7 @@ use alacritty_terminal::index::{Column, Line, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::color::Colors;
+use alacritty_terminal::term::search::Match;
 use alacritty_terminal::term::{
     ClipboardType, Config, Term, TermMode, point_to_viewport, viewport_to_point,
 };
@@ -505,13 +506,12 @@ impl Pane {
                     .filter(|p| p.line < rows)
                     .map(|p| p.line * term.columns() + p.column.0)
             };
-            for m in &matches {
-                let focus = focused.as_ref() == Some(m);
-                let (bg, flags) = if focus {
-                    (FOCUSED_MATCH_BG, proto::FLAG_UNDERLINE)
-                } else {
-                    (MATCH_BG, 0)
-                };
+            let top = Line(-(offset as i32));
+            let bottom = top + (rows as i32 - 1);
+            let mut paint = |m: &Match, bg: u32, flags: u8| {
+                if m.end().line < top || m.start().line > bottom {
+                    return;
+                }
                 // A match may wrap and start above or end below the view.
                 let first = to_cell(*m.start()).unwrap_or(0);
                 let last = to_cell(*m.end()).unwrap_or(screen.cells.len() - 1);
@@ -520,6 +520,12 @@ impl Pane {
                     cell.bg = bg;
                     cell.flags |= flags;
                 }
+            };
+            for m in &matches {
+                paint(m, MATCH_BG, 0);
+            }
+            if let Some(m) = &focused {
+                paint(m, FOCUSED_MATCH_BG, proto::FLAG_UNDERLINE);
             }
             if search.editing {
                 let colors = term.colors();
@@ -1118,6 +1124,29 @@ mod tests {
         assert!(!pane.binding_mode().search);
         assert_eq!(pane.selection_text().as_deref(), Some("needle"));
         assert!(pane.snapshot().cells.iter().all(|c| c.bg != MATCH_BG));
+    }
+
+    #[tokio::test]
+    async fn search_keeps_focus_out_of_view_and_on_overlaps() {
+        // Backwards, "00" in "1000" is found at its end, which a forward
+        // pass over the line never yields.
+        let pane = pane_showing("x 1000", "1000").await;
+        pane.apply(Action::SearchStart(Direction::Left));
+        pane.apply(Action::SearchInput("00".into()));
+        let screen = pane.snapshot();
+        assert_eq!(screen.cells[4].bg, FOCUSED_MATCH_BG);
+        assert_eq!(screen.cells[5].bg, FOCUSED_MATCH_BG);
+        pane.apply(Action::SearchCancel);
+        assert_eq!(pane.selection_text().as_deref(), Some("00"));
+
+        // Scrolled away from, the focused match stays focused.
+        let pane = haystack().await;
+        pane.apply(Action::SearchStart(Direction::Left));
+        pane.apply(Action::SearchInput("needle".into()));
+        pane.scroll(Scroll::Bottom);
+        pane.snapshot();
+        pane.apply(Action::SearchCancel);
+        assert_eq!(pane.selection_text().as_deref(), Some("needle"));
     }
 
     #[tokio::test]
