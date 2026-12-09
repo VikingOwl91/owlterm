@@ -2,6 +2,7 @@
 //! Clients (UI or ctl) attach over the Unix socket or QUIC and only send
 //! input and receive snapshots.
 
+mod bindings;
 mod keys;
 mod layout;
 mod mouse;
@@ -23,13 +24,15 @@ use crate::proto::{
     NamedKey, PaneId, PaneInfo, ServerMsg,
 };
 use crate::transport::{self, BoxRead, BoxWrite, Paths};
+use alacritty_terminal::grid::Scroll;
 use alacritty_terminal::selection::SelectionType;
+use alacritty_terminal::term::TermMode;
 use layout::Node;
 use pane::{Pane, SpawnOpts};
 
-/// Arrow keys sent per wheel step to a full-screen program that asked for
-/// alternate scrolling.
-const WHEEL_LINES: usize = 3;
+/// Lines scrolled per wheel step, or arrow keys sent for one to a
+/// full-screen program.
+const WHEEL_LINES: i32 = 3;
 
 /// A client's pointer button held down: its events stay with the pane and
 /// the receiver (program or owlterm) chosen at the press.
@@ -247,7 +250,8 @@ impl Server {
             *grab = None;
             return;
         };
-        let (modes, alternate_scroll) = pane.mouse_modes();
+        let mode = pane.mode();
+        let modes = mouse::Modes::new(mode);
         // A button press decides who gets the events until its release:
         // the program, or owlterm when it asks for none or Shift is held.
         let report = match held {
@@ -282,16 +286,25 @@ impl Server {
             }
         } else if input.button == Some(MouseButton::Left) {
             self.select(&pane, input, col, row);
-        } else if wheel && alternate_scroll && input.action == MouseAction::Press {
-            let key = match input.button {
-                Some(MouseButton::WheelUp) => NamedKey::Up,
-                _ => NamedKey::Down,
-            };
-            let arrow = keys::encode(
-                &KeyInput::press(Key::Named(key), Mods::default()),
-                pane.key_modes(),
-            );
-            pane.write(arrow.repeat(WHEEL_LINES));
+        } else if wheel && input.action == MouseAction::Press {
+            let up = input.button == Some(MouseButton::WheelUp);
+            if !mode.contains(TermMode::ALT_SCREEN) {
+                let lines = if up { WHEEL_LINES } else { -WHEEL_LINES };
+                if pane.scroll(Scroll::Delta(lines)) {
+                    // A drag in progress follows the text under the pointer.
+                    if held.is_some_and(|g| g.button == Some(MouseButton::Left)) {
+                        pane.extend_selection(col, row, input.right_half);
+                    }
+                    self.notify();
+                }
+            } else if mode.contains(TermMode::ALTERNATE_SCROLL) {
+                let key = if up { NamedKey::Up } else { NamedKey::Down };
+                let arrow = keys::encode(
+                    &KeyInput::press(Key::Named(key), Mods::default()),
+                    pane.key_modes(),
+                );
+                pane.write(arrow.repeat(WHEEL_LINES as usize));
+            }
         }
     }
 
@@ -317,14 +330,39 @@ impl Server {
             pane.extend_selection(col, row, input.right_half)
         };
         if changed {
-            self.changed.send_modify(|g| *g += 1);
+            self.notify();
         }
     }
 
     fn clear_selection(&self, pane: &Pane) {
         if pane.clear_selection() {
-            self.changed.send_modify(|g| *g += 1);
+            self.notify();
         }
+    }
+
+    /// Typing or pasting into a pane brings it back to the bottom and drops
+    /// the selection.
+    fn input_started(&self, pane: &Pane) {
+        let cleared = pane.clear_selection();
+        if pane.scroll(Scroll::Bottom) || cleared {
+            self.notify();
+        }
+    }
+
+    fn run(&self, pane: &Pane, action: bindings::Action) {
+        match action {
+            bindings::Action::Scroll(scroll) => {
+                if pane.scroll(scroll) {
+                    self.notify();
+                }
+            }
+        }
+    }
+
+    /// Wakes the writers after a change to a pane they cannot see coming
+    /// from its output.
+    fn notify(&self) {
+        self.changed.send_modify(|g| *g += 1);
     }
 
     /// The selected text, from the focused pane or else any other.
@@ -555,6 +593,8 @@ async fn handle(
 
     let mut window: Option<WindowGuard> = None;
     let mut grab: Option<Grab> = None;
+    // Keys whose press owlterm took, so their releases are dropped too.
+    let mut consumed: Vec<Key> = Vec::new();
     let (tx, rx) = mpsc::unbounded_channel::<Out>();
     let writer = tokio::spawn(writer(srv.clone(), wr, rx));
 
@@ -576,12 +616,31 @@ async fn handle(
                 ClientMsg::Input { pane, data } => srv.pane(pane)?.write(data),
                 ClientMsg::Key(input) => {
                     let pane = srv.pane(None)?;
+                    // The release of a key owlterm took goes nowhere either.
+                    if input.action == KeyAction::Release {
+                        if let Some(i) = consumed.iter().position(|k| *k == input.key) {
+                            consumed.swap_remove(i);
+                            return Ok(());
+                        }
+                    } else {
+                        let mode = bindings::Mode {
+                            alt_screen: pane.mode().contains(TermMode::ALT_SCREEN),
+                        };
+                        if let Some(action) = bindings::action(&input, mode) {
+                            if !consumed.contains(&input.key) {
+                                consumed.push(input.key);
+                            }
+                            srv.run(&pane, action);
+                            return Ok(());
+                        }
+                    }
                     let bytes = keys::encode(&input, pane.key_modes());
                     if !bytes.is_empty() {
-                        // Typing drops the selection; modifier keys alone
-                        // (reported in kitty mode) do not.
+                        // Typing drops the selection and the scrollback
+                        // view; modifier keys alone (reported in kitty mode)
+                        // do not.
                         if input.action != KeyAction::Release && !keys::is_modifier(input.key) {
-                            srv.clear_selection(&pane);
+                            srv.input_started(&pane);
                         }
                         pane.write(bytes);
                     }
@@ -603,7 +662,7 @@ async fn handle(
                 ClientMsg::Ping => reply(ServerMsg::Pong)?,
                 ClientMsg::Paste(text) => {
                     let pane = srv.pane(None)?;
-                    srv.clear_selection(&pane);
+                    srv.input_started(&pane);
                     pane.paste(&text);
                 }
                 ClientMsg::Mouse(input) => srv.mouse(input, &mut grab),

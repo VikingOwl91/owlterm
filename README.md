@@ -56,6 +56,8 @@ Keys in the window:
 | Ctrl+Shift+Enter / Ctrl+Shift+E | split, new pane to the right |
 | Ctrl+Shift+O | split, new pane below |
 | Ctrl+Shift+W | close focused pane |
+| Shift+PageUp / PageDown | scroll the history by a page |
+| Shift+Home / End | scroll to the top or bottom of the history |
 | Ctrl+Shift+C | copy the selection |
 | Ctrl+Shift+V | paste the clipboard (bracketed when the program asks for it) |
 | Ctrl+Shift+arrows / H J K L | move focus |
@@ -99,6 +101,10 @@ legacy form use owlterm's legacy encoding, which differs from kitty's in
 some corners (Alt with non-ASCII letters, lock modifiers). Shortcuts
 owlterm handles itself never reach the program, releases included.
 
+The wheel scrolls through the last 10000 lines; a marker in the corner
+shows how far. Typing brings the view back to the bottom. Full-screen
+programs keep Shift+PageUp and friends for themselves.
+
 Drag with the left button to select, double-click for a word, triple-click
 for a line, hold Ctrl for a block. Typing drops the selection. Programs
 that ask for the mouse (xterm modes 1000, 1002, 1003 with the default,
@@ -125,8 +131,8 @@ end
 
 - One layout shared by all clients; the last client to resize sets the size.
 - Full-screen snapshots per pane on change (coalesced, latest wins), no diffs.
-- No scrollback view, primary selection (middle-click paste), or HiDPI
-  scaling.
+- Scroll position and selection are per pane and shared by all clients.
+- No primary selection (middle-click paste) or HiDPI scaling.
 - Fonts come from fontconfig: the `monospace` font with its bold and
   italic faces, and fontconfig's fallback order for missing glyphs. Styles
   the family lacks are synthesized, as are all styles with `OWLTERM_FONT`.

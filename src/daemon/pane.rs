@@ -10,17 +10,20 @@ use std::sync::{Arc, Mutex};
 
 use alacritty_terminal::event::{Event, EventListener};
 use alacritty_terminal::grid::Dimensions;
+use alacritty_terminal::grid::Scroll;
 use alacritty_terminal::index::{Column, Line, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::color::Colors;
-use alacritty_terminal::term::{ClipboardType, Config, Term, TermMode, viewport_to_point};
+use alacritty_terminal::term::{
+    ClipboardType, Config, Term, TermMode, point_to_viewport, viewport_to_point,
+};
 use alacritty_terminal::vte::ansi::{Color, NamedColor, Processor, Rgb};
 use anyhow::{Context, Result};
 use tokio::io::unix::AsyncFd;
 use tokio::sync::{broadcast, mpsc, watch};
 
-use super::{keys, mouse, xtversion};
+use super::{keys, xtversion};
 use crate::proto::{self, PaneId, Screen};
 
 pub struct Size {
@@ -306,17 +309,20 @@ impl Pane {
 
     /// What the program wants from the mouse, and whether the wheel should
     /// scroll it with arrow keys (alternate screen with mode 1007).
-    pub fn mouse_modes(&self) -> (mouse::Modes, bool) {
-        let mode = *self.term.lock().unwrap().mode();
-        let modes = mouse::Modes {
-            click: mode.contains(TermMode::MOUSE_REPORT_CLICK),
-            drag: mode.contains(TermMode::MOUSE_DRAG),
-            motion: mode.contains(TermMode::MOUSE_MOTION),
-            sgr: mode.contains(TermMode::SGR_MOUSE),
-            utf8: mode.contains(TermMode::UTF8_MOUSE),
-        };
-        let alternate_scroll = mode.contains(TermMode::ALT_SCREEN | TermMode::ALTERNATE_SCROLL);
-        (modes, alternate_scroll)
+    pub fn mode(&self) -> TermMode {
+        *self.term.lock().unwrap().mode()
+    }
+
+    /// Moves the view through the scrollback; false if it did not move.
+    pub fn scroll(&self, scroll: Scroll) -> bool {
+        let mut term = self.term.lock().unwrap();
+        let old = term.grid().display_offset();
+        term.scroll_display(scroll);
+        let moved = term.grid().display_offset() != old;
+        if moved {
+            self.generation.fetch_add(1, Ordering::Relaxed);
+        }
+        moved
     }
 
     pub fn key_modes(&self) -> keys::Modes {
@@ -405,13 +411,28 @@ impl Pane {
         }
     }
 
+    /// The visible screen, with owlterm's own marks drawn over it.
     pub fn snapshot(&self) -> Screen {
         let term = self.term.lock().unwrap();
+        let mut screen = self.screen(&term);
+        let offset = term.grid().display_offset();
+        if offset > 0 {
+            let colors = term.colors();
+            let fg = resolve_index(NamedColor::Background as usize, colors);
+            let bg = resolve_index(NamedColor::Foreground as usize, colors);
+            let mark = format!("[{offset}/{}]", term.grid().history_size());
+            overlay(&mut screen, 0, &mark, fg, bg);
+        }
+        screen
+    }
+
+    /// The visible screen as the program left it.
+    fn screen(&self, term: &Term<Listener>) -> Screen {
         let grid = term.grid();
         let (cols, rows) = (grid.columns(), grid.screen_lines());
         let colors = term.colors();
         let offset = grid.display_offset();
-        let selection = term.selection.as_ref().and_then(|s| s.to_range(&term));
+        let selection = term.selection.as_ref().and_then(|s| s.to_range(term));
         let mut cells = Vec::with_capacity(cols * rows);
         for line in 0..rows {
             let line = Line(line as i32) - offset;
@@ -446,10 +467,13 @@ impl Pane {
                 });
             }
         }
-        let cursor = term.mode().contains(TermMode::SHOW_CURSOR).then(|| {
-            let p = grid.cursor.point;
-            (p.column.0 as u16, p.line.0.max(0) as u16)
-        });
+        let cursor = term
+            .mode()
+            .contains(TermMode::SHOW_CURSOR)
+            .then(|| point_to_viewport(offset, grid.cursor.point))
+            .flatten()
+            .filter(|p| p.line < rows)
+            .map(|p| (p.column.0 as u16, p.line as u16));
         Screen {
             pane: self.id,
             cols: cols as u16,
@@ -462,7 +486,7 @@ impl Pane {
 
     /// The visible screen as plain text, one line per row, trailing blanks cut.
     pub fn text(&self) -> String {
-        let screen = self.snapshot();
+        let screen = self.screen(&self.term.lock().unwrap());
         let mut out = String::new();
         for row in screen.cells.chunks(screen.cols as usize) {
             let line: String = row.iter().map(|c| c.ch).collect();
@@ -597,6 +621,26 @@ fn palette(i: u8) -> u32 {
 /// the caller's lock on `term` is still held, so it is not poisoned.
 /// alacritty_terminal 0.26 panics once a program pushes more than 4096
 /// keyboard modes (fixed upstream, unreleased).
+/// Writes `text` right-aligned into row `row` of the screen, in the given
+/// colours, as far as it fits.
+fn overlay(screen: &mut Screen, row: usize, text: &str, fg: u32, bg: u32) {
+    let cols = usize::from(screen.cols);
+    let chars: Vec<char> = text.chars().collect();
+    let len = chars.len().min(cols);
+    let start = row * cols + cols - len;
+    for (cell, ch) in screen.cells[start..start + len]
+        .iter_mut()
+        .zip(&chars[chars.len() - len..])
+    {
+        *cell = proto::Cell {
+            ch: *ch,
+            fg,
+            bg,
+            flags: 0,
+        };
+    }
+}
+
 /// The grid point and side of a cell on the visible screen, clamped to it:
 /// a client may send cells from before a resize.
 fn cell_point(term: &Term<Listener>, col: u16, row: u16, right_half: bool) -> (Point, Side) {
@@ -742,6 +786,48 @@ mod tests {
         let row: Vec<bool> = screen.cells[..5].iter().map(inverted).collect();
         // b and the blank selected, c selected and already inverse, d inverse.
         assert_eq!(row, [false, true, true, false, true]);
+    }
+
+    #[tokio::test]
+    async fn scrolls_through_history() {
+        let lines: String = (1..=30).map(|i| format!("{i}\\n")).collect();
+        let pane = pane_showing(&lines, "30").await;
+        let rows = |screen: &Screen| -> Vec<String> {
+            screen
+                .cells
+                .chunks(usize::from(screen.cols))
+                .map(|row| {
+                    row.iter()
+                        .map(|c| c.ch)
+                        .collect::<String>()
+                        .trim_end()
+                        .to_owned()
+                })
+                .collect()
+        };
+        assert_eq!(pane.snapshot().cursor, Some((0, 3)));
+        assert!(pane.scroll(Scroll::Delta(2)));
+        let screen = pane.snapshot();
+        assert_eq!(
+            rows(&screen),
+            [
+                format!("{:<14}[2/27]", 26),
+                "27".into(),
+                "28".into(),
+                "29".into()
+            ]
+        );
+        // The cursor is below the view.
+        assert_eq!(screen.cursor, None);
+        // Dumps show the text only.
+        assert_eq!(pane.text(), "26\n27\n28\n29\n");
+        pane.scroll(Scroll::Delta(-1));
+        assert_eq!(pane.snapshot().cursor, None);
+        assert!(pane.scroll(Scroll::Top));
+        assert_eq!(rows(&pane.snapshot())[0], format!("{:<13}[27/27]", 1));
+        assert!(!pane.scroll(Scroll::Top));
+        assert!(pane.scroll(Scroll::Bottom));
+        assert_eq!(pane.snapshot().cursor, Some((0, 3)));
     }
 
     #[test]

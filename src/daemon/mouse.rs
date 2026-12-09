@@ -1,6 +1,8 @@
 //! Mouse reports for programs that ask for them (xterm modes 1000, 1002,
 //! 1003 with the default, UTF-8 (1005) or SGR (1006) encoding).
 
+use alacritty_terminal::term::TermMode;
+
 use crate::proto::{Mods, MouseAction, MouseButton};
 
 /// Which mouse events the pane's program wants, and how encoded.
@@ -17,6 +19,16 @@ pub struct Modes {
 }
 
 impl Modes {
+    pub fn new(mode: TermMode) -> Modes {
+        Modes {
+            click: mode.contains(TermMode::MOUSE_REPORT_CLICK),
+            drag: mode.contains(TermMode::MOUSE_DRAG),
+            motion: mode.contains(TermMode::MOUSE_MOTION),
+            sgr: mode.contains(TermMode::SGR_MOUSE),
+            utf8: mode.contains(TermMode::UTF8_MOUSE),
+        }
+    }
+
     pub fn reporting(self) -> bool {
         self.click || self.drag || self.motion
     }
