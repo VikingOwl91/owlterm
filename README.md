@@ -92,6 +92,10 @@ end
 - One layout shared by all clients; the last client to resize sets the size.
 - Full-screen snapshots per pane on change (coalesced, latest wins), no diffs.
 - No scrollback view, selection, clipboard, mouse, or HiDPI scaling.
-- One font, no bold face, no ligatures or fallback fonts.
+- Fonts come from fontconfig: the `monospace` font with its bold and
+  italic faces, and fontconfig's fallback order for missing glyphs. Styles
+  the family lacks are synthesized, as are all styles with `OWLTERM_FONT`.
+  No ligatures, and box-drawing characters come from the font, so lines
+  may not join between cells.
 - `OWLTERM_DEBUG_KEYS=1` logs key events; `owlterm ui --screenshot F.ppm`
   writes the first complete frame.
