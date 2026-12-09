@@ -1,4 +1,5 @@
-//! Wayland clipboard: reading the selection for Ctrl+Shift+V.
+//! Wayland clipboard: reading the selection for Ctrl+Shift+V, offering
+//! text programs copy with OSC 52.
 
 use std::io::Read;
 
@@ -24,6 +25,17 @@ const TEXT_MIMES: [&str; 3] = ["text/plain;charset=utf-8", "UTF8_STRING", "text/
 const MAX_PASTE: usize = 8 << 20;
 
 impl App {
+    /// Offers `text` as the clipboard. Compositors only accept this from
+    /// the focused window, with the serial of a recent input event.
+    pub(super) fn copy(&mut self, text: String) {
+        let (Some(manager), Some(device)) = (&self.data_manager, &self.data_device) else {
+            return;
+        };
+        let source = manager.create_copy_paste_source(&self.qh, TEXT_MIMES);
+        source.set_selection(device, self.serial);
+        self.offered = Some((source, text));
+    }
+
     /// Reads the clipboard and sends it to the focused pane. The read runs
     /// on the event loop, so pasting our own selection cannot deadlock.
     pub(super) fn paste(&mut self) {
@@ -131,12 +143,34 @@ impl DataSourceHandler for App {
         &mut self,
         _: &Connection,
         _: &QueueHandle<Self>,
-        _: &WlDataSource,
+        source: &WlDataSource,
         _: String,
-        _: WritePipe,
+        mut pipe: WritePipe,
     ) {
+        let Some((offered, text)) = &self.offered else {
+            return;
+        };
+        if offered.inner() != source {
+            return;
+        }
+        // A thread, so a large copy into a slow reader (or owlterm's own
+        // paste, which reads on this event loop) cannot block the UI.
+        let bytes = text.clone().into_bytes();
+        std::thread::spawn(move || {
+            use std::io::Write;
+            let _ = pipe.write_all(&bytes);
+        });
     }
-    fn cancelled(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataSource) {}
+    fn cancelled(&mut self, _: &Connection, _: &QueueHandle<Self>, source: &WlDataSource) {
+        // Another client took over the clipboard.
+        if self
+            .offered
+            .as_ref()
+            .is_some_and(|(s, _)| s.inner() == source)
+        {
+            self.offered = None;
+        }
+    }
     fn dnd_dropped(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataSource) {}
     fn dnd_finished(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataSource) {}
     fn action(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataSource, _: DndAction) {}

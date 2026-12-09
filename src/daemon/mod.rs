@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use tokio::net::UnixListener;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{broadcast, mpsc, watch};
 
 use crate::proto::{self, ClientMsg, Layout, PaneId, PaneInfo, ServerMsg};
 use crate::transport::{self, BoxRead, BoxWrite, Paths};
@@ -51,6 +51,8 @@ pub struct Server {
     changed: Arc<watch::Sender<u64>>,
     exited: mpsc::UnboundedSender<PaneId>,
     shutdown: watch::Sender<bool>,
+    /// OSC 52 copies from any pane, for attached windows.
+    clipboard: broadcast::Sender<String>,
     shell: String,
     cwd: Option<std::path::PathBuf>,
     standalone: bool,
@@ -95,6 +97,7 @@ impl Server {
             cwd: self.cwd.as_deref(),
             cols,
             rows,
+            clipboard: &self.clipboard,
         };
         let pane = Pane::spawn(id, opts, self.changed.clone(), self.exited.clone())?;
         inner.panes.insert(id, pane);
@@ -288,6 +291,7 @@ pub async fn run(opts: DaemonOpts) -> Result<()> {
             command: (!opts.command.is_empty()).then_some(opts.command),
         }),
         changed: Arc::new(watch::channel(0).0),
+        clipboard: broadcast::channel(8).0,
         exited: exited_tx,
         shutdown: shutdown_tx,
         shell: opts.shell,
@@ -484,6 +488,7 @@ async fn writer(
     mut rx: mpsc::UnboundedReceiver<Out>,
 ) -> Result<()> {
     let mut changed = srv.changed.subscribe();
+    let mut clipboard = srv.clipboard.subscribe();
     let mut attached = false;
     let mut sent_layout: Option<Layout> = None;
     let mut sent_gen: HashMap<PaneId, u64> = HashMap::new();
@@ -494,6 +499,15 @@ async fn writer(
                 Some(Out::Attach) => attached = true,
                 None => return Ok(()),
             },
+            copy = clipboard.recv(), if attached => {
+                match copy {
+                    Ok(text) => proto::write_msg(&mut wr, &ServerMsg::Clipboard(text)).await?,
+                    // Older copies were overwritten anyway.
+                    Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(broadcast::error::RecvError::Closed) => return Ok(()),
+                }
+                continue;
+            }
             res = changed.changed(), if attached => {
                 res?;
                 // Coalesce bursts of output into one frame.

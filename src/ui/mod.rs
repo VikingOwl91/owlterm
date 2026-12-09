@@ -16,6 +16,7 @@ use anyhow::{Context, Result};
 use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState, FrameCallbackData};
 use smithay_client_toolkit::data_device_manager::DataDeviceManagerState;
 use smithay_client_toolkit::data_device_manager::data_device::DataDevice;
+use smithay_client_toolkit::data_device_manager::data_source::CopyPasteSource;
 use smithay_client_toolkit::output::{OutputHandler, OutputState};
 use smithay_client_toolkit::reexports::calloop::{EventLoop, LoopHandle, channel};
 use smithay_client_toolkit::reexports::calloop_wayland_source::WaylandSource;
@@ -144,6 +145,8 @@ pub fn run(paths: Paths, args: UiArgs) -> Result<()> {
         released_keyboards: Vec::new(),
         data_manager: DataDeviceManagerState::bind(&globals, &qh).ok(),
         data_device: None,
+        offered: None,
+        serial: 0,
         mods: Modifiers::default(),
         glyphs,
         width: 800,
@@ -224,6 +227,10 @@ struct App {
     /// Clipboard access; None if the compositor lacks wl_data_device_manager.
     data_manager: Option<DataDeviceManagerState>,
     data_device: Option<DataDevice>,
+    /// What owlterm currently offers as the clipboard.
+    offered: Option<(CopyPasteSource, String)>,
+    /// Serial of the latest keyboard event: setting the selection needs one.
+    serial: u32,
     mods: Modifiers,
     glyphs: Glyphs,
     width: u32,
@@ -268,6 +275,7 @@ impl App {
                 self.screens.insert(screen.pane, screen);
             }
             ServerMsg::Error(e) => eprintln!("owlterm: daemon: {e}"),
+            ServerMsg::Clipboard(text) => return self.copy(text),
             _ => return,
         }
         self.update_title();
@@ -566,10 +574,11 @@ impl KeyboardHandler for App {
         _: &QueueHandle<Self>,
         _: &wl_keyboard::WlKeyboard,
         _: &wl_surface::WlSurface,
-        _: u32,
+        serial: u32,
         _: &[u32],
         _: &[Keysym],
     ) {
+        self.serial = serial;
     }
     fn leave(
         &mut self,
@@ -585,9 +594,10 @@ impl KeyboardHandler for App {
         _: &Connection,
         _: &QueueHandle<Self>,
         _: &wl_keyboard::WlKeyboard,
-        _: u32,
+        serial: u32,
         event: KeyEvent,
     ) {
+        self.serial = serial;
         self.on_key(event);
     }
     fn repeat_key(

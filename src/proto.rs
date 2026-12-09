@@ -6,7 +6,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub type PaneId = u32;
 
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 const MAX_FRAME: usize = 16 << 20;
 
 /// How a pane is split. `Horizontal` puts the new pane to the right,
@@ -99,13 +99,20 @@ pub enum ClientMsg {
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub enum ServerMsg {
-    Welcome { version: u32 },
+    Welcome {
+        version: u32,
+    },
     Error(String),
     Layout(Layout),
     Screen(Screen),
     Panes(Vec<PaneInfo>),
-    Text { pane: PaneId, text: String },
+    Text {
+        pane: PaneId,
+        text: String,
+    },
     Pong,
+    /// Text a program copied (OSC 52), for the window's clipboard.
+    Clipboard(String),
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]

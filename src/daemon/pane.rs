@@ -12,11 +12,11 @@ use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::index::{Column, Line};
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::color::Colors;
-use alacritty_terminal::term::{Config, Term, TermMode};
+use alacritty_terminal::term::{ClipboardType, Config, Term, TermMode};
 use alacritty_terminal::vte::ansi::{Color, NamedColor, Processor, Rgb};
 use anyhow::{Context, Result};
 use tokio::io::unix::AsyncFd;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{broadcast, mpsc, watch};
 
 use super::xtversion;
 use crate::proto::{self, PaneId, Screen};
@@ -55,6 +55,7 @@ enum Reply {
 struct Listener {
     replies: Arc<Mutex<Vec<Reply>>>,
     title: Arc<Mutex<String>>,
+    clipboard: broadcast::Sender<String>,
 }
 
 impl EventListener for Listener {
@@ -66,6 +67,11 @@ impl EventListener for Listener {
                 .lock()
                 .unwrap()
                 .push(Reply::Color(index, format)),
+            // OSC 52 writes. The engine refuses reads (its default policy);
+            // the primary selection is left alone.
+            Event::ClipboardStore(ClipboardType::Clipboard, text) if text.len() <= MAX_COPY => {
+                let _ = self.clipboard.send(text);
+            }
             Event::Title(title) => *self.title.lock().unwrap() = title,
             Event::ResetTitle => self.title.lock().unwrap().clear(),
             _ => {}
@@ -92,12 +98,17 @@ pub struct Pane {
 /// grid re-wraps underneath them, which leaves stale prompt fragments.
 const RESIZE_SETTLE: std::time::Duration = std::time::Duration::from_millis(25);
 
+/// OSC 52 copies larger than this are dropped.
+const MAX_COPY: usize = 1 << 20;
+
 pub struct SpawnOpts<'a> {
     /// Program and arguments, never empty.
     pub argv: &'a [String],
     pub cwd: Option<&'a std::path::Path>,
     pub cols: u16,
     pub rows: u16,
+    /// Where OSC 52 copies go.
+    pub clipboard: &'a broadcast::Sender<String>,
 }
 
 impl Pane {
@@ -149,6 +160,7 @@ impl Pane {
         let listener = Listener {
             replies: replies.clone(),
             title: title.clone(),
+            clipboard: opts.clipboard.clone(),
         };
         let term = Term::new(
             Config::default(),

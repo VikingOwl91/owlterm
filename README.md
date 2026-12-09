@@ -87,6 +87,10 @@ Panes get `TERM=xterm-256color`, `COLORTERM=truecolor`,
 `TERM_PROGRAM=owlterm` and `TERM_PROGRAM_VERSION`, and the daemon answers
 XTVERSION (`CSI > q`) with `owlterm <version>`.
 
+Programs can copy to the clipboard with OSC 52 (also over SSH); reading it
+that way is refused. Wayland only lets the focused window set the
+clipboard, so a copy made while owlterm is unfocused is lost.
+
 owlterm reflows wrapped lines on resize. fish does not know that yet and
 redraws its prompt as well, which leaves prompt fragments behind while a
 window is resized slowly. Tell it in `config.fish`:
