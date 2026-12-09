@@ -22,6 +22,12 @@ cargo build --release                        # daemon + ctl + Wayland UI
 cargo build --release --no-default-features  # headless: no UI, no libxkbcommon
 ```
 
+`.cargo/config.toml` builds aws-lc without CPU jitter entropy, so it seeds
+from `getrandom(2)` instead of spending ~30 ms per process on it. Cargo
+only reads that file for builds started inside this repository; elsewhere
+(`cargo install --git`, other workspaces) set
+`AWS_LC_SYS_NO_JITTER_ENTROPY=1` yourself.
+
 ## Use
 
 ```sh
