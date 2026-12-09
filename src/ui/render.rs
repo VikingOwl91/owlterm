@@ -42,8 +42,43 @@ impl Face {
     }
 }
 
+/// Where a face lives on disk: file and face index within a collection.
+#[derive(Clone, PartialEq, Eq)]
+struct FontFile {
+    path: PathBuf,
+    index: usize,
+}
+
+/// A font fontconfig suggests for characters the primary font lacks. Its
+/// file is only read once a character in its coverage shows up.
+struct Fallback {
+    file: FontFile,
+    /// Inclusive code point ranges, sorted, from fontconfig's charset.
+    coverage: Vec<(u32, u32)>,
+    face: Option<Result<Face, ()>>,
+}
+
+impl Fallback {
+    fn covers(&self, ch: char) -> bool {
+        let c = ch as u32;
+        let i = self.coverage.partition_point(|&(_, hi)| hi < c);
+        self.coverage.get(i).is_some_and(|&(lo, _)| lo <= c)
+    }
+
+    fn face(&mut self) -> Option<&Face> {
+        let file = &self.file;
+        self.face
+            .get_or_insert_with(|| {
+                Face::load(&file.path, file.index).map_err(|e| eprintln!("owlterm: {e:#}"))
+            })
+            .as_ref()
+            .ok()
+    }
+}
+
 pub struct Glyphs {
     face: Face,
+    fallbacks: Vec<Fallback>,
     scaler: ScaleContext,
     size: f32,
     pub cell_w: u32,
@@ -54,8 +89,10 @@ pub struct Glyphs {
 
 impl Glyphs {
     pub fn load(size: f32) -> Result<Self> {
-        let path = font_path()?;
-        let face = Face::load(&path, 0)?;
+        let mut fallbacks = fontconfig_fallbacks();
+        let file = primary_font(&fallbacks)?;
+        fallbacks.retain(|f| f.file != file);
+        let face = Face::load(&file.path, file.index)?;
         let font = face.font();
         let m = font.metrics(&[]).scale(size);
         let advance = font
@@ -71,6 +108,7 @@ impl Glyphs {
         Ok(Self {
             ascent: m.ascent.round() as i32,
             face,
+            fallbacks,
             scaler: ScaleContext::new(),
             size,
             cell_w,
@@ -80,53 +118,107 @@ impl Glyphs {
     }
 
     fn glyph(&mut self, ch: char) -> Option<&Image> {
-        let Self {
-            face,
-            scaler,
-            size,
-            cache,
-            ..
-        } = self;
-        cache
-            .entry(ch)
-            .or_insert_with(|| {
-                let font = face.font();
-                let mut scaler = scaler.builder(font).size(*size).build();
-                Render::new(&[
-                    Source::ColorOutline(0),
-                    Source::ColorBitmap(StrikeWith::BestFit),
-                    Source::Outline,
-                ])
-                .render(&mut scaler, font.charmap().map(ch))
-            })
-            .as_ref()
+        if !self.cache.contains_key(&ch) {
+            let image = self.render(ch);
+            self.cache.insert(ch, image);
+        }
+        self.cache.get(&ch).and_then(Option::as_ref)
+    }
+
+    /// Renders `ch` from the primary font, else from the first fallback
+    /// that has it, else the primary font's missing-glyph box.
+    fn render(&mut self, ch: char) -> Option<Image> {
+        let mut face = &self.face;
+        let mut id = face.font().charmap().map(ch);
+        if id == 0 {
+            for fallback in &mut self.fallbacks {
+                if !fallback.covers(ch) {
+                    continue;
+                }
+                if let Some(f) = fallback.face()
+                    && let found = f.font().charmap().map(ch)
+                    && found != 0
+                {
+                    (face, id) = (f, found);
+                    break;
+                }
+            }
+        }
+        let font = face.font();
+        let mut scaler = self.scaler.builder(font).size(self.size).build();
+        Render::new(&[
+            Source::ColorOutline(0),
+            Source::ColorBitmap(StrikeWith::BestFit),
+            Source::Outline,
+        ])
+        .render(&mut scaler, id)
     }
 }
 
-/// The system monospace font via fontconfig, with a couple of fallbacks.
-fn font_path() -> Result<PathBuf> {
+/// `OWLTERM_FONT`, else fontconfig's monospace font, else a couple of
+/// well-known paths.
+fn primary_font(fontconfig: &[Fallback]) -> Result<FontFile> {
     if let Ok(path) = std::env::var("OWLTERM_FONT") {
-        return Ok(path.into());
+        return Ok(FontFile {
+            path: path.into(),
+            index: 0,
+        });
     }
-    if let Ok(out) = std::process::Command::new("fc-match")
-        .args(["-f", "%{file}", "monospace"])
-        .output()
-        && out.status.success()
-    {
-        let path = PathBuf::from(String::from_utf8_lossy(&out.stdout).into_owned());
-        if path.is_file() {
-            return Ok(path);
-        }
+    if let Some(best) = fontconfig.first() {
+        return Ok(best.file.clone());
     }
     for p in [
         "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
     ] {
         if std::path::Path::new(p).is_file() {
-            return Ok(p.into());
+            return Ok(FontFile {
+                path: p.into(),
+                index: 0,
+            });
         }
     }
     bail!("no monospace font found; set OWLTERM_FONT to a .ttf/.otf file")
+}
+
+/// fontconfig's fonts for `monospace`, best match first, each with the
+/// characters it covers. One fc-match call; empty if fontconfig is missing.
+fn fontconfig_fallbacks() -> Vec<Fallback> {
+    let Ok(out) = std::process::Command::new("fc-match")
+        .args(["-s", "-f", "%{file}\t%{index}\t%{charset}\n", "monospace"])
+        .output()
+    else {
+        return Vec::new();
+    };
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split('\t');
+            let path = PathBuf::from(fields.next()?);
+            let index = fields.next()?.parse().ok()?;
+            let coverage = parse_charset(fields.next()?);
+            Some(Fallback {
+                file: FontFile { path, index },
+                coverage,
+                face: None,
+            })
+        })
+        .collect()
+}
+
+/// Parses fontconfig's charset format: hex code points and ranges, like
+/// `20-7e a0 a2-ac`.
+fn parse_charset(charset: &str) -> Vec<(u32, u32)> {
+    let hex = |s: &str| u32::from_str_radix(s, 16).ok();
+    let mut ranges: Vec<(u32, u32)> = charset
+        .split_whitespace()
+        .filter_map(|r| match r.split_once('-') {
+            Some((lo, hi)) => Some((hex(lo)?, hex(hi)?)),
+            None => hex(r).map(|c| (c, c)),
+        })
+        .collect();
+    ranges.sort_unstable();
+    ranges
 }
 
 pub struct Frame<'a> {
@@ -277,4 +369,27 @@ pub fn write_ppm(path: &std::path::Path, frame: &Frame) -> Result<()> {
         out.extend_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, p as u8]);
     }
     std::fs::write(path, out).with_context(|| format!("writing {}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn charset_coverage() {
+        let fallback = Fallback {
+            file: FontFile {
+                path: PathBuf::new(),
+                index: 0,
+            },
+            coverage: parse_charset("20-7e a0 2800-28ff 1f600-1f64f"),
+            face: None,
+        };
+        for ch in ['a', ' ', '~', '\u{a0}', '⠋', '😀'] {
+            assert!(fallback.covers(ch), "{ch:?}");
+        }
+        for ch in ['\u{1f}', '\u{7f}', '\u{a1}', '中', '\u{1f650}'] {
+            assert!(!fallback.covers(ch), "{ch:?}");
+        }
+    }
 }
