@@ -628,13 +628,7 @@ impl Canvas {
             frame.fill(band.x, band.y, band.w, band.h, BANNER_BG);
             let margin = glyphs.px(BANNER_MARGIN);
             let cells = (band.w.saturating_sub(2 * margin) / cw) as usize;
-            // The message gives way, so how to dismiss it stays readable.
-            let hint = BANNER_HINT.chars().count();
-            let text = if cells >= hint + 12 {
-                format!("{}{BANNER_HINT}", fit(text, cells - hint))
-            } else {
-                fit(text, cells)
-            };
+            let text = banner_line(text, cells);
             draw_line(&mut frame, glyphs, margin, margin, &text, BANNER_FG);
             damage.push(band);
         }
@@ -755,6 +749,25 @@ fn dividers(
 /// Space around the banner's line, in logical pixels.
 const BANNER_MARGIN: u32 = 3;
 const BANNER_HINT: &str = " · click or Ctrl+Shift+Esc to dismiss";
+const BANNER_HINT_SHORT: &str = " · Ctrl+Shift+Esc";
+/// Cells a cut message keeps before the hint goes: enough for a config
+/// error's line number.
+const BANNER_MESSAGE_MIN: usize = 30;
+
+/// The banner's text in `cells`: the message, and how to dismiss it as far
+/// as that leaves the message readable.
+fn banner_line(message: &str, cells: usize) -> String {
+    let len = message.chars().count();
+    let full = BANNER_HINT.chars().count();
+    let short = BANNER_HINT_SHORT.chars().count();
+    if len + full <= cells {
+        format!("{message}{BANNER_HINT}")
+    } else if cells >= BANNER_MESSAGE_MIN + short {
+        format!("{}{BANNER_HINT_SHORT}", fit(message, cells - short))
+    } else {
+        fit(message, cells)
+    }
+}
 
 /// The banner's height in buffer pixels.
 pub fn banner_height(glyphs: &Glyphs) -> u32 {
@@ -1595,6 +1608,22 @@ mod tests {
         assert_eq!(fit("short", 10), "short");
         assert_eq!(fit("0123456789", 10), "0123456789");
         assert_eq!(fit("0123456789ab", 10), "012345678…");
+    }
+
+    #[test]
+    fn the_message_comes_before_the_hint() {
+        let message =
+            "config.toml line 4: unknown field `famliy`, expected one of `family`, `size`";
+        let wide = banner_line(message, 200);
+        assert!(wide.starts_with(message) && wide.ends_with(BANNER_HINT));
+        // Too narrow for both: the short hint, and the line number stays.
+        let narrow = banner_line(message, 55);
+        assert_eq!(narrow.chars().count(), 55);
+        assert!(narrow.starts_with("config.toml line 4: unknown field"));
+        assert!(narrow.ends_with("… · Ctrl+Shift+Esc"), "{narrow}");
+        // Narrower still: the message alone.
+        assert_eq!(banner_line(message, 40), fit(message, 40));
+        assert_eq!(banner_line("short", 30), "short");
     }
 
     #[test]
