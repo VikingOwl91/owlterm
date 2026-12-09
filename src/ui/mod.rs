@@ -447,6 +447,7 @@ impl App {
                 self.screens
                     .retain(|id, _| layout.panes.iter().any(|r| r.id == *id));
                 self.layout = Some(layout);
+                self.update_hover();
             }
             ServerMsg::Screen(screen) => {
                 let pane = screen.pane;
@@ -460,9 +461,7 @@ impl App {
                     self.follow_drag();
                 }
                 // The text under the pointer may have changed.
-                if self.pointer.pane() == Some(pane) {
-                    self.update_hover();
-                }
+                self.update_hover();
             }
             ServerMsg::Error(e) => eprintln!("owlterm: daemon: {e}"),
             ServerMsg::Clipboard(text) => return self.copy(text),
@@ -977,6 +976,8 @@ impl App {
             });
         }
         self.grid = grid;
+        // Cells moved under the pointer: a banner, a font, a scale.
+        self.update_hover();
     }
 }
 
