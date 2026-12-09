@@ -146,7 +146,7 @@ async fn older_daemons(dir: &Path) -> Vec<String> {
         drop(stream);
         if epoch == 0 {
             notices.push(format!(
-                "an owlterm daemon from before protocol {} still runs (pid {pid}); its panes are not in this window",
+                "older daemon, pid {pid}, from before protocol {}: its panes are not in this window",
                 proto::MIN_PROTOCOL
             ));
             continue;
@@ -156,7 +156,7 @@ async fn older_daemons(dir: &Path) -> Vec<String> {
                 retire(&socket).await;
             }
             Ok((peer, status)) => notices.push(format!(
-                "an older owlterm daemon (protocol {}, pid {pid}) still runs {} pane{}; they are not in this window",
+                "older daemon, pid {pid}, protocol {}: {} pane{} not in this window",
                 peer.range(),
                 status.panes,
                 if status.panes == 1 { "" } else { "s" }

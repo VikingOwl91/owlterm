@@ -22,6 +22,7 @@ use smithay_client_toolkit::data_device_manager::DataDeviceManagerState;
 use smithay_client_toolkit::data_device_manager::data_device::DataDevice;
 use smithay_client_toolkit::data_device_manager::data_source::CopyPasteSource;
 use smithay_client_toolkit::output::{OutputHandler, OutputState};
+use smithay_client_toolkit::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay_client_toolkit::reexports::calloop::{EventLoop, LoopHandle, channel};
 use smithay_client_toolkit::reexports::calloop_wayland_source::WaylandSource;
 use smithay_client_toolkit::reexports::client::globals::registry_queue_init;
@@ -54,6 +55,19 @@ use crate::{UiArgs, client};
 use render::{Canvas, Glyphs};
 
 pub const APP_ID: &str = "dev.owlterm.Owlterm";
+
+/// Font size without --font-size or a config, in logical pixels.
+const FONT_SIZE: f32 = 16.0;
+/// How often to look whether the config file changed: a stat call.
+const CONFIG_POLL: Duration = Duration::from_secs(1);
+
+/// The window background from the config.
+fn window_bg(config: &config::Config) -> u32 {
+    config
+        .colors
+        .background
+        .map_or(render::WINDOW_BG, |config::Rgb(v)| v)
+}
 
 enum NetEvent {
     Msg(ServerMsg),
@@ -100,6 +114,11 @@ pub fn run(paths: Paths, args: UiArgs) -> Result<()> {
     for notice in &notices {
         eprintln!("owlterm: {notice}");
     }
+    // Told in the window too, as a launcher's stderr goes nowhere.
+    let notices: Vec<String> = notices
+        .into_iter()
+        .map(|n| n.replacen("older", "Older", 1))
+        .collect();
     let target = args.conn.target(&paths);
     let conn = rt.block_on(client::connect(&target))?;
 
@@ -145,9 +164,10 @@ pub fn run(paths: Paths, args: UiArgs) -> Result<()> {
     let scaling = scale::Scaling::new(&globals, &qh, window.wl_surface());
     window.commit();
 
-    let config = config::Config::load();
+    let loaded = config::Config::load();
+    let config = &loaded.config;
     // The flag, then the file.
-    let font_size = args.font_size.or(config.font.size).unwrap_or(16.0);
+    let font_size = args.font_size.or(config.font.size).unwrap_or(FONT_SIZE);
     let glyphs = Glyphs::load(font_size, config.font.family.as_deref())?;
     // The daemon's part: colours and history, before the first Attach.
     let _ = net_tx.send(ClientMsg::Config(config.term()));
@@ -173,11 +193,13 @@ pub fn run(paths: Paths, args: UiArgs) -> Result<()> {
         swallowed_keys: Vec::new(),
         glyphs,
         font_size,
+        font_flag: args.font_size,
+        font_family: config.font.family.clone(),
         padding: config.window.padding.unwrap_or(render::PADDING),
-        window_bg: config
-            .colors
-            .background
-            .map_or(render::WINDOW_BG, |config::Rgb(v)| v),
+        window_bg: window_bg(config),
+        config_stamp: loaded.stamp,
+        config_problems: loaded.problems,
+        notices,
         scaling,
         width: 800,
         height: 600,
@@ -198,6 +220,13 @@ pub fn run(paths: Paths, args: UiArgs) -> Result<()> {
         qh: qh.clone(),
         loop_handle: event_loop.handle(),
     };
+    event_loop
+        .handle()
+        .insert_source(Timer::from_duration(CONFIG_POLL), |_, _, app| {
+            app.check_config();
+            TimeoutAction::ToDuration(CONFIG_POLL)
+        })
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
 
     while !app.exit {
         event_loop.dispatch(Duration::from_millis(100), &mut app)?;
@@ -274,10 +303,19 @@ struct App {
     glyphs: Glyphs,
     /// Configured font size, in logical pixels.
     font_size: f32,
+    /// The size from --font-size, which beats the config file.
+    font_flag: Option<f32>,
+    font_family: Option<String>,
     /// Space around the grid, in logical pixels.
     padding: u32,
     /// Around and between the panes.
     window_bg: u32,
+    /// The config file as last read, to see when it changes.
+    config_stamp: Option<config::Stamp>,
+    /// Why the config file did not load, shown in the banner.
+    config_problems: Vec<String>,
+    /// Other things to tell, shown in the banner after those.
+    notices: Vec<String>,
     scaling: scale::Scaling,
     /// Window size in logical pixels; the buffer is this times the scale.
     width: u32,
@@ -369,12 +407,14 @@ impl App {
         let (width, height) = self.scaling.buffer_size(self.width, self.height);
         self.canvas.resize(width, height);
         let pad = self.pad();
+        let banner = self.banner();
         let damage = self.canvas.draw(
             &mut self.glyphs,
             pad,
             self.window_bg,
             self.layout.as_ref(),
             &self.screens,
+            banner.as_deref(),
         );
 
         let complete = self
@@ -444,6 +484,10 @@ impl App {
                 return;
             }
         } else if m.ctrl && m.shift {
+            if sym == Keysym::Escape && self.has_banner() {
+                self.swallow(event.raw_code);
+                return self.dismiss_banner();
+            }
             let lower = sym.key_char().map(|c| c.to_ascii_lowercase());
             let action = match (sym, lower) {
                 (Keysym::Return, _) | (_, Some('e')) => {
@@ -579,6 +623,93 @@ impl App {
         }
     }
 
+    /// The banner's line: why the config did not load, then notices.
+    fn banner(&self) -> Option<String> {
+        let mut messages = self.config_problems.iter().chain(&self.notices);
+        let first = messages.next()?;
+        let more = match messages.count() {
+            0 => String::new(),
+            n => format!(" (+{n} more)"),
+        };
+        Some(format!("{first}{more}"))
+    }
+
+    fn has_banner(&self) -> bool {
+        !self.config_problems.is_empty() || !self.notices.is_empty()
+    }
+
+    /// The banner's height in buffer pixels, 0 without one.
+    fn top(&self) -> u32 {
+        if self.has_banner() {
+            render::banner_height(&self.glyphs)
+        } else {
+            0
+        }
+    }
+
+    fn dismiss_banner(&mut self) {
+        if !self.config_problems.is_empty() {
+            self.config_problems.remove(0);
+        } else if !self.notices.is_empty() {
+            self.notices.remove(0);
+        }
+        if self.configured {
+            self.update_grid();
+        }
+        self.request_redraw();
+    }
+
+    /// Whether `pos`, in logical pixels, is on the banner.
+    fn on_banner(&self, pos: (f64, f64)) -> bool {
+        self.has_banner() && pos.1 * self.scaling.factor < f64::from(self.top())
+    }
+
+    /// Reads the config file again if it changed. One that does not load
+    /// leaves the settings as they are; one that does clears its banner.
+    fn check_config(&mut self) {
+        if config::stamp() == self.config_stamp {
+            return;
+        }
+        let loaded = config::Config::load();
+        self.config_stamp = loaded.stamp;
+        self.config_problems = loaded.problems;
+        if self.config_problems.is_empty() {
+            self.apply_config(&loaded.config);
+        }
+        if self.configured {
+            self.update_grid();
+        }
+        self.request_redraw();
+    }
+
+    fn apply_config(&mut self, config: &config::Config) {
+        let size = self.font_flag.or(config.font.size).unwrap_or(FONT_SIZE);
+        if size != self.font_size || config.font.family != self.font_family {
+            let glyphs = Glyphs::load(size, config.font.family.as_deref()).and_then(|mut g| {
+                g.set_scale(size, self.scaling.factor as f32)?;
+                Ok(g)
+            });
+            match glyphs {
+                Ok(glyphs) => {
+                    self.glyphs = glyphs;
+                    self.font_size = size;
+                    self.font_family = config.font.family.clone();
+                }
+                Err(e) => {
+                    eprintln!("owlterm: font: {e:#}");
+                    self.config_problems.push(format!("font: {e:#}"));
+                }
+            }
+        }
+        self.padding = config.window.padding.unwrap_or(render::PADDING);
+        self.window_bg = window_bg(config);
+        self.send(ClientMsg::Config(config.term()));
+        self.canvas.invalidate();
+        if self.configured {
+            self.update_grid();
+        }
+    }
+
     /// The padding in buffer pixels.
     fn pad(&self) -> u32 {
         (f64::from(self.padding) * self.scaling.factor).round() as u32
@@ -587,7 +718,7 @@ impl App {
     /// Tells the daemon the grid size for the current window and scale.
     fn update_grid(&mut self) {
         let (width, height) = self.scaling.buffer_size(self.width, self.height);
-        let grid = render::grid_size(&self.glyphs, self.pad(), width, height);
+        let grid = render::grid_size(&self.glyphs, self.pad(), self.top(), width, height);
         if !self.attached {
             self.send(ClientMsg::Attach {
                 cols: grid.0,

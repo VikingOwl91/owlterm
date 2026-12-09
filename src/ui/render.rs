@@ -19,6 +19,9 @@ pub const PADDING: u32 = 4;
 /// Around and between the panes, unless a background is configured.
 pub const WINDOW_BG: u32 = 0x101010;
 const ACCENT: u32 = 0x5f87d7;
+/// The banner: black on amber, 12.6:1.
+const BANNER_FG: u32 = 0x000000;
+const BANNER_BG: u32 = 0xf4bf75;
 const INACTIVE_BORDER: u32 = 0x303030;
 
 /// A font face with its file contents. swash parses lazily, so loading is
@@ -413,6 +416,7 @@ struct Drawn {
     pad: u32,
     window_bg: u32,
     cell: (u32, u32),
+    banner: Option<String>,
 }
 
 /// The window's pixels (0xRRGGBB) and what they show.
@@ -450,6 +454,7 @@ impl Canvas {
         window_bg: u32,
         layout: Option<&Layout>,
         screens: &HashMap<PaneId, Screen>,
+        banner: Option<&str>,
     ) -> Vec<Rect> {
         let cell = (glyphs.cell_w, glyphs.cell_h);
         let Some(layout) = layout else {
@@ -458,13 +463,20 @@ impl Canvas {
             return vec![self.full()];
         };
         let previous = self.drawn.take().filter(|d| {
-            d.layout == *layout && d.pad == pad && d.window_bg == window_bg && d.cell == cell
+            d.layout == *layout
+                && d.pad == pad
+                && d.window_bg == window_bg
+                && d.cell == cell
+                && d.banner.as_deref() == banner
         });
         let mut damage = Vec::new();
-        if previous.is_none() {
+        let everything = previous.is_none();
+        if everything {
             self.px.fill(window_bg);
             damage.push(self.full());
         }
+        // The banner has its own line: the panes start below it.
+        let top = banner.map_or(0, |_| banner_height(glyphs));
         let mut frame = Frame {
             px: &mut self.px,
             width: self.width,
@@ -480,7 +492,7 @@ impl Canvas {
         let (border, line) = (glyphs.px(2), glyphs.px(1));
         for rect in &layout.panes {
             let focused = layout.focused == Some(rect.id);
-            let (x0, y0) = (pad + rect.x as u32 * cw, pad + rect.y as u32 * ch);
+            let (x0, y0) = (pad + rect.x as u32 * cw, top + pad + rect.y as u32 * ch);
             let (w, h) = (rect.cols as u32 * cw, rect.rows as u32 * ch);
             if previous.is_none() && layout.panes.len() > 1 {
                 let color = if focused { ACCENT } else { INACTIVE_BORDER };
@@ -527,13 +539,36 @@ impl Canvas {
                 damage.push(band);
             }
         }
+        // Only a full redraw reaches it: pane rows end below it.
+        if let Some(text) = banner
+            && everything
+        {
+            let band = banner_rect(glyphs, self.width);
+            frame.clip = band;
+            frame.fill(band.x, band.y, band.w, band.h, BANNER_BG);
+            let margin = glyphs.px(BANNER_MARGIN);
+            let cells = (band.w.saturating_sub(2 * margin) / cw) as usize;
+            // The message gives way, so how to dismiss it stays readable.
+            let hint = BANNER_HINT.chars().count();
+            let text = if cells >= hint + 12 {
+                format!("{}{BANNER_HINT}", fit(text, cells - hint))
+            } else {
+                fit(text, cells)
+            };
+            draw_line(&mut frame, glyphs, margin, margin, &text, BANNER_FG);
+            damage.push(band);
+        }
         self.drawn = Some(Drawn {
             layout: layout.clone(),
             screens: screens.clone(),
             pad,
             window_bg,
             cell,
+            banner: banner.map(str::to_owned),
         });
+        if everything {
+            damage.truncate(1);
+        }
         damage
     }
 
@@ -543,6 +578,47 @@ impl Canvas {
             y: 0,
             w: self.width,
             h: self.height,
+        }
+    }
+}
+
+/// Space around the banner's line, in logical pixels.
+const BANNER_MARGIN: u32 = 3;
+const BANNER_HINT: &str = " · click or Ctrl+Shift+Esc to dismiss";
+
+/// The banner's height in buffer pixels.
+pub fn banner_height(glyphs: &Glyphs) -> u32 {
+    glyphs.cell_h + 2 * glyphs.px(BANNER_MARGIN)
+}
+
+/// Where the banner goes: a line across the top of the window.
+fn banner_rect(glyphs: &Glyphs, width: u32) -> Rect {
+    Rect {
+        x: 0,
+        y: 0,
+        w: width,
+        h: banner_height(glyphs),
+    }
+}
+
+/// `text` cut to `cells` characters, with an ellipsis if it was longer.
+fn fit(text: &str, cells: usize) -> String {
+    if text.chars().count() <= cells {
+        return text.to_owned();
+    }
+    let mut cut: String = text.chars().take(cells.saturating_sub(1)).collect();
+    cut.push('…');
+    cut
+}
+
+/// One line of text, its top left at `x, y`, on what is already there.
+fn draw_line(frame: &mut Frame, glyphs: &mut Glyphs, x: u32, y: u32, text: &str, fg: u32) {
+    let (ascent, cw) = (glyphs.ascent, glyphs.cell_w);
+    for (i, ch) in text.chars().enumerate() {
+        if let Some(image) = glyphs.glyph(ch, 0) {
+            let gx = (x + i as u32 * cw) as i32 + image.placement.left;
+            let gy = y as i32 + ascent - image.placement.top;
+            frame.image(gx, gy, image, fg);
         }
     }
 }
@@ -727,9 +803,9 @@ impl Frame<'_> {
 
 /// Grid size in cells that fits a buffer of `width x height` pixels with
 /// `pad` pixels around it.
-pub fn grid_size(glyphs: &Glyphs, pad: u32, width: u32, height: u32) -> (u16, u16) {
+pub fn grid_size(glyphs: &Glyphs, pad: u32, top: u32, width: u32, height: u32) -> (u16, u16) {
     let cols = width.saturating_sub(2 * pad) / glyphs.cell_w;
-    let rows = height.saturating_sub(2 * pad) / glyphs.cell_h;
+    let rows = height.saturating_sub(2 * pad + top) / glyphs.cell_h;
     (cols.max(2) as u16, rows.max(2) as u16)
 }
 
@@ -817,11 +893,11 @@ mod tests {
         let (w, h) = (400, 120);
         let mut partial = Canvas::default();
         partial.resize(w, h);
-        partial.draw(&mut glyphs, 4, WINDOW_BG, Some(&layout), &before);
-        let damage = partial.draw(&mut glyphs, 4, WINDOW_BG, Some(&layout), &after);
+        partial.draw(&mut glyphs, 4, WINDOW_BG, Some(&layout), &before, None);
+        let damage = partial.draw(&mut glyphs, 4, WINDOW_BG, Some(&layout), &after, None);
         let mut full = Canvas::default();
         full.resize(w, h);
-        full.draw(&mut glyphs, 4, WINDOW_BG, Some(&layout), &after);
+        full.draw(&mut glyphs, 4, WINDOW_BG, Some(&layout), &after, None);
         assert!(partial.px == full.px, "partial redraw differs");
         // Rows 0-3 of pane 1 only: 1 and 3 changed, 0 and 2 are next to them.
         assert_eq!(damage.len(), 4);
@@ -829,9 +905,26 @@ mod tests {
         // Nothing changed: nothing drawn.
         assert!(
             partial
-                .draw(&mut glyphs, 4, WINDOW_BG, Some(&layout), &after)
+                .draw(&mut glyphs, 4, WINDOW_BG, Some(&layout), &after, None)
                 .is_empty()
         );
+        // A banner covers the top and leaves nothing behind once dismissed.
+        let banner = Some("config.toml line 3: unknown field `famliy`");
+        partial.draw(&mut glyphs, 4, WINDOW_BG, Some(&layout), &after, banner);
+        let band = banner_rect(&glyphs, w);
+        let top = (band.h - 1) as usize * w as usize;
+        assert!(partial.px[..w as usize].iter().all(|&p| p == BANNER_BG));
+        assert!(partial.px[top..top + w as usize].contains(&BANNER_BG));
+        assert!(partial.px[..top].iter().any(|&p| p != BANNER_BG));
+        partial.draw(&mut glyphs, 4, WINDOW_BG, Some(&layout), &after, None);
+        assert!(partial.px == full.px, "the dismissed banner left a trace");
+    }
+
+    #[test]
+    fn long_banners_are_cut_with_an_ellipsis() {
+        assert_eq!(fit("short", 10), "short");
+        assert_eq!(fit("0123456789", 10), "0123456789");
+        assert_eq!(fit("0123456789ab", 10), "012345678…");
     }
 
     #[test]

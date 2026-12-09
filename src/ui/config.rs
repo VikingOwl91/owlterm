@@ -117,45 +117,64 @@ impl TryFrom<String> for Rgb {
 }
 
 impl Config {
-    /// The config file, or the defaults if there is none or it does not
-    /// load, with what is wrong printed.
-    pub fn load() -> Config {
+    /// Reads the config file. A file that does not load gives the defaults;
+    /// why goes to stderr in full and into `problems` in a line.
+    pub fn load() -> Loaded {
+        let mut loaded = Loaded {
+            config: Config::default(),
+            problems: Vec::new(),
+            stamp: stamp(),
+        };
         let Some(path) = path() else {
-            return Config::default();
+            return loaded;
         };
         let text = match std::fs::read_to_string(&path) {
             Ok(text) => text,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Config::default(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return loaded,
             Err(e) => {
                 eprintln!("owlterm: {}: {e}", path.display());
-                return Config::default();
+                loaded.problems.push(format!("config.toml: {e}"));
+                return loaded;
             }
         };
         match Config::parse(&text) {
             Ok((config, warnings)) => {
-                for warning in warnings {
+                for warning in &warnings {
                     eprintln!("owlterm: {}: {warning}", path.display());
                 }
-                config
+                loaded.config = config;
             }
-            Err(e) => {
-                eprintln!("owlterm: {}: {e}", path.display());
+            Err(problem) => {
+                eprintln!("owlterm: {}: {}", path.display(), problem.full);
                 eprintln!("owlterm: using the default settings");
-                Config::default()
+                loaded.problems.push(problem.line);
             }
         }
+        loaded
     }
 
     /// Parses and checks a config, with warnings for settings that are
     /// accepted but do nothing yet.
-    pub fn parse(text: &str) -> Result<(Config, Vec<String>), String> {
-        let config: Config =
-            toml::from_str(text).map_err(|e| e.to_string().trim_end().to_owned())?;
+    pub fn parse(text: &str) -> Result<(Config, Vec<String>), Problem> {
+        let config: Config = toml::from_str(text).map_err(|e| {
+            let at = e
+                .span()
+                .map(|span| text[..span.start].matches('\n').count() + 1)
+                .map_or_else(String::new, |line| format!(" line {line}"));
+            Problem {
+                line: format!("config.toml{at}: {}", e.message().trim_end()),
+                full: e.to_string().trim_end().to_owned(),
+            }
+        })?;
         let check = |ok: bool, key: &str, range: &str| {
             if ok {
                 Ok(())
             } else {
-                Err(format!("{key} must be {range}"))
+                let message = format!("{key} must be {range}");
+                Err(Problem {
+                    line: format!("config.toml: {message}"),
+                    full: message,
+                })
             }
         };
         if let Some(size) = config.font.size {
@@ -197,6 +216,33 @@ impl Config {
     }
 }
 
+/// What reading the config file gave.
+pub struct Loaded {
+    pub config: Config,
+    /// Why the file did not load, in a line: empty if it did or there
+    /// is none. Warnings go to stderr only.
+    pub problems: Vec<String>,
+    /// The file's stamp when it was read.
+    pub stamp: Option<Stamp>,
+}
+
+/// Why a config was rejected: in a line, and as the parser put it.
+#[derive(Debug)]
+pub struct Problem {
+    pub line: String,
+    pub full: String,
+}
+
+/// When the file last changed, and its size: a change of either means
+/// it needs reading again.
+pub type Stamp = (std::time::SystemTime, u64);
+
+/// The config file's stamp, None while there is none.
+pub fn stamp() -> Option<Stamp> {
+    let meta = std::fs::metadata(path()?).ok()?;
+    Some((meta.modified().ok()?, meta.len()))
+}
+
 fn path() -> Option<PathBuf> {
     let base = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
@@ -231,13 +277,28 @@ mod tests {
     #[test]
     fn errors_name_the_key() {
         let err = Config::parse("[font]\nsize = 14\nfamliy = \"x\"\n").unwrap_err();
-        assert!(err.contains("famliy") && err.contains("line 3"), "{err}");
+        assert!(
+            err.full.contains("famliy") && err.full.contains("line 3"),
+            "{err:?}"
+        );
+        assert!(
+            err.line
+                .starts_with("config.toml line 3: unknown field `famliy`"),
+            "{err:?}"
+        );
+        assert!(!err.line.contains('\n'), "{err:?}");
         let err = Config::parse("[colors]\nforeground = \"red\"\n").unwrap_err();
-        assert!(err.contains("#rrggbb") && err.contains("line 2"), "{err}");
+        assert!(
+            err.line.contains("#rrggbb") && err.line.contains("line 2"),
+            "{err:?}"
+        );
         let err = Config::parse("[font]\nsize = \"big\"\n").unwrap_err();
-        assert!(err.contains("size"), "{err}");
+        assert!(err.full.contains("size"), "{err:?}");
         let err = Config::parse("[scrollback]\nlines = 1000000\n").unwrap_err();
-        assert!(err.contains("scrollback.lines"), "{err}");
+        assert_eq!(
+            err.line,
+            "config.toml: scrollback.lines must be 0 to 100000"
+        );
     }
 
     #[test]
@@ -247,6 +308,6 @@ mod tests {
         assert_eq!(warnings.len(), 2);
         assert!(warnings[0].starts_with("window.opacity"));
         let err = Config::parse("[cursor]\nstyle = \"bar\"\n").unwrap_err();
-        assert!(err.contains("bar"), "{err}");
+        assert!(err.line.contains("bar"), "{err:?}");
     }
 }

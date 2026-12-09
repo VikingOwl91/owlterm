@@ -189,7 +189,15 @@ defaults. What works:
 `window.opacity`, `cursor.style` and `cursor.blink` are accepted but do
 nothing yet; setting one prints a warning. An unknown key or a wrong type
 prints the error with its line, a value out of range names the key; either
-way the window opens with the defaults. Messages go to stderr only. Keybindings are not configurable.
+way the window opens with the defaults and shows the error in a line
+across its top, with the full message on stderr. A click on that line or
+Ctrl+Shift+Esc dismisses it. Notices about older daemons show there too.
+Keybindings are not configurable.
+
+Windows look at the file once a second and apply it when it changes:
+font, padding and colours at once, `scrollback.lines` as described below.
+A file that no longer loads keeps the settings in use and shows why; a
+fixed one clears that line.
 
 Colours and history live in the daemon: each window sends its file's
 settings when it attaches, so a remote daemon follows the local file.
@@ -205,7 +213,8 @@ Programs asking for the colours (OSC 4, 10, 11) get the configured ones.
   history length from the last one that sets `scrollback.lines`; a window
   without them changes nothing. Running panes only ever get more history,
   a smaller value applies to new panes. Padding and font are per window.
-  The file is read at start, there is no reload.
+  Removing a colour from the file keeps the daemon's current one until it
+  restarts.
 - New output moving a focused search match drops the focus (the other
   matches stay highlighted).
 - No primary selection (middle-click paste).

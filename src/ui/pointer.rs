@@ -52,7 +52,7 @@ impl App {
         let scale = self.scaling.factor;
         let pad = f64::from(self.pad());
         let gx = (x * scale - pad) / cw;
-        let gy = (y * scale - pad) / ch;
+        let gy = (y * scale - pad - f64::from(self.top())) / ch;
         let rect = match self.pointer.held {
             Some((_, pane)) => layout.panes.iter().find(|r| r.id == pane)?,
             None => layout.panes.iter().find(|r| {
@@ -206,7 +206,9 @@ impl PointerHandler for App {
                     serial,
                 } => {
                     self.serial = serial;
-                    if let Some(button) = mouse_button(button) {
+                    if self.on_banner(event.position) {
+                        self.dismiss_banner();
+                    } else if let Some(button) = mouse_button(button) {
                         self.pointer_pressed(time, button);
                     }
                 }
