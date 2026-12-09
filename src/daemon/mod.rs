@@ -253,10 +253,11 @@ impl Server {
         let mode = pane.mode();
         let modes = mouse::Modes::new(mode);
         // A button press decides who gets the events until its release:
-        // the program, or owlterm when it asks for none or Shift is held.
+        // the program, or owlterm when it asks for none, Shift is held or
+        // vi mode is on.
         let report = match held {
             Some(g) => g.report,
-            None => modes.reporting() && !input.mods.shift,
+            None => modes.reporting() && !input.mods.shift && !mode.contains(TermMode::VI),
         };
         if input.action == MouseAction::Press && !wheel {
             self.focus_pane(pane_id);
@@ -346,16 +347,6 @@ impl Server {
         let cleared = pane.clear_selection();
         if pane.scroll(Scroll::Bottom) || cleared {
             self.notify();
-        }
-    }
-
-    fn run(&self, pane: &Pane, action: bindings::Action) {
-        match action {
-            bindings::Action::Scroll(scroll) => {
-                if pane.scroll(scroll) {
-                    self.notify();
-                }
-            }
         }
     }
 
@@ -623,14 +614,20 @@ async fn handle(
                             return Ok(());
                         }
                     } else {
+                        let mode = pane.mode();
                         let mode = bindings::Mode {
-                            alt_screen: pane.mode().contains(TermMode::ALT_SCREEN),
+                            alt_screen: mode.contains(TermMode::ALT_SCREEN),
+                            vi: mode.contains(TermMode::VI),
                         };
                         if let Some(action) = bindings::action(&input, mode) {
                             if !consumed.contains(&input.key) {
                                 consumed.push(input.key);
                             }
-                            srv.run(&pane, action);
+                            let copied = pane.apply(action);
+                            srv.notify();
+                            if let Some(text) = copied {
+                                reply(ServerMsg::Clipboard(text))?;
+                            }
                             return Ok(());
                         }
                     }

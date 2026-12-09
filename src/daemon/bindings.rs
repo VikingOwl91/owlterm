@@ -1,6 +1,9 @@
-//! Keys owlterm keeps for itself instead of sending them to the program.
+//! Keys owlterm keeps for itself instead of sending them to the program:
+//! scrolling, and vi mode, which takes every key while it is on.
 
 use alacritty_terminal::grid::Scroll;
+use alacritty_terminal::selection::SelectionType;
+use alacritty_terminal::vi_mode::ViMotion;
 
 use crate::proto::{Key, KeyAction, KeyInput, NamedKey};
 
@@ -10,11 +13,35 @@ pub struct Mode {
     /// The program has the alternate screen (full-screen programs), whose
     /// keys owlterm leaves alone.
     pub alt_screen: bool,
+    pub vi: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
 pub enum Action {
+    /// Moves the view only.
     Scroll(Scroll),
+    /// Enters vi mode, or leaves it for the bottom of the history.
+    ToggleVi,
+    Motion(ViMotion),
+    /// Moves the view and the vi cursor with it.
+    Jump(Jump),
+    /// Starts a selection at the vi cursor, changes its kind, or ends it.
+    ToggleSelection(SelectionType),
+    /// Copies the selection and drops it.
+    Copy,
+    ClearSelection,
+    /// Taken, but does nothing (an unbound key in vi mode).
+    Ignore,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Jump {
+    PageUp,
+    PageDown,
+    HalfPageUp,
+    HalfPageDown,
+    Top,
+    Bottom,
 }
 
 /// The action bound to a key press, or `None` if it goes to the program.
@@ -23,6 +50,12 @@ pub fn action(input: &KeyInput, mode: Mode) -> Option<Action> {
         return None;
     }
     let m = input.mods;
+    if m.ctrl && m.shift && !m.alt && !m.logo && input.key == Key::Char(' ') {
+        return Some(Action::ToggleVi);
+    }
+    if mode.vi {
+        return Some(vi(input).unwrap_or(Action::Ignore));
+    }
     let Key::Named(key) = input.key else {
         return None;
     };
@@ -38,6 +71,77 @@ pub fn action(input: &KeyInput, mode: Mode) -> Option<Action> {
     None
 }
 
+/// Vi mode keys, after Alacritty's. Letters and symbols are matched by what
+/// they type, so they follow the layout; with Ctrl or Alt by the key.
+fn vi(input: &KeyInput) -> Option<Action> {
+    use Action as A;
+    use ViMotion::*;
+    let m = input.mods;
+    if m.ctrl || m.alt {
+        let Key::Char(c) = input.key else {
+            return None;
+        };
+        return match (c, m.ctrl) {
+            ('b', true) => Some(A::Jump(Jump::PageUp)),
+            ('f', true) => Some(A::Jump(Jump::PageDown)),
+            ('u', true) => Some(A::Jump(Jump::HalfPageUp)),
+            ('d', true) => Some(A::Jump(Jump::HalfPageDown)),
+            ('y', true) => Some(A::Scroll(Scroll::Delta(1))),
+            ('e', true) => Some(A::Scroll(Scroll::Delta(-1))),
+            ('v', true) => Some(A::ToggleSelection(SelectionType::Block)),
+            ('c', true) => Some(A::ToggleVi),
+            ('v', false) => Some(A::ToggleSelection(SelectionType::Semantic)),
+            _ => None,
+        };
+    }
+    let typed = input.text.chars().next().filter(|c| !c.is_control());
+    if let Some(c) = typed {
+        return Some(match c {
+            'h' => A::Motion(Left),
+            'j' => A::Motion(Down),
+            'k' => A::Motion(Up),
+            'l' => A::Motion(Right),
+            '0' => A::Motion(First),
+            '$' => A::Motion(Last),
+            '^' => A::Motion(FirstOccupied),
+            'H' => A::Motion(High),
+            'M' => A::Motion(Middle),
+            'L' => A::Motion(Low),
+            'b' => A::Motion(SemanticLeft),
+            'w' => A::Motion(SemanticRight),
+            'e' => A::Motion(SemanticRightEnd),
+            'B' => A::Motion(WordLeft),
+            'W' => A::Motion(WordRight),
+            'E' => A::Motion(WordRightEnd),
+            '%' => A::Motion(Bracket),
+            '{' => A::Motion(ParagraphUp),
+            '}' => A::Motion(ParagraphDown),
+            'g' => A::Jump(Jump::Top),
+            'G' => A::Jump(Jump::Bottom),
+            'v' => A::ToggleSelection(SelectionType::Simple),
+            'V' => A::ToggleSelection(SelectionType::Lines),
+            'y' => A::Copy,
+            'i' => A::ToggleVi,
+            _ => return None,
+        });
+    }
+    let Key::Named(key) = input.key else {
+        return None;
+    };
+    Some(match key {
+        NamedKey::Up => A::Motion(Up),
+        NamedKey::Down => A::Motion(Down),
+        NamedKey::Left => A::Motion(Left),
+        NamedKey::Right => A::Motion(Right),
+        NamedKey::Home => A::Motion(First),
+        NamedKey::End => A::Motion(Last),
+        NamedKey::PageUp => A::Jump(Jump::PageUp),
+        NamedKey::PageDown => A::Jump(Jump::PageDown),
+        NamedKey::Escape => A::ClearSelection,
+        _ => return None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -51,7 +155,14 @@ mod tests {
         caps_lock: false,
         num_lock: false,
     };
-    const NORMAL: Mode = Mode { alt_screen: false };
+    const NORMAL: Mode = Mode {
+        alt_screen: false,
+        vi: false,
+    };
+    const VI: Mode = Mode {
+        alt_screen: false,
+        vi: true,
+    };
 
     fn key(key: NamedKey, mods: Mods) -> KeyInput {
         KeyInput::press(Key::Named(key), mods)
@@ -75,7 +186,10 @@ mod tests {
         };
         assert_eq!(scroll(&repeat, NORMAL).as_deref(), Some("Scroll(PageDown)"));
         // Full-screen programs get them, and so do unshifted keys.
-        let alt = Mode { alt_screen: true };
+        let alt = Mode {
+            alt_screen: true,
+            vi: false,
+        };
         assert_eq!(scroll(&key(NamedKey::PageUp, SHIFT), alt), None);
         assert_eq!(
             scroll(&key(NamedKey::PageUp, Mods::default()), NORMAL),
@@ -86,5 +200,74 @@ mod tests {
             ..key(NamedKey::PageUp, SHIFT)
         };
         assert_eq!(scroll(&release, NORMAL), None);
+    }
+
+    /// A key press as the UI sends it: `key` unmodified in the layout,
+    /// `text` what it typed.
+    fn typed(key: char, text: &str, mods: Mods) -> KeyInput {
+        KeyInput {
+            text: text.into(),
+            ..KeyInput::press(Key::Char(key), mods)
+        }
+    }
+
+    fn name(input: &KeyInput, mode: Mode) -> String {
+        action(input, mode)
+            .map(|a| format!("{a:?}"))
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn vi_mode() {
+        let ctrl = Mods {
+            ctrl: true,
+            ..Mods::default()
+        };
+        let ctrl_shift = Mods {
+            shift: true,
+            ..ctrl
+        };
+        let none = Mods::default();
+        // Ctrl+Shift+Space toggles in and out; Ctrl+C and i leave.
+        assert_eq!(name(&typed(' ', "\0", ctrl_shift), NORMAL), "ToggleVi");
+        assert_eq!(name(&typed(' ', "\0", ctrl_shift), VI), "ToggleVi");
+        assert_eq!(name(&typed('c', "\x03", ctrl), VI), "ToggleVi");
+        assert_eq!(name(&typed('i', "i", none), VI), "ToggleVi");
+        // Outside vi mode, letters go to the program.
+        assert_eq!(name(&typed('j', "j", none), NORMAL), "");
+        assert_eq!(name(&typed('j', "j", none), VI), "Motion(Down)");
+        assert_eq!(name(&typed('g', "G", SHIFT), VI), "Jump(Bottom)");
+        assert_eq!(name(&typed('4', "$", SHIFT), VI), "Motion(Last)");
+        // de layout: $ on Shift+4, { on AltGr+7 (no Alt in the mods), / on
+        // Shift+7.
+        let altgr = Mods::default();
+        assert_eq!(name(&typed('7', "{", altgr), VI), "Motion(ParagraphUp)");
+        assert_eq!(name(&typed('u', "\x15", ctrl), VI), "Jump(HalfPageUp)");
+        assert_eq!(
+            name(&typed('v', "\x16", ctrl), VI),
+            "ToggleSelection(Block)"
+        );
+        let alt = Mods {
+            alt: true,
+            ..Mods::default()
+        };
+        assert_eq!(name(&typed('v', "v", alt), VI), "ToggleSelection(Semantic)");
+        assert_eq!(name(&typed('v', "V", SHIFT), VI), "ToggleSelection(Lines)");
+        assert_eq!(name(&typed('y', "y", none), VI), "Copy");
+        assert_eq!(name(&key(NamedKey::Escape, none), VI), "ClearSelection");
+        assert_eq!(name(&key(NamedKey::PageUp, SHIFT), VI), "Jump(PageUp)");
+        // Everything else is taken and ignored, repeats included.
+        assert_eq!(name(&typed('x', "x", none), VI), "Ignore");
+        assert_eq!(name(&key(NamedKey::Enter, none), VI), "Ignore");
+        let repeat = KeyInput {
+            action: KeyAction::Repeat,
+            ..typed('j', "j", none)
+        };
+        assert_eq!(name(&repeat, VI), "Motion(Down)");
+        let release = KeyInput {
+            action: KeyAction::Release,
+            ..typed('j', "", none)
+        };
+        assert_eq!(name(&release, VI), "");
     }
 }

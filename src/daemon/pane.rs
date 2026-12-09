@@ -18,11 +18,13 @@ use alacritty_terminal::term::color::Colors;
 use alacritty_terminal::term::{
     ClipboardType, Config, Term, TermMode, point_to_viewport, viewport_to_point,
 };
+use alacritty_terminal::vi_mode::ViMotion;
 use alacritty_terminal::vte::ansi::{Color, NamedColor, Processor, Rgb};
 use anyhow::{Context, Result};
 use tokio::io::unix::AsyncFd;
 use tokio::sync::{broadcast, mpsc, watch};
 
+use super::bindings::{Action, Jump};
 use super::{keys, xtversion};
 use crate::proto::{self, PaneId, Screen};
 
@@ -313,6 +315,35 @@ impl Pane {
         *self.term.lock().unwrap().mode()
     }
 
+    /// Carries out a key binding. Returns text to copy, if it copied.
+    pub fn apply(&self, action: Action) -> Option<String> {
+        let mut term = self.term.lock().unwrap();
+        let mut copied = None;
+        match action {
+            Action::Scroll(scroll) => term.scroll_display(scroll),
+            Action::ToggleVi => {
+                if term.mode().contains(TermMode::VI) {
+                    term.toggle_vi_mode();
+                    term.scroll_display(Scroll::Bottom);
+                } else {
+                    term.selection = None;
+                    term.toggle_vi_mode();
+                }
+            }
+            Action::Motion(motion) => term.vi_motion(motion),
+            Action::Jump(jump) => vi_jump(&mut term, jump),
+            Action::ToggleSelection(ty) => toggle_selection(&mut term, ty),
+            Action::Copy => {
+                copied = term.selection_to_string().filter(|t| !t.is_empty());
+                term.selection = None;
+            }
+            Action::ClearSelection => term.selection = None,
+            Action::Ignore => return None,
+        }
+        self.generation.fetch_add(1, Ordering::Relaxed);
+        copied
+    }
+
     /// Moves the view through the scrollback; false if it did not move.
     pub fn scroll(&self, scroll: Scroll) -> bool {
         let mut term = self.term.lock().unwrap();
@@ -337,7 +368,13 @@ impl Pane {
     pub fn select(&self, ty: SelectionType, col: u16, row: u16, right_half: bool) {
         let mut term = self.term.lock().unwrap();
         let (point, side) = cell_point(&term, col, row, right_half);
-        term.selection = Some(Selection::new(ty, point, side));
+        let mut selection = Selection::new(ty, point, side);
+        // In vi mode the cursor follows the mouse.
+        if term.mode().contains(TermMode::VI) {
+            term.vi_mode_cursor.point = point;
+            selection.include_all();
+        }
+        term.selection = Some(selection);
         self.generation.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -345,10 +382,15 @@ impl Pane {
     pub fn extend_selection(&self, col: u16, row: u16, right_half: bool) -> bool {
         let mut term = self.term.lock().unwrap();
         let (point, side) = cell_point(&term, col, row, right_half);
+        let vi = term.mode().contains(TermMode::VI);
         let Some(selection) = term.selection.as_mut() else {
             return false;
         };
         selection.update(point, side);
+        if vi {
+            selection.include_all();
+            term.vi_mode_cursor.point = point;
+        }
         self.generation.fetch_add(1, Ordering::Relaxed);
         true
     }
@@ -416,11 +458,13 @@ impl Pane {
         let term = self.term.lock().unwrap();
         let mut screen = self.screen(&term);
         let offset = term.grid().display_offset();
-        if offset > 0 {
+        let vi = term.mode().contains(TermMode::VI);
+        if offset > 0 || vi {
             let colors = term.colors();
             let fg = resolve_index(NamedColor::Background as usize, colors);
             let bg = resolve_index(NamedColor::Foreground as usize, colors);
-            let mark = format!("[{offset}/{}]", term.grid().history_size());
+            let mode = if vi { "VI " } else { "" };
+            let mark = format!("[{mode}{offset}/{}]", term.grid().history_size());
             overlay(&mut screen, 0, &mark, fg, bg);
         }
         screen
@@ -467,11 +511,15 @@ impl Pane {
                 });
             }
         }
-        let cursor = term
-            .mode()
-            .contains(TermMode::SHOW_CURSOR)
-            .then(|| point_to_viewport(offset, grid.cursor.point))
-            .flatten()
+        let cursor = if term.mode().contains(TermMode::VI) {
+            Some(term.vi_mode_cursor.point)
+        } else {
+            term.mode()
+                .contains(TermMode::SHOW_CURSOR)
+                .then_some(grid.cursor.point)
+        };
+        let cursor = cursor
+            .and_then(|point| point_to_viewport(offset, point))
             .filter(|p| p.line < rows)
             .map(|p| (p.column.0 as u16, p.line as u16));
         Screen {
@@ -621,6 +669,48 @@ fn palette(i: u8) -> u32 {
 /// the caller's lock on `term` is still held, so it is not poisoned.
 /// alacritty_terminal 0.26 panics once a program pushes more than 4096
 /// keyboard modes (fixed upstream, unreleased).
+/// Scrolls by a page or to either end, taking the vi cursor along, as
+/// Alacritty does.
+fn vi_jump(term: &mut Term<Listener>, jump: Jump) {
+    let rows = term.screen_lines() as i32;
+    let (scroll, lines) = match jump {
+        Jump::PageUp => (Scroll::PageUp, rows),
+        Jump::PageDown => (Scroll::PageDown, -rows),
+        Jump::HalfPageUp => (Scroll::Delta(rows / 2), rows / 2),
+        Jump::HalfPageDown => (Scroll::Delta(-rows / 2), -rows / 2),
+        Jump::Top => {
+            term.scroll_display(Scroll::Top);
+            term.vi_mode_cursor.point.line = term.topmost_line();
+            term.vi_motion(ViMotion::FirstOccupied);
+            return;
+        }
+        Jump::Bottom => {
+            term.scroll_display(Scroll::Bottom);
+            term.vi_mode_cursor.point.line = term.bottommost_line();
+            // Twice, to get past a wrapped line.
+            term.vi_motion(ViMotion::FirstOccupied);
+            term.vi_motion(ViMotion::FirstOccupied);
+            return;
+        }
+    };
+    term.vi_mode_cursor = term.vi_mode_cursor.scroll(term, lines);
+    term.scroll_display(scroll);
+}
+
+/// v, V, Ctrl+V and Alt+V: start a selection of that kind at the vi
+/// cursor, switch a running one to it, or end one already of it.
+fn toggle_selection(term: &mut Term<Listener>, ty: SelectionType) {
+    match &mut term.selection {
+        Some(selection) if !selection.is_empty() && selection.ty == ty => term.selection = None,
+        Some(selection) if !selection.is_empty() => selection.ty = ty,
+        _ => {
+            let mut selection = Selection::new(ty, term.vi_mode_cursor.point, Side::Left);
+            selection.include_all();
+            term.selection = Some(selection);
+        }
+    }
+}
+
 /// Writes `text` right-aligned into row `row` of the screen, in the given
 /// colours, as far as it fits.
 fn overlay(screen: &mut Screen, row: usize, text: &str, fg: u32, bg: u32) {
@@ -828,6 +918,50 @@ mod tests {
         assert!(!pane.scroll(Scroll::Top));
         assert!(pane.scroll(Scroll::Bottom));
         assert_eq!(pane.snapshot().cursor, Some((0, 3)));
+    }
+
+    #[tokio::test]
+    async fn vi_mode_moves_selects_and_copies() {
+        let pane = pane_showing("hello world\\r\\nfoo-bar baz", "baz").await;
+        let row0 = |screen: &Screen| -> String {
+            screen.cells[..20].iter().map(|c| c.ch).collect::<String>()
+        };
+        pane.select(SelectionType::Simple, 0, 0, false);
+        pane.extend_selection(3, 0, true);
+        // Entering drops the selection and starts at the terminal cursor.
+        assert_eq!(pane.apply(Action::ToggleVi), None);
+        assert_eq!(pane.selection_text(), None);
+        let screen = pane.snapshot();
+        assert_eq!(screen.cursor, Some((11, 1)));
+        assert!(row0(&screen).ends_with("[VI 0/0]"));
+        pane.apply(Action::Motion(ViMotion::First));
+        pane.apply(Action::Motion(ViMotion::Up));
+        assert_eq!(pane.snapshot().cursor, Some((0, 0)));
+        pane.apply(Action::ToggleSelection(SelectionType::Simple));
+        pane.apply(Action::Motion(ViMotion::SemanticRightEnd));
+        assert_eq!(pane.apply(Action::Copy).as_deref(), Some("hello"));
+        assert_eq!(pane.selection_text(), None);
+        // V selects the line; v on a selection of its own kind ends it.
+        pane.apply(Action::ToggleSelection(SelectionType::Lines));
+        assert_eq!(pane.selection_text().as_deref(), Some("hello world\n"));
+        pane.apply(Action::ToggleSelection(SelectionType::Lines));
+        assert_eq!(pane.selection_text(), None);
+        // A copy with nothing selected copies nothing.
+        assert_eq!(pane.apply(Action::Copy), None);
+        pane.apply(Action::Jump(Jump::Bottom));
+        assert_eq!(pane.snapshot().cursor.map(|(_, row)| row), Some(3));
+        pane.apply(Action::Motion(ViMotion::Up));
+        pane.apply(Action::Motion(ViMotion::Up));
+        pane.apply(Action::Motion(ViMotion::First));
+        assert_eq!(pane.snapshot().cursor, Some((0, 1)));
+        assert_eq!(pane.apply(Action::Ignore), None);
+        // Leaving keeps a selection and shows the terminal cursor again.
+        pane.apply(Action::ToggleSelection(SelectionType::Semantic));
+        pane.apply(Action::ToggleVi);
+        assert_eq!(pane.selection_text().as_deref(), Some("foo-bar"));
+        let screen = pane.snapshot();
+        assert_eq!(screen.cursor, Some((11, 1)));
+        assert!(!row0(&screen).contains("VI"));
     }
 
     #[test]

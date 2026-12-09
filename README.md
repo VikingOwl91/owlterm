@@ -58,6 +58,7 @@ Keys in the window:
 | Ctrl+Shift+W | close focused pane |
 | Shift+PageUp / PageDown | scroll the history by a page |
 | Shift+Home / End | scroll to the top or bottom of the history |
+| Ctrl+Shift+Space | vi mode: move, select and copy with the keyboard |
 | Ctrl+Shift+C | copy the selection |
 | Ctrl+Shift+V | paste the clipboard (bracketed when the program asks for it) |
 | Ctrl+Shift+arrows / H J K L | move focus |
@@ -105,6 +106,13 @@ The wheel scrolls through the last 10000 lines; a marker in the corner
 shows how far. Typing brings the view back to the bottom. Full-screen
 programs keep Shift+PageUp and friends for themselves.
 
+Vi mode (Ctrl+Shift+Space) takes the keyboard: `hjkl`, `w b e`, `W B E`,
+`0 ^ $`, `H M L`, `{ }`, `%` and the arrows move; `g`/`G`, Ctrl+B/F/U/D,
+Ctrl+Y/E and PageUp/PageDown scroll; `v`, `V`, Ctrl+V and Alt+V select
+characters, lines, a block or words; `y` copies; Esc drops the selection;
+`i`, Ctrl+C or Ctrl+Shift+Space leave. Letters and symbols follow the
+keyboard layout.
+
 Drag with the left button to select, double-click for a word, triple-click
 for a line, hold Ctrl for a block. Typing drops the selection. Programs
 that ask for the mouse (xterm modes 1000, 1002, 1003 with the default,
@@ -131,7 +139,8 @@ end
 
 - One layout shared by all clients; the last client to resize sets the size.
 - Full-screen snapshots per pane on change (coalesced, latest wins), no diffs.
-- Scroll position and selection are per pane and shared by all clients.
+- Scroll position, selection and vi mode are per pane and shared by all
+  clients.
 - No primary selection (middle-click paste) or HiDPI scaling.
 - Fonts come from fontconfig: the `monospace` font with its bold and
   italic faces, and fontconfig's fallback order for missing glyphs. Styles
