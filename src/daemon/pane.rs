@@ -66,7 +66,15 @@ pub struct Pane {
     input: mpsc::UnboundedSender<Vec<u8>>,
     master: Arc<AsyncFd<File>>,
     pid: u32,
+    /// Requested size; applied once it has been stable for `RESIZE_SETTLE`.
+    resize_req: watch::Sender<(u16, u16)>,
 }
+
+/// How long a requested size must hold before the grid is reflowed and the
+/// shell gets SIGWINCH. Dragging a window edge changes the grid every few
+/// pixels; shells like fish redraw their prompt on every SIGWINCH while the
+/// grid re-wraps underneath them, which leaves stale prompt fragments.
+const RESIZE_SETTLE: std::time::Duration = std::time::Duration::from_millis(25);
 
 pub struct SpawnOpts<'a> {
     pub shell: &'a str,
@@ -137,6 +145,29 @@ impl Pane {
             input: input_tx,
             master: master.clone(),
             pid,
+            resize_req: watch::channel((opts.cols, opts.rows)).0,
+        });
+
+        let resizer = Arc::downgrade(&pane);
+        let mut req = pane.resize_req.subscribe();
+        let resize_changed = changed.clone();
+        tokio::spawn(async move {
+            while req.changed().await.is_ok() {
+                // Debounce: restart the timer on every new request.
+                loop {
+                    tokio::select! {
+                        _ = tokio::time::sleep(RESIZE_SETTLE) => break,
+                        res = req.changed() => if res.is_err() { return },
+                    }
+                }
+                let (cols, rows) = *req.borrow_and_update();
+                let Some(pane) = resizer.upgrade() else {
+                    return;
+                };
+                if pane.apply_resize(cols, rows) {
+                    resize_changed.send_modify(|g| *g += 1);
+                }
+            }
         });
 
         // PTY -> terminal state.
@@ -209,16 +240,27 @@ impl Pane {
         self.title.lock().unwrap().clone()
     }
 
+    /// Requests a new size. It takes effect after `RESIZE_SETTLE` without
+    /// further requests, so a drag ends in a single reflow and SIGWINCH.
     pub fn resize(&self, cols: u16, rows: u16) {
+        self.resize_req.send_if_modified(|cur| {
+            let changed = *cur != (cols, rows);
+            *cur = (cols, rows);
+            changed
+        });
+    }
+
+    fn apply_resize(&self, cols: u16, rows: u16) -> bool {
         let mut term = self.term.lock().unwrap();
         if term.columns() == cols as usize && term.screen_lines() == rows as usize {
-            return;
+            return false;
         }
         term.resize(Size { cols, rows });
         let ws = winsize(cols, rows);
         // SAFETY: valid fd and a properly initialised winsize.
         unsafe { libc::ioctl(self.master.get_ref().as_raw_fd(), libc::TIOCSWINSZ, &ws) };
         self.generation.fetch_add(1, Ordering::Relaxed);
+        true
     }
 
     /// Asks the shell to go away, as closing a terminal window would.
