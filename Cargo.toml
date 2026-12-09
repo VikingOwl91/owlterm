@@ -1,0 +1,27 @@
+[package]
+name = "owlterm"
+version = "0.1.0"
+edition = "2024"
+description = "PoC: daemon-backed tiling terminal with a thin Wayland UI"
+
+[features]
+default = ["wayland"]
+# The Wayland UI. Without it the binary is daemon + ctl only and links no
+# display libraries.
+wayland = ["dep:smithay-client-toolkit", "dep:fontdue"]
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive", "env"] }
+serde = { version = "1", features = ["derive"] }
+postcard = { version = "1", features = ["use-std"] }
+tokio = { version = "1", features = ["full"] }
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs", "log"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "aws_lc_rs"] }
+alacritty_terminal = "0.26"
+nix = { version = "0.30", features = ["term"] }
+libc = "0.2"
+rand = "0.9"
+smithay-client-toolkit = { version = "0.21", default-features = false, features = ["calloop", "xkbcommon"], optional = true }
+fontdue = { version = "0.9", optional = true }

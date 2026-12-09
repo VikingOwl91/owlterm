@@ -1,0 +1,205 @@
+//! Unix socket and QUIC transports. Both end up as a plain byte stream pair so
+//! the daemon and clients speak the same framed protocol over either.
+
+use std::net::SocketAddr;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use anyhow::{Context, Result, anyhow};
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::UnixStream;
+
+pub type BoxRead = Box<dyn AsyncRead + Send + Unpin>;
+pub type BoxWrite = Box<dyn AsyncWrite + Send + Unpin>;
+
+pub const ALPN: &[u8] = b"owlterm/1";
+pub const DEFAULT_QUIC_ADDR: &str = "127.0.0.1:7271";
+pub const SERVER_NAME: &str = "localhost";
+
+pub fn install_crypto_provider() {
+    // Fails only if a provider is already installed, which is fine.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+}
+
+/// `$XDG_RUNTIME_DIR/owlterm`, falling back to `/tmp/owlterm-$UID`.
+pub fn runtime_dir() -> PathBuf {
+    match std::env::var_os("XDG_RUNTIME_DIR") {
+        Some(dir) => PathBuf::from(dir).join("owlterm"),
+        None => PathBuf::from(format!("/tmp/owlterm-{}", unsafe { libc::getuid() })),
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Paths {
+    pub socket: PathBuf,
+    pub cert: PathBuf,
+    pub token: PathBuf,
+}
+
+impl Paths {
+    /// Everything lives next to the socket, so one `--socket` override moves
+    /// the whole daemon instance.
+    pub fn new(socket: Option<PathBuf>) -> Self {
+        let socket = socket.unwrap_or_else(|| runtime_dir().join("owlterm.sock"));
+        let dir = socket.parent().map(Path::to_path_buf).unwrap_or_default();
+        Self {
+            cert: dir.join("quic-cert.der"),
+            token: dir.join("quic-token"),
+            socket,
+        }
+    }
+
+    /// Creates the socket's directory as 0700 if it is missing. An existing
+    /// directory is left alone: it may be shared, like /tmp, or not ours.
+    pub fn ensure_dir(&self) -> Result<()> {
+        let Some(dir) = self.socket.parent().filter(|d| !d.as_os_str().is_empty()) else {
+            return Ok(());
+        };
+        if !dir.exists() {
+            std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        }
+        Ok(())
+    }
+}
+
+pub fn write_private(path: &Path, data: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let _ = std::fs::remove_file(path);
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .with_context(|| format!("writing {}", path.display()))?;
+    f.write_all(data)?;
+    Ok(())
+}
+
+/// Where a client connects to.
+#[derive(Clone, Debug)]
+pub enum Target {
+    Unix(PathBuf),
+    Quic {
+        addr: SocketAddr,
+        cert: PathBuf,
+        token: Option<String>,
+        token_file: PathBuf,
+    },
+}
+
+pub struct Conn {
+    pub rd: BoxRead,
+    pub wr: BoxWrite,
+    /// Present for QUIC: the token to send in `Hello`, and the endpoint to
+    /// drain on shutdown so the last frames are not lost.
+    pub token: Option<String>,
+    pub quic: Option<(quinn::Endpoint, quinn::Connection)>,
+}
+
+impl Conn {
+    /// Graceful close: finish our side, wait for the daemon to finish its
+    /// side, and only then tear down the QUIC connection.
+    pub async fn close(mut self) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let _ = self.wr.shutdown().await;
+        let mut sink = [0u8; 4096];
+        let drain = async { while matches!(self.rd.read(&mut sink).await, Ok(n) if n > 0) {} };
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(1), drain).await;
+        if let Some((endpoint, conn)) = self.quic.take() {
+            conn.close(0u32.into(), b"bye");
+            endpoint.wait_idle().await;
+        }
+    }
+}
+
+pub async fn connect(target: &Target) -> Result<Conn> {
+    match target {
+        Target::Unix(path) => {
+            let stream = UnixStream::connect(path)
+                .await
+                .with_context(|| format!("connecting to {}", path.display()))?;
+            let (rd, wr) = stream.into_split();
+            Ok(Conn {
+                rd: Box::new(rd),
+                wr: Box::new(wr),
+                token: None,
+                quic: None,
+            })
+        }
+        Target::Quic {
+            addr,
+            cert,
+            token,
+            token_file,
+        } => {
+            install_crypto_provider();
+            let token = match token {
+                Some(t) => t.clone(),
+                None => std::fs::read_to_string(token_file)
+                    .with_context(|| format!("reading token {}", token_file.display()))?
+                    .trim()
+                    .to_owned(),
+            };
+            let cert_der =
+                std::fs::read(cert).with_context(|| format!("reading cert {}", cert.display()))?;
+            let mut roots = rustls::RootCertStore::empty();
+            roots.add(rustls::pki_types::CertificateDer::from(cert_der))?;
+            let mut tls = rustls::ClientConfig::builder()
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+            tls.alpn_protocols = vec![ALPN.to_vec()];
+            let quic_tls = quinn::crypto::rustls::QuicClientConfig::try_from(tls)?;
+            let bind: SocketAddr = if addr.is_ipv6() {
+                "[::]:0"
+            } else {
+                "0.0.0.0:0"
+            }
+            .parse()?;
+            let mut endpoint = quinn::Endpoint::client(bind)?;
+            let mut client_cfg = quinn::ClientConfig::new(Arc::new(quic_tls));
+            // quinn drops a connection after 30s of silence; an idle shell is silent.
+            let mut transport = quinn::TransportConfig::default();
+            transport.keep_alive_interval(Some(std::time::Duration::from_secs(10)));
+            client_cfg.transport_config(Arc::new(transport));
+            endpoint.set_default_client_config(client_cfg);
+            let conn = endpoint
+                .connect(*addr, SERVER_NAME)?
+                .await
+                .with_context(|| format!("QUIC handshake with {addr}"))?;
+            // The server's accept_bi only fires once we write, and Hello is
+            // always the first frame, so opening here is enough.
+            let (send, recv) = conn.open_bi().await?;
+            Ok(Conn {
+                rd: Box::new(recv),
+                wr: Box::new(send),
+                token: Some(token),
+                quic: Some((endpoint, conn)),
+            })
+        }
+    }
+}
+
+/// A fresh self-signed cert per daemon start. Clients pin it by reading the
+/// DER file, so no verification is ever skipped.
+pub fn quic_server(addr: SocketAddr, paths: &Paths) -> Result<quinn::Endpoint> {
+    install_crypto_provider();
+    let mut names = vec![SERVER_NAME.to_owned()];
+    if let Ok(host) = std::fs::read_to_string("/etc/hostname") {
+        names.push(host.trim().to_owned());
+    }
+    let ck = rcgen::generate_simple_self_signed(names)?;
+    let cert = ck.cert.der().clone();
+    let key = rustls::pki_types::PrivateKeyDer::Pkcs8(ck.signing_key.serialize_der().into());
+    write_private(&paths.cert, &cert)?;
+
+    let mut tls = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert], key)
+        .map_err(|e| anyhow!("tls config: {e}"))?;
+    tls.alpn_protocols = vec![ALPN.to_vec()];
+    let quic_tls = quinn::crypto::rustls::QuicServerConfig::try_from(tls)?;
+    let cfg = quinn::ServerConfig::with_crypto(Arc::new(quic_tls));
+    quinn::Endpoint::server(cfg, addr).with_context(|| format!("binding QUIC on {addr}"))
+}

@@ -1,0 +1,386 @@
+//! One pane: a shell on a PTY plus the terminal state it drives. All of it
+//! lives in the daemon; clients only ever see `Screen` snapshots.
+
+use std::fs::File;
+use std::io::{Read, Write};
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use alacritty_terminal::event::{Event, EventListener};
+use alacritty_terminal::grid::Dimensions;
+use alacritty_terminal::index::{Column, Line};
+use alacritty_terminal::term::cell::Flags;
+use alacritty_terminal::term::color::Colors;
+use alacritty_terminal::term::{Config, Term, TermMode};
+use alacritty_terminal::vte::ansi::{Color, NamedColor, Processor, Rgb};
+use anyhow::{Context, Result};
+use tokio::io::unix::AsyncFd;
+use tokio::sync::{mpsc, watch};
+
+use crate::proto::{self, PaneId, Screen};
+
+pub struct Size {
+    pub cols: u16,
+    pub rows: u16,
+}
+
+impl Dimensions for Size {
+    fn total_lines(&self) -> usize {
+        self.rows as usize
+    }
+    fn screen_lines(&self) -> usize {
+        self.rows as usize
+    }
+    fn columns(&self) -> usize {
+        self.cols as usize
+    }
+}
+
+/// Collects what the terminal wants to tell the outside world: replies to
+/// queries go back to the PTY, the title is kept for snapshots.
+struct Listener {
+    pty: mpsc::UnboundedSender<Vec<u8>>,
+    title: Arc<Mutex<String>>,
+}
+
+impl EventListener for Listener {
+    fn send_event(&self, event: Event) {
+        match event {
+            Event::PtyWrite(text) => {
+                let _ = self.pty.send(text.into_bytes());
+            }
+            Event::Title(title) => *self.title.lock().unwrap() = title,
+            Event::ResetTitle => self.title.lock().unwrap().clear(),
+            _ => {}
+        }
+    }
+}
+
+pub struct Pane {
+    pub id: PaneId,
+    term: Mutex<Term<Listener>>,
+    title: Arc<Mutex<String>>,
+    /// Bumped on every change; clients compare it with what they last sent.
+    pub generation: AtomicU64,
+    input: mpsc::UnboundedSender<Vec<u8>>,
+    master: Arc<AsyncFd<File>>,
+    pid: u32,
+}
+
+pub struct SpawnOpts<'a> {
+    pub shell: &'a str,
+    pub cols: u16,
+    pub rows: u16,
+}
+
+impl Pane {
+    /// Starts the shell. `changed` is bumped on any output, `exited` gets the
+    /// pane id once the shell is gone.
+    pub fn spawn(
+        id: PaneId,
+        opts: SpawnOpts,
+        changed: Arc<watch::Sender<u64>>,
+        exited: mpsc::UnboundedSender<PaneId>,
+    ) -> Result<Arc<Pane>> {
+        let ws = winsize(opts.cols, opts.rows);
+        let pty = nix::pty::openpty(Some(&ws), None).context("openpty")?;
+        set_cloexec(&pty.master)?;
+        set_cloexec(&pty.slave)?;
+        set_nonblocking(&pty.master)?;
+
+        let mut cmd = tokio::process::Command::new(opts.shell);
+        cmd.env("TERM", "xterm-256color")
+            .env("COLORTERM", "truecolor")
+            .env("OWLTERM_PANE", id.to_string())
+            .stdin(pty.slave.try_clone()?)
+            .stdout(pty.slave.try_clone()?)
+            .stderr(pty.slave);
+        // SAFETY: only async-signal-safe calls between fork and exec.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = cmd
+            .spawn()
+            .with_context(|| format!("spawning {}", opts.shell))?;
+        let pid = child.id().unwrap_or(0);
+
+        let (input_tx, mut input_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let title = Arc::new(Mutex::new(String::new()));
+        let listener = Listener {
+            pty: input_tx.clone(),
+            title: title.clone(),
+        };
+        let term = Term::new(
+            Config::default(),
+            &Size {
+                cols: opts.cols,
+                rows: opts.rows,
+            },
+            listener,
+        );
+        // SAFETY: the File is moved into the AsyncFd and owned by it until drop.
+        let master = Arc::new(
+            unsafe { AsyncFd::register(File::from(pty.master)) }.map_err(|e| e.into_parts().1)?,
+        );
+
+        let pane = Arc::new(Pane {
+            id,
+            term: Mutex::new(term),
+            title,
+            generation: AtomicU64::new(1),
+            input: input_tx,
+            master: master.clone(),
+            pid,
+        });
+
+        // PTY -> terminal state.
+        let reader = Arc::downgrade(&pane);
+        let rd_fd = master.clone();
+        tokio::spawn(async move {
+            let mut parser: Processor = Processor::new();
+            let mut buf = vec![0u8; 64 * 1024];
+            loop {
+                let Ok(mut guard) = rd_fd.readable().await else {
+                    break;
+                };
+                match guard.try_io(|f| f.get_ref().read(&mut buf)) {
+                    Ok(Ok(0)) | Ok(Err(_)) => break, // EOF or EIO once the shell is gone
+                    Ok(Ok(n)) => {
+                        let Some(pane) = reader.upgrade() else { break };
+                        parser.advance(&mut *pane.term.lock().unwrap(), &buf[..n]);
+                        pane.generation.fetch_add(1, Ordering::Relaxed);
+                        changed.send_modify(|g| *g += 1);
+                    }
+                    Err(_would_block) => continue,
+                }
+            }
+        });
+
+        // Input -> PTY.
+        let wr_fd = master;
+        tokio::spawn(async move {
+            while let Some(data) = input_rx.recv().await {
+                let mut rest = &data[..];
+                while !rest.is_empty() {
+                    let Ok(mut guard) = wr_fd.writable().await else {
+                        return;
+                    };
+                    match guard.try_io(|f| f.get_ref().write(rest)) {
+                        Ok(Ok(n)) => rest = &rest[n..],
+                        Ok(Err(_)) => return,
+                        Err(_would_block) => continue,
+                    }
+                }
+            }
+        });
+
+        tokio::spawn(async move {
+            let _ = child.wait().await;
+            let _ = exited.send(id);
+        });
+
+        Ok(pane)
+    }
+
+    pub fn write(&self, data: Vec<u8>) {
+        let _ = self.input.send(data);
+    }
+
+    pub fn app_cursor(&self) -> bool {
+        self.term
+            .lock()
+            .unwrap()
+            .mode()
+            .contains(TermMode::APP_CURSOR)
+    }
+
+    pub fn size(&self) -> (u16, u16) {
+        let term = self.term.lock().unwrap();
+        (term.columns() as u16, term.screen_lines() as u16)
+    }
+
+    pub fn title(&self) -> String {
+        self.title.lock().unwrap().clone()
+    }
+
+    pub fn resize(&self, cols: u16, rows: u16) {
+        let mut term = self.term.lock().unwrap();
+        if term.columns() == cols as usize && term.screen_lines() == rows as usize {
+            return;
+        }
+        term.resize(Size { cols, rows });
+        let ws = winsize(cols, rows);
+        // SAFETY: valid fd and a properly initialised winsize.
+        unsafe { libc::ioctl(self.master.get_ref().as_raw_fd(), libc::TIOCSWINSZ, &ws) };
+        self.generation.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Asks the shell to go away, as closing a terminal window would.
+    pub fn hangup(&self) {
+        if self.pid > 0 {
+            // SAFETY: plain kill(2) on our own child.
+            unsafe { libc::kill(self.pid as i32, libc::SIGHUP) };
+        }
+    }
+
+    pub fn snapshot(&self) -> Screen {
+        let term = self.term.lock().unwrap();
+        let grid = term.grid();
+        let (cols, rows) = (grid.columns(), grid.screen_lines());
+        let colors = term.colors();
+        let mut cells = Vec::with_capacity(cols * rows);
+        for line in 0..rows {
+            let row = &grid[Line(line as i32)];
+            for col in 0..cols {
+                let cell = &row[Column(col)];
+                let bold = cell.flags.contains(Flags::BOLD);
+                let mut fg = resolve(cell.fg, colors, bold);
+                let mut bg = resolve(cell.bg, colors, false);
+                if cell.flags.contains(Flags::INVERSE) {
+                    std::mem::swap(&mut fg, &mut bg);
+                }
+                let hidden = cell
+                    .flags
+                    .intersects(Flags::HIDDEN | Flags::WIDE_CHAR_SPACER);
+                let mut flags = 0;
+                if bold {
+                    flags |= proto::FLAG_BOLD;
+                }
+                if cell.flags.intersects(Flags::ALL_UNDERLINES) {
+                    flags |= proto::FLAG_UNDERLINE;
+                }
+                cells.push(proto::Cell {
+                    ch: if hidden { ' ' } else { cell.c },
+                    fg,
+                    bg,
+                    flags,
+                });
+            }
+        }
+        let cursor = term.mode().contains(TermMode::SHOW_CURSOR).then(|| {
+            let p = grid.cursor.point;
+            (p.column.0 as u16, p.line.0.max(0) as u16)
+        });
+        Screen {
+            pane: self.id,
+            cols: cols as u16,
+            rows: rows as u16,
+            cells,
+            cursor,
+            title: self.title(),
+        }
+    }
+
+    /// The visible screen as plain text, one line per row, trailing blanks cut.
+    pub fn text(&self) -> String {
+        let screen = self.snapshot();
+        let mut out = String::new();
+        for row in screen.cells.chunks(screen.cols as usize) {
+            let line: String = row.iter().map(|c| c.ch).collect();
+            out.push_str(line.trim_end());
+            out.push('\n');
+        }
+        out.trim_end_matches('\n').to_owned() + "\n"
+    }
+}
+
+impl Drop for Pane {
+    fn drop(&mut self) {
+        self.hangup();
+    }
+}
+
+fn winsize(cols: u16, rows: u16) -> nix::pty::Winsize {
+    nix::pty::Winsize {
+        ws_row: rows,
+        ws_col: cols,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    }
+}
+
+fn set_cloexec(fd: &OwnedFd) -> Result<()> {
+    // SAFETY: fcntl on a valid fd.
+    let rc = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
+    if rc < 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(())
+}
+
+fn set_nonblocking(fd: &OwnedFd) -> Result<()> {
+    // SAFETY: fcntl on a valid fd.
+    unsafe {
+        let flags = libc::fcntl(fd.as_raw_fd(), libc::F_GETFL);
+        if flags < 0 || libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+    }
+    Ok(())
+}
+
+const DEFAULT_FG: u32 = 0xd8d8d8;
+const DEFAULT_BG: u32 = 0x1c1c1c;
+
+fn pack(rgb: Rgb) -> u32 {
+    (rgb.r as u32) << 16 | (rgb.g as u32) << 8 | rgb.b as u32
+}
+
+fn resolve(color: Color, colors: &Colors, bold: bool) -> u32 {
+    match color {
+        Color::Spec(rgb) => pack(rgb),
+        Color::Indexed(i) => colors[i as usize].map(pack).unwrap_or_else(|| palette(i)),
+        Color::Named(named) => {
+            let mut idx = named as usize;
+            if bold && idx < 8 {
+                idx += 8;
+            }
+            if let Some(rgb) = colors[idx] {
+                return pack(rgb);
+            }
+            match idx {
+                0..=15 => palette(idx as u8),
+                i if i == NamedColor::Background as usize => DEFAULT_BG,
+                i if (NamedColor::DimBlack as usize..=NamedColor::DimWhite as usize)
+                    .contains(&i) =>
+                {
+                    dim(palette((i - NamedColor::DimBlack as usize) as u8))
+                }
+                i if i == NamedColor::DimForeground as usize => dim(DEFAULT_FG),
+                _ => DEFAULT_FG,
+            }
+        }
+    }
+}
+
+fn dim(c: u32) -> u32 {
+    let f = |shift: u32| (((c >> shift) & 0xff) * 2 / 3) << shift;
+    f(16) | f(8) | f(0)
+}
+
+/// The xterm 256-colour palette. Colours 1-15 keep at least 4.5:1 contrast
+/// against the default background.
+fn palette(i: u8) -> u32 {
+    const BASE: [u32; 16] = [
+        0x1c1c1c, 0xdd6666, 0x55aa55, 0xccaa44, 0x6688dd, 0xc06ac0, 0x55aaaa, 0xc8c8c8, //
+        0x858585, 0xff7777, 0x77dd77, 0xffdd66, 0x77aaff, 0xdd77dd, 0x77dddd, 0xffffff,
+    ];
+    match i {
+        0..=15 => BASE[i as usize],
+        16..=231 => {
+            let i = i - 16;
+            let level = |v: u8| if v == 0 { 0 } else { 55 + v as u32 * 40 };
+            level(i / 36) << 16 | level((i / 6) % 6) << 8 | level(i % 6)
+        }
+        _ => {
+            let v = 8 + (i - 232) as u32 * 10;
+            v << 16 | v << 8 | v
+        }
+    }
+}

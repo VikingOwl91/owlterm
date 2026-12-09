@@ -1,0 +1,573 @@
+//! The UI is only a shell: a Wayland window that draws what the daemon sends
+//! and forwards keys. It holds no terminal state of its own.
+//!
+//! sctk and calloop run on the main thread; the connection runs on a tokio
+//! runtime in a second thread, bridged by a calloop channel inbound and a
+//! tokio mpsc outbound.
+
+mod render;
+
+use std::collections::HashMap;
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState, FrameCallbackData};
+use smithay_client_toolkit::output::{OutputHandler, OutputState};
+use smithay_client_toolkit::reexports::calloop::{EventLoop, LoopHandle, channel};
+use smithay_client_toolkit::reexports::calloop_wayland_source::WaylandSource;
+use smithay_client_toolkit::reexports::client::globals::registry_queue_init;
+use smithay_client_toolkit::reexports::client::protocol::{
+    wl_keyboard, wl_output, wl_seat, wl_shm, wl_surface,
+};
+use smithay_client_toolkit::reexports::client::{Connection, QueueHandle};
+use smithay_client_toolkit::registry::{ProvidesRegistryState, RegistryState};
+use smithay_client_toolkit::seat::keyboard::{
+    KeyEvent, KeyboardHandler, Keysym, Modifiers, RawModifiers,
+};
+use smithay_client_toolkit::seat::{Capability, SeatHandler, SeatState};
+use smithay_client_toolkit::shell::WaylandSurface;
+use smithay_client_toolkit::shell::xdg::XdgShell;
+use smithay_client_toolkit::shell::xdg::window::{
+    Window, WindowConfigure, WindowDecorations, WindowHandler,
+};
+use smithay_client_toolkit::shm::slot::SlotPool;
+use smithay_client_toolkit::shm::{Shm, ShmHandler};
+use smithay_client_toolkit::{delegate_registry, registry_handlers};
+use tokio::sync::mpsc;
+
+use crate::proto::{
+    self, ClientMsg, Direction, Key, Layout, Mods, NamedKey, PaneId, Screen, ServerMsg, SplitDir,
+};
+use crate::transport::{Conn, Paths, Target};
+use crate::{UiArgs, client};
+use render::{Frame, Glyphs};
+
+const APP_ID: &str = "dev.owlterm.Owlterm";
+
+enum NetEvent {
+    Msg(ServerMsg),
+    Closed(String),
+}
+
+pub fn run(paths: Paths, args: UiArgs) -> Result<()> {
+    let target = args.conn.target(&paths);
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()?;
+    if matches!(target, Target::Unix(_)) && !args.no_spawn {
+        rt.block_on(client::spawn_daemon(&paths, Some(&paths.socket), &[]))?;
+    }
+    let conn = rt.block_on(client::connect(&target))?;
+
+    let (ui_tx, ui_rx) = channel::channel::<NetEvent>();
+    let (net_tx, net_rx) = mpsc::unbounded_channel::<ClientMsg>();
+    std::thread::Builder::new()
+        .name("owlterm-net".into())
+        .spawn(move || rt.block_on(network(conn, ui_tx, net_rx)))?;
+
+    let wl = Connection::connect_to_env().context("connecting to the Wayland compositor")?;
+    let (globals, queue) = registry_queue_init(&wl)?;
+    let qh = queue.handle();
+    let mut event_loop: EventLoop<App> = EventLoop::try_new()?;
+    WaylandSource::new(wl.clone(), queue)
+        .insert(event_loop.handle())
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    event_loop
+        .handle()
+        .insert_source(ui_rx, |event, _, app: &mut App| match event {
+            channel::Event::Msg(NetEvent::Msg(msg)) => app.on_server(msg),
+            channel::Event::Msg(NetEvent::Closed(reason)) => {
+                eprintln!("owlterm: {reason}");
+                app.exit = true;
+            }
+            channel::Event::Closed => app.exit = true,
+        })
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+
+    let compositor = CompositorState::bind(&globals, &qh).context("wl_compositor missing")?;
+    let xdg = XdgShell::bind(&globals, &qh).context("xdg_shell missing")?;
+    let shm = Shm::bind(&globals, &qh).context("wl_shm missing")?;
+    let window = xdg.create_window(
+        compositor.create_surface(&qh),
+        WindowDecorations::RequestServer,
+        &qh,
+    );
+    window.set_title("owlterm");
+    window.set_app_id(APP_ID);
+    window.set_min_size(Some((200, 120)));
+    window.commit();
+
+    let glyphs = Glyphs::load(args.font_size)?;
+    let mut app = App {
+        registry: RegistryState::new(&globals),
+        seat: SeatState::new(&globals, &qh),
+        outputs: OutputState::new(&globals, &qh),
+        pool: SlotPool::new(800 * 600 * 4, &shm)?,
+        shm,
+        window,
+        keyboard: None,
+        mods: Modifiers::default(),
+        glyphs,
+        width: 800,
+        height: 600,
+        configured: false,
+        attached: false,
+        grid: (0, 0),
+        frame_pending: false,
+        dirty: false,
+        pixels: Vec::new(),
+        layout: None,
+        screens: HashMap::new(),
+        title: String::new(),
+        net: net_tx,
+        screenshot: args.screenshot,
+        exit_after_screenshot: args.exit_after_screenshot,
+        exit: false,
+        qh: qh.clone(),
+        loop_handle: event_loop.handle(),
+    };
+
+    while !app.exit {
+        event_loop.dispatch(Duration::from_millis(100), &mut app)?;
+    }
+    Ok(())
+}
+
+async fn network(
+    conn: Conn,
+    ui: channel::Sender<NetEvent>,
+    mut out: mpsc::UnboundedReceiver<ClientMsg>,
+) {
+    // Keep the QUIC endpoint alive for as long as the streams are in use.
+    let Conn {
+        mut rd,
+        mut wr,
+        quic: _quic,
+        ..
+    } = conn;
+    tokio::spawn(async move {
+        while let Some(msg) = out.recv().await {
+            if proto::write_msg(&mut wr, &msg).await.is_err() {
+                break;
+            }
+        }
+    });
+    let reason = loop {
+        match proto::read_msg::<_, ServerMsg>(&mut rd).await {
+            Ok(Some(msg)) => {
+                if ui.send(NetEvent::Msg(msg)).is_err() {
+                    return;
+                }
+            }
+            Ok(None) => break "daemon closed the connection".to_owned(),
+            Err(e) => break format!("connection lost: {e:#}"),
+        }
+    };
+    let _ = ui.send(NetEvent::Closed(reason));
+}
+
+struct App {
+    registry: RegistryState,
+    seat: SeatState,
+    outputs: OutputState,
+    shm: Shm,
+    pool: SlotPool,
+    window: Window,
+    keyboard: Option<wl_keyboard::WlKeyboard>,
+    mods: Modifiers,
+    glyphs: Glyphs,
+    width: u32,
+    height: u32,
+    configured: bool,
+    attached: bool,
+    grid: (u16, u16),
+    frame_pending: bool,
+    dirty: bool,
+    pixels: Vec<u32>,
+    layout: Option<Layout>,
+    screens: HashMap<PaneId, Screen>,
+    title: String,
+    net: mpsc::UnboundedSender<ClientMsg>,
+    screenshot: Option<std::path::PathBuf>,
+    exit_after_screenshot: bool,
+    exit: bool,
+    qh: QueueHandle<App>,
+    loop_handle: LoopHandle<'static, App>,
+}
+
+impl App {
+    fn send(&self, msg: ClientMsg) {
+        let _ = self.net.send(msg);
+    }
+
+    fn on_server(&mut self, msg: ServerMsg) {
+        match msg {
+            ServerMsg::Layout(layout) => {
+                if layout.panes.is_empty() {
+                    // The last shell exited: like any terminal, close.
+                    self.exit = true;
+                    return;
+                }
+                self.screens
+                    .retain(|id, _| layout.panes.iter().any(|r| r.id == *id));
+                self.layout = Some(layout);
+            }
+            ServerMsg::Screen(screen) => {
+                self.screens.insert(screen.pane, screen);
+            }
+            ServerMsg::Error(e) => eprintln!("owlterm: daemon: {e}"),
+            _ => return,
+        }
+        self.update_title();
+        self.request_redraw();
+    }
+
+    fn update_title(&mut self) {
+        let focused = self.layout.as_ref().and_then(|l| l.focused);
+        let title = focused
+            .and_then(|id| self.screens.get(&id))
+            .map(|s| s.title.clone())
+            .filter(|t| !t.is_empty())
+            .map_or_else(|| "owlterm".to_owned(), |t| format!("{t} - owlterm"));
+        if title != self.title {
+            self.window.set_title(&title);
+            self.title = title;
+        }
+    }
+
+    fn request_redraw(&mut self) {
+        self.dirty = true;
+        if self.configured && !self.frame_pending {
+            self.draw();
+        }
+    }
+
+    fn draw(&mut self) {
+        let (width, height) = (self.width, self.height);
+        self.pixels.resize((width * height) as usize, 0);
+        let mut frame = Frame {
+            px: &mut self.pixels,
+            width,
+            height,
+        };
+        render::draw(
+            &mut frame,
+            &mut self.glyphs,
+            self.layout.as_ref(),
+            &self.screens,
+        );
+
+        let complete = self
+            .layout
+            .as_ref()
+            .is_some_and(|l| l.panes.iter().all(|r| self.screens.contains_key(&r.id)));
+        if complete && let Some(path) = self.screenshot.take() {
+            match render::write_ppm(&path, &frame) {
+                Ok(()) => eprintln!("owlterm: wrote {}", path.display()),
+                Err(e) => eprintln!("owlterm: {e:#}"),
+            }
+            if self.exit_after_screenshot {
+                self.exit = true;
+            }
+        }
+
+        let stride = width as i32 * 4;
+        let (buffer, canvas) = match self.pool.create_buffer(
+            width as i32,
+            height as i32,
+            stride,
+            wl_shm::Format::Xrgb8888,
+        ) {
+            Ok(b) => b,
+            Err(e) => return eprintln!("owlterm: shm buffer: {e}"),
+        };
+        for (dst, src) in canvas.as_chunks_mut::<4>().0.iter_mut().zip(&self.pixels) {
+            *dst = src.to_le_bytes();
+        }
+        let surface = self.window.wl_surface();
+        surface.damage_buffer(0, 0, width as i32, height as i32);
+        surface.frame(&self.qh, FrameCallbackData(surface.clone()));
+        if buffer.attach_to(surface).is_err() {
+            return;
+        }
+        self.window.commit();
+        self.frame_pending = true;
+        self.dirty = false;
+    }
+
+    fn on_key(&mut self, event: KeyEvent) {
+        let m = self.mods;
+        let sym = event.keysym;
+        if std::env::var_os("OWLTERM_DEBUG_KEYS").is_some() {
+            eprintln!("key {:?} utf8={:?} mods={m:?}", sym, event.utf8);
+        }
+        if m.ctrl && m.shift {
+            let lower = sym.key_char().map(|c| c.to_ascii_lowercase());
+            let action = match (sym, lower) {
+                (Keysym::Return, _) | (_, Some('e')) => {
+                    Some(ClientMsg::Split(SplitDir::Horizontal))
+                }
+                (_, Some('o')) => Some(ClientMsg::Split(SplitDir::Vertical)),
+                (_, Some('w')) => Some(ClientMsg::Close),
+                (Keysym::Left, _) | (_, Some('h')) => Some(ClientMsg::Focus(Direction::Left)),
+                (Keysym::Down, _) | (_, Some('j')) => Some(ClientMsg::Focus(Direction::Down)),
+                (Keysym::Up, _) | (_, Some('k')) => Some(ClientMsg::Focus(Direction::Up)),
+                (Keysym::Right, _) | (_, Some('l')) => Some(ClientMsg::Focus(Direction::Right)),
+                _ => None,
+            };
+            if let Some(action) = action {
+                return self.send(action);
+            }
+        }
+        let key = match named_key(sym) {
+            Some(named) => Key::Named(named),
+            None => match event.utf8 {
+                Some(text) if !text.is_empty() => Key::Text(text),
+                _ => return,
+            },
+        };
+        self.send(ClientMsg::Key {
+            key,
+            mods: Mods {
+                ctrl: m.ctrl,
+                alt: m.alt,
+                shift: m.shift,
+            },
+        });
+    }
+}
+
+fn named_key(sym: Keysym) -> Option<NamedKey> {
+    Some(match sym {
+        Keysym::Return | Keysym::KP_Enter => NamedKey::Enter,
+        Keysym::BackSpace => NamedKey::Backspace,
+        Keysym::Tab | Keysym::ISO_Left_Tab => NamedKey::Tab,
+        Keysym::Escape => NamedKey::Escape,
+        Keysym::Up => NamedKey::Up,
+        Keysym::Down => NamedKey::Down,
+        Keysym::Left => NamedKey::Left,
+        Keysym::Right => NamedKey::Right,
+        Keysym::Home => NamedKey::Home,
+        Keysym::End => NamedKey::End,
+        Keysym::Prior => NamedKey::PageUp,
+        Keysym::Next => NamedKey::PageDown,
+        Keysym::Insert => NamedKey::Insert,
+        Keysym::Delete => NamedKey::Delete,
+        s if (Keysym::F1.raw()..=Keysym::F12.raw()).contains(&s.raw()) => {
+            NamedKey::F((s.raw() - Keysym::F1.raw() + 1) as u8)
+        }
+        _ => return None,
+    })
+}
+
+impl CompositorHandler for App {
+    fn scale_factor_changed(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_surface::WlSurface,
+        _: i32,
+    ) {
+    }
+    fn transform_changed(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_surface::WlSurface,
+        _: wl_output::Transform,
+    ) {
+    }
+    fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: u32) {
+        self.frame_pending = false;
+        if self.dirty {
+            self.draw();
+        }
+    }
+    fn surface_enter(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_surface::WlSurface,
+        _: &wl_output::WlOutput,
+    ) {
+    }
+    fn surface_leave(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_surface::WlSurface,
+        _: &wl_output::WlOutput,
+    ) {
+    }
+}
+
+impl OutputHandler for App {
+    fn output_state(&mut self) -> &mut OutputState {
+        &mut self.outputs
+    }
+    fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+    fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+    fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+}
+
+impl WindowHandler for App {
+    fn request_close(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &Window) {
+        // Closing the window only detaches; the shells keep running in the daemon.
+        self.exit = true;
+    }
+
+    fn configure(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &Window,
+        configure: WindowConfigure,
+        _: u32,
+    ) {
+        self.width = configure.new_size.0.map_or(self.width, |v| v.get());
+        self.height = configure.new_size.1.map_or(self.height, |v| v.get());
+        let grid = render::grid_size(&self.glyphs, self.width, self.height);
+        if !self.attached {
+            self.send(ClientMsg::Attach {
+                cols: grid.0,
+                rows: grid.1,
+            });
+            self.attached = true;
+        } else if grid != self.grid {
+            self.send(ClientMsg::Resize {
+                cols: grid.0,
+                rows: grid.1,
+            });
+        }
+        self.grid = grid;
+        self.configured = true;
+        // A configure must be answered with a new buffer even if a frame is pending.
+        self.frame_pending = false;
+        self.request_redraw();
+    }
+}
+
+impl SeatHandler for App {
+    fn seat_state(&mut self) -> &mut SeatState {
+        &mut self.seat
+    }
+    fn new_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
+    fn new_capability(
+        &mut self,
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+        seat: wl_seat::WlSeat,
+        cap: Capability,
+    ) {
+        if cap == Capability::Keyboard && self.keyboard.is_none() {
+            let repeat = Box::new(
+                |app: &mut App, _: &wl_keyboard::WlKeyboard, event: KeyEvent| app.on_key(event),
+            );
+            match self.seat.get_keyboard_with_repeat(
+                qh,
+                &seat,
+                None,
+                self.loop_handle.clone(),
+                repeat,
+            ) {
+                Ok(kb) => self.keyboard = Some(kb),
+                Err(e) => eprintln!("owlterm: keyboard: {e}"),
+            }
+        }
+    }
+    fn remove_capability(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: wl_seat::WlSeat,
+        cap: Capability,
+    ) {
+        if cap == Capability::Keyboard
+            && let Some(kb) = self.keyboard.take()
+        {
+            kb.release();
+        }
+    }
+    fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
+}
+
+impl KeyboardHandler for App {
+    fn enter(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        _: &wl_surface::WlSurface,
+        _: u32,
+        _: &[u32],
+        _: &[Keysym],
+    ) {
+    }
+    fn leave(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        _: &wl_surface::WlSurface,
+        _: u32,
+    ) {
+    }
+    fn press_key(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        _: u32,
+        event: KeyEvent,
+    ) {
+        self.on_key(event);
+    }
+    fn repeat_key(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        _: u32,
+        event: KeyEvent,
+    ) {
+        self.on_key(event);
+    }
+    fn release_key(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        _: u32,
+        _: KeyEvent,
+    ) {
+    }
+    fn update_modifiers(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        _: u32,
+        mods: Modifiers,
+        _: RawModifiers,
+        _: u32,
+    ) {
+        self.mods = mods;
+    }
+}
+
+impl ShmHandler for App {
+    fn shm_state(&mut self) -> &mut Shm {
+        &mut self.shm
+    }
+}
+
+impl ProvidesRegistryState for App {
+    fn registry(&mut self) -> &mut RegistryState {
+        &mut self.registry
+    }
+    registry_handlers![OutputState, SeatState];
+}
+
+delegate_registry!(App);
+smithay_client_toolkit::delegate_dispatch2!(App);

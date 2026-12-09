@@ -1,0 +1,452 @@
+//! The daemon owns every PTY, the terminal state and the tiling layout.
+//! Clients (UI or ctl) attach over the Unix socket or QUIC and only send
+//! input and receive snapshots.
+
+mod keys;
+mod layout;
+mod pane;
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use tokio::net::UnixListener;
+use tokio::sync::{mpsc, watch};
+
+use crate::proto::{self, ClientMsg, Layout, PaneId, PaneInfo, ServerMsg};
+use crate::transport::{self, BoxRead, BoxWrite, Paths};
+use layout::Node;
+use pane::{Pane, SpawnOpts};
+
+pub struct DaemonOpts {
+    pub paths: Paths,
+    pub quic: Option<SocketAddr>,
+    pub shell: String,
+}
+
+struct Inner {
+    panes: HashMap<PaneId, Arc<Pane>>,
+    tree: Option<Node>,
+    focused: Option<PaneId>,
+    cols: u16,
+    rows: u16,
+    next_id: PaneId,
+}
+
+pub struct Server {
+    inner: Mutex<Inner>,
+    /// Bumped on any change: pane output, layout, focus.
+    changed: Arc<watch::Sender<u64>>,
+    exited: mpsc::UnboundedSender<PaneId>,
+    shutdown: watch::Sender<bool>,
+    shell: String,
+    token: String,
+}
+
+impl Server {
+    fn bump_layout(&self) {
+        self.changed.send_modify(|g| *g += 1);
+    }
+
+    fn spawn_pane(&self, inner: &mut Inner, cols: u16, rows: u16) -> Result<PaneId> {
+        let id = inner.next_id;
+        inner.next_id += 1;
+        let opts = SpawnOpts {
+            shell: &self.shell,
+            cols,
+            rows,
+        };
+        let pane = Pane::spawn(id, opts, self.changed.clone(), self.exited.clone())?;
+        inner.panes.insert(id, pane);
+        Ok(id)
+    }
+
+    /// Makes sure there is at least one pane, as after start or after the
+    /// last shell exited.
+    fn ensure_pane(&self) -> Result<()> {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.tree.is_none() {
+            let (cols, rows) = (inner.cols, inner.rows);
+            let id = self.spawn_pane(&mut inner, cols, rows)?;
+            inner.tree = Some(Node::Leaf(id));
+            inner.focused = Some(id);
+            drop(inner);
+            self.bump_layout();
+        }
+        Ok(())
+    }
+
+    /// Recomputes rectangles and resizes every PTY to match.
+    fn relayout(&self, inner: &mut Inner) {
+        if let Some(tree) = &inner.tree {
+            for r in tree.rects(inner.cols, inner.rows) {
+                if let Some(p) = inner.panes.get(&r.id) {
+                    p.resize(r.cols, r.rows);
+                }
+            }
+        }
+    }
+
+    fn layout(&self) -> Layout {
+        let inner = self.inner.lock().unwrap();
+        let panes = inner
+            .tree
+            .as_ref()
+            .map(|t| t.rects(inner.cols, inner.rows))
+            .unwrap_or_default();
+        Layout {
+            cols: inner.cols,
+            rows: inner.rows,
+            focused: inner.focused,
+            panes,
+        }
+    }
+
+    fn resize(&self, cols: u16, rows: u16) {
+        let mut inner = self.inner.lock().unwrap();
+        (inner.cols, inner.rows) = (cols.max(2), rows.max(2));
+        self.relayout(&mut inner);
+        drop(inner);
+        self.bump_layout();
+    }
+
+    fn split(&self, dir: proto::SplitDir) -> Result<()> {
+        self.ensure_pane()?;
+        let mut inner = self.inner.lock().unwrap();
+        let Some(target) = inner.focused else {
+            bail!("no focused pane")
+        };
+        // Spawn at the future size so the shell starts with the right winsize.
+        let mut probe = inner.tree.clone().unwrap();
+        probe.split(target, PaneId::MAX, dir);
+        let r = probe
+            .rects(inner.cols, inner.rows)
+            .into_iter()
+            .find(|r| r.id == PaneId::MAX)
+            .unwrap();
+        let id = self.spawn_pane(&mut inner, r.cols, r.rows)?;
+        inner.tree.as_mut().unwrap().split(target, id, dir);
+        inner.focused = Some(id);
+        self.relayout(&mut inner);
+        drop(inner);
+        self.bump_layout();
+        Ok(())
+    }
+
+    fn remove_pane(&self, id: PaneId) {
+        let mut inner = self.inner.lock().unwrap();
+        let Some(pane) = inner.panes.remove(&id) else {
+            return;
+        };
+        pane.hangup();
+        inner.tree = inner.tree.take().and_then(|t| t.remove(id));
+        if inner.focused == Some(id) {
+            inner.focused = inner.tree.as_ref().map(Node::first_leaf);
+        }
+        self.relayout(&mut inner);
+        drop(inner);
+        self.bump_layout();
+    }
+
+    fn focus(&self, dir: proto::Direction) {
+        let mut inner = self.inner.lock().unwrap();
+        let (Some(tree), Some(from)) = (&inner.tree, inner.focused) else {
+            return;
+        };
+        if let Some(next) = layout::neighbor(&tree.rects(inner.cols, inner.rows), from, dir) {
+            inner.focused = Some(next);
+            drop(inner);
+            self.bump_layout();
+        }
+    }
+
+    fn pane(&self, id: Option<PaneId>) -> Result<Arc<Pane>> {
+        let inner = self.inner.lock().unwrap();
+        let id = id.or(inner.focused).context("no panes")?;
+        inner
+            .panes
+            .get(&id)
+            .cloned()
+            .with_context(|| format!("no pane {id}"))
+    }
+
+    fn list(&self) -> Vec<PaneInfo> {
+        let inner = self.inner.lock().unwrap();
+        let mut out: Vec<_> = inner
+            .panes
+            .values()
+            .map(|p| {
+                let (cols, rows) = p.size();
+                PaneInfo {
+                    id: p.id,
+                    cols,
+                    rows,
+                    title: p.title(),
+                    focused: inner.focused == Some(p.id),
+                }
+            })
+            .collect();
+        out.sort_by_key(|p| p.id);
+        out
+    }
+}
+
+pub async fn run(opts: DaemonOpts) -> Result<()> {
+    let paths = opts.paths;
+    paths.ensure_dir()?;
+    if tokio::net::UnixStream::connect(&paths.socket).await.is_ok() {
+        bail!(
+            "a daemon is already listening on {}",
+            paths.socket.display()
+        );
+    }
+    let _ = std::fs::remove_file(&paths.socket);
+    let unix = UnixListener::bind(&paths.socket)
+        .with_context(|| format!("binding {}", paths.socket.display()))?;
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&paths.socket, std::fs::Permissions::from_mode(0o600))?;
+    }
+
+    let token = {
+        use rand::Rng;
+        let bytes: [u8; 16] = rand::rng().random();
+        bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()
+    };
+    let quic = match opts.quic {
+        Some(addr) => {
+            let ep = transport::quic_server(addr, &paths)?;
+            transport::write_private(&paths.token, token.as_bytes())?;
+            eprintln!(
+                "owlterm daemon: QUIC on {} (cert {})",
+                ep.local_addr()?,
+                paths.cert.display()
+            );
+            Some(ep)
+        }
+        None => None,
+    };
+    eprintln!("owlterm daemon: socket {}", paths.socket.display());
+
+    let (exited_tx, mut exited_rx) = mpsc::unbounded_channel();
+    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+    let server = Arc::new(Server {
+        inner: Mutex::new(Inner {
+            panes: HashMap::new(),
+            tree: None,
+            focused: None,
+            cols: 80,
+            rows: 24,
+            next_id: 1,
+        }),
+        changed: Arc::new(watch::channel(0).0),
+        exited: exited_tx,
+        shutdown: shutdown_tx,
+        shell: opts.shell,
+        token,
+    });
+    // The terminal lives here, with or without a UI: start one shell now.
+    server.ensure_pane()?;
+
+    let srv = server.clone();
+    tokio::spawn(async move {
+        while let Some(id) = exited_rx.recv().await {
+            srv.remove_pane(id);
+        }
+    });
+
+    let quic_ep = quic.clone();
+    let srv = server.clone();
+    tokio::spawn(async move {
+        let Some(ep) = quic_ep else { return };
+        while let Some(incoming) = ep.accept().await {
+            let srv = srv.clone();
+            tokio::spawn(async move {
+                let conn = match incoming.await {
+                    Ok(c) => c,
+                    Err(e) => return eprintln!("quic handshake failed: {e}"),
+                };
+                while let Ok((send, recv)) = conn.accept_bi().await {
+                    let srv = srv.clone();
+                    tokio::spawn(async move {
+                        if let Err(e) = handle(srv, Box::new(recv), Box::new(send), true).await {
+                            eprintln!("quic client: {e:#}");
+                        }
+                    });
+                }
+            });
+        }
+    });
+
+    loop {
+        tokio::select! {
+            accepted = unix.accept() => {
+                let (stream, _) = accepted?;
+                let (rd, wr) = stream.into_split();
+                let srv = server.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = handle(srv, Box::new(rd), Box::new(wr), false).await {
+                        eprintln!("unix client: {e:#}");
+                    }
+                });
+            }
+            _ = tokio::signal::ctrl_c() => break,
+            _ = shutdown_rx.wait_for(|stop| *stop) => break,
+        }
+    }
+
+    eprintln!("owlterm daemon: shutting down");
+    for pane in server.inner.lock().unwrap().panes.values() {
+        pane.hangup();
+    }
+    if let Some(ep) = quic {
+        ep.close(0u32.into(), b"daemon shutdown");
+    }
+    let _ = std::fs::remove_file(&paths.socket);
+    let _ = std::fs::remove_file(&paths.token);
+    let _ = std::fs::remove_file(&paths.cert);
+    Ok(())
+}
+
+#[derive(Debug)]
+enum Out {
+    Msg(ServerMsg),
+    Attach,
+}
+
+async fn handle(
+    srv: Arc<Server>,
+    mut rd: BoxRead,
+    mut wr: BoxWrite,
+    need_token: bool,
+) -> Result<()> {
+    match proto::read_msg::<_, ClientMsg>(&mut rd).await? {
+        Some(ClientMsg::Hello { version, token }) => {
+            if version != proto::VERSION {
+                proto::write_msg(
+                    &mut wr,
+                    &ServerMsg::Error(format!(
+                        "protocol {version}, daemon speaks {}",
+                        proto::VERSION
+                    )),
+                )
+                .await?;
+                bail!("client protocol version {version}");
+            }
+            if need_token && token.as_deref() != Some(srv.token.as_str()) {
+                proto::write_msg(&mut wr, &ServerMsg::Error("bad token".into())).await?;
+                bail!("rejected client with a bad token");
+            }
+        }
+        Some(_) => bail!("expected Hello"),
+        None => return Ok(()),
+    }
+    proto::write_msg(
+        &mut wr,
+        &ServerMsg::Welcome {
+            version: proto::VERSION,
+        },
+    )
+    .await?;
+
+    let (tx, rx) = mpsc::unbounded_channel::<Out>();
+    let writer = tokio::spawn(writer(srv.clone(), wr, rx));
+
+    while let Some(msg) = proto::read_msg::<_, ClientMsg>(&mut rd).await? {
+        let reply = |m: ServerMsg| {
+            tx.send(Out::Msg(m))
+                .map_err(|_| anyhow::anyhow!("writer gone"))
+        };
+        let result: Result<()> = (|| {
+            match msg {
+                ClientMsg::Hello { .. } => bail!("duplicate Hello"),
+                ClientMsg::Attach { cols, rows } => {
+                    srv.ensure_pane()?;
+                    srv.resize(cols, rows);
+                    tx.send(Out::Attach)?;
+                }
+                ClientMsg::Resize { cols, rows } => srv.resize(cols, rows),
+                ClientMsg::Input { pane, data } => srv.pane(pane)?.write(data),
+                ClientMsg::Key { key, mods } => {
+                    let pane = srv.pane(None)?;
+                    pane.write(keys::encode(&key, mods, pane.app_cursor()));
+                }
+                ClientMsg::Split(dir) => srv.split(dir)?,
+                ClientMsg::Focus(dir) => srv.focus(dir),
+                ClientMsg::Close => {
+                    let pane = srv.pane(None)?;
+                    srv.remove_pane(pane.id);
+                }
+                ClientMsg::List => reply(ServerMsg::Panes(srv.list()))?,
+                ClientMsg::Dump { pane } => {
+                    let pane = srv.pane(pane)?;
+                    reply(ServerMsg::Text {
+                        pane: pane.id,
+                        text: pane.text(),
+                    })?;
+                }
+                ClientMsg::Ping => reply(ServerMsg::Pong)?,
+                ClientMsg::Shutdown => {
+                    let _ = srv.shutdown.send(true);
+                    reply(ServerMsg::Pong)?;
+                }
+            }
+            Ok(())
+        })();
+        if let Err(e) = result {
+            let _ = tx.send(Out::Msg(ServerMsg::Error(format!("{e:#}"))));
+        }
+    }
+    drop(tx);
+    let _ = writer.await;
+    Ok(())
+}
+
+/// Sends replies in order and, once attached, the latest layout and screens.
+/// Updates are latest-wins: a slow client skips frames instead of queueing
+/// them, so `yes` in a pane cannot flood it.
+async fn writer(
+    srv: Arc<Server>,
+    mut wr: BoxWrite,
+    mut rx: mpsc::UnboundedReceiver<Out>,
+) -> Result<()> {
+    let mut changed = srv.changed.subscribe();
+    let mut attached = false;
+    let mut sent_layout: Option<Layout> = None;
+    let mut sent_gen: HashMap<PaneId, u64> = HashMap::new();
+    loop {
+        tokio::select! {
+            out = rx.recv() => match out {
+                Some(Out::Msg(m)) => { proto::write_msg(&mut wr, &m).await?; continue; }
+                Some(Out::Attach) => attached = true,
+                None => return Ok(()),
+            },
+            res = changed.changed(), if attached => {
+                res?;
+                // Coalesce bursts of output into one frame.
+                tokio::time::sleep(Duration::from_millis(4)).await;
+                changed.borrow_and_update();
+            }
+        }
+
+        let layout = srv.layout();
+        if sent_layout.as_ref() != Some(&layout) {
+            proto::write_msg(&mut wr, &ServerMsg::Layout(layout.clone())).await?;
+            sent_gen.retain(|id, _| layout.panes.iter().any(|r| r.id == *id));
+            sent_layout = Some(layout.clone());
+        }
+        for r in &layout.panes {
+            let Ok(pane) = srv.pane(Some(r.id)) else {
+                continue;
+            };
+            let generation = pane.generation.load(Ordering::Relaxed);
+            if sent_gen.get(&r.id) != Some(&generation) {
+                sent_gen.insert(r.id, generation);
+                proto::write_msg(&mut wr, &ServerMsg::Screen(pane.snapshot())).await?;
+            }
+        }
+    }
+}
