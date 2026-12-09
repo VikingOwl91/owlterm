@@ -655,8 +655,11 @@ async fn handle(
                 ClientMsg::Ping => reply(ServerMsg::Pong)?,
                 ClientMsg::Paste(text) => {
                     let pane = srv.pane(None)?;
-                    srv.input_started(&pane);
-                    pane.paste(&text);
+                    if pane.paste(&text) {
+                        srv.input_started(&pane);
+                    } else {
+                        srv.notify();
+                    }
                 }
                 ClientMsg::Mouse(input) => srv.mouse(input, &mut grab),
                 ClientMsg::Copy => {

@@ -304,18 +304,21 @@ impl Pane {
         let _ = self.input.send(data);
     }
 
-    pub fn paste(&self, text: &str) {
-        let bracketed = self
-            .term
-            .lock()
-            .unwrap()
-            .mode()
-            .contains(TermMode::BRACKETED_PASTE);
+    /// Pastes into the search query while one is typed, otherwise to the
+    /// program; true for the program.
+    pub fn paste(&self, text: &str) -> bool {
+        let mut term = self.term.lock().unwrap();
+        if let Some(search) = self.search.lock().unwrap().as_mut().filter(|s| s.editing) {
+            let text = text.chars().filter(|c| !c.is_control()).collect();
+            search.apply(&mut term, Action::SearchInput(text));
+            self.generation.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        let bracketed = term.mode().contains(TermMode::BRACKETED_PASTE);
         self.write(paste_bytes(text, bracketed));
+        true
     }
 
-    /// What the program wants from the mouse, and whether the wheel should
-    /// scroll it with arrow keys (alternate screen with mode 1007).
     pub fn mode(&self) -> TermMode {
         *self.term.lock().unwrap().mode()
     }
@@ -1145,6 +1148,18 @@ mod tests {
         pane.apply(Action::SearchInput("needle".into()));
         pane.scroll(Scroll::Bottom);
         pane.snapshot();
+        pane.apply(Action::SearchCancel);
+        assert_eq!(pane.selection_text().as_deref(), Some("needle"));
+    }
+
+    #[tokio::test]
+    async fn paste_goes_into_the_search_query() {
+        let pane = haystack().await;
+        pane.apply(Action::SearchStart(Direction::Left));
+        assert!(!pane.paste("nee\ndle"));
+        // The bar shows the end of what does not fit: the query, newline
+        // dropped.
+        assert_eq!(rows(&pane.snapshot())[3], "ward Search: needle ");
         pane.apply(Action::SearchCancel);
         assert_eq!(pane.selection_text().as_deref(), Some("needle"));
     }
