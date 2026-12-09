@@ -22,6 +22,10 @@ pub async fn connect(target: &Target) -> Result<Conn> {
     proto::write_msg(&mut conn.wr, &hello).await?;
     match proto::read_msg::<_, ServerMsg>(&mut conn.rd).await? {
         Some(ServerMsg::Welcome { .. }) => Ok(conn),
+        // The daemon outlives upgrades of the binary that started it.
+        Some(ServerMsg::Error(e)) if e.starts_with("protocol ") => {
+            bail!("daemon refused: {e}; restart it with `owlterm daemon stop`")
+        }
         Some(ServerMsg::Error(e)) => bail!("daemon refused: {e}"),
         Some(other) => bail!("unexpected handshake reply: {other:?}"),
         None => bail!("daemon closed the connection during the handshake"),

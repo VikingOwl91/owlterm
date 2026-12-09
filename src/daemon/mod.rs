@@ -458,6 +458,7 @@ async fn handle(
                     })?;
                 }
                 ClientMsg::Ping => reply(ServerMsg::Pong)?,
+                ClientMsg::Paste(text) => srv.pane(None)?.paste(&text),
                 ClientMsg::Shutdown => {
                     let _ = srv.shutdown.send(true);
                     reply(ServerMsg::Pong)?;

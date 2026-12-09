@@ -5,6 +5,7 @@
 //! runtime in a second thread, bridged by a calloop channel inbound and a
 //! tokio mpsc outbound.
 
+mod clipboard;
 mod render;
 
 use std::collections::HashMap;
@@ -13,6 +14,8 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState, FrameCallbackData};
+use smithay_client_toolkit::data_device_manager::DataDeviceManagerState;
+use smithay_client_toolkit::data_device_manager::data_device::DataDevice;
 use smithay_client_toolkit::output::{OutputHandler, OutputState};
 use smithay_client_toolkit::reexports::calloop::{EventLoop, LoopHandle, channel};
 use smithay_client_toolkit::reexports::calloop_wayland_source::WaylandSource;
@@ -139,6 +142,8 @@ pub fn run(paths: Paths, args: UiArgs) -> Result<()> {
         window,
         keyboard: None,
         released_keyboards: Vec::new(),
+        data_manager: DataDeviceManagerState::bind(&globals, &qh).ok(),
+        data_device: None,
         mods: Modifiers::default(),
         glyphs,
         width: 800,
@@ -216,6 +221,9 @@ struct App {
     keyboard: Option<wl_keyboard::WlKeyboard>,
     /// Released keyboards, dropped after dispatch: see remove_capability.
     released_keyboards: Vec<wl_keyboard::WlKeyboard>,
+    /// Clipboard access; None if the compositor lacks wl_data_device_manager.
+    data_manager: Option<DataDeviceManagerState>,
+    data_device: Option<DataDevice>,
     mods: Modifiers,
     glyphs: Glyphs,
     width: u32,
@@ -356,6 +364,7 @@ impl App {
                 }
                 (_, Some('o')) => Some(ClientMsg::Split(SplitDir::Vertical)),
                 (_, Some('w')) => Some(ClientMsg::Close),
+                (_, Some('v')) => return self.paste(),
                 (Keysym::Left, _) | (_, Some('h')) => Some(ClientMsg::Focus(Direction::Left)),
                 (Keysym::Down, _) | (_, Some('j')) => Some(ClientMsg::Focus(Direction::Down)),
                 (Keysym::Up, _) | (_, Some('k')) => Some(ClientMsg::Focus(Direction::Up)),
@@ -506,6 +515,12 @@ impl SeatHandler for App {
         seat: wl_seat::WlSeat,
         cap: Capability,
     ) {
+        if cap == Capability::Keyboard && self.data_device.is_none() {
+            self.data_device = self
+                .data_manager
+                .as_ref()
+                .map(|m| m.get_data_device(qh, &seat));
+        }
         if cap == Capability::Keyboard && self.keyboard.is_none() {
             let repeat = Box::new(
                 |app: &mut App, _: &wl_keyboard::WlKeyboard, event: KeyEvent| app.on_key(event),

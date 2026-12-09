@@ -56,6 +56,7 @@ Keys in the window:
 | Ctrl+Shift+Enter / Ctrl+Shift+E | split, new pane to the right |
 | Ctrl+Shift+O | split, new pane below |
 | Ctrl+Shift+W | close focused pane |
+| Ctrl+Shift+V | paste the clipboard (bracketed when the program asks for it) |
 | Ctrl+Shift+arrows / H J K L | move focus |
 
 Closing the window only detaches; the shells keep running. Typing `exit` in
@@ -100,7 +101,7 @@ end
 
 - One layout shared by all clients; the last client to resize sets the size.
 - Full-screen snapshots per pane on change (coalesced, latest wins), no diffs.
-- No scrollback view, selection, clipboard, mouse, or HiDPI scaling.
+- No scrollback view, selection, copying, mouse, or HiDPI scaling.
 - Fonts come from fontconfig: the `monospace` font with its bold and
   italic faces, and fontconfig's fallback order for missing glyphs. Styles
   the family lacks are synthesized, as are all styles with `OWLTERM_FONT`.

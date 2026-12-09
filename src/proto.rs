@@ -6,7 +6,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub type PaneId = u32;
 
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 const MAX_FRAME: usize = 16 << 20;
 
 /// How a pane is split. `Horizontal` puts the new pane to the right,
@@ -93,6 +93,8 @@ pub enum ClientMsg {
     },
     Ping,
     Shutdown,
+    /// Clipboard text for the focused pane.
+    Paste(String),
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]

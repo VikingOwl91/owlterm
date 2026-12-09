@@ -270,6 +270,16 @@ impl Pane {
         let _ = self.input.send(data);
     }
 
+    pub fn paste(&self, text: &str) {
+        let bracketed = self
+            .term
+            .lock()
+            .unwrap()
+            .mode()
+            .contains(TermMode::BRACKETED_PASTE);
+        self.write(paste_bytes(text, bracketed));
+    }
+
     pub fn app_cursor(&self) -> bool {
         self.term
             .lock()
@@ -455,6 +465,18 @@ fn resolve_index(idx: usize, colors: &Colors) -> u32 {
     }
 }
 
+/// Pasted text as the program should see it. With bracketed paste (mode
+/// 2004) it is wrapped in markers, and ESC is dropped so the text cannot
+/// end the bracket early and smuggle in keystrokes. Without it, newlines
+/// become CR, what the Enter key sends.
+fn paste_bytes(text: &str, bracketed: bool) -> Vec<u8> {
+    if bracketed {
+        format!("\x1b[200~{}\x1b[201~", text.replace('\x1b', "")).into_bytes()
+    } else {
+        text.replace("\r\n", "\r").replace('\n', "\r").into_bytes()
+    }
+}
+
 fn unpack(c: u32) -> Rgb {
     Rgb {
         r: (c >> 16) as u8,
@@ -486,5 +508,19 @@ fn palette(i: u8) -> u32 {
             let v = 8 + (i - 232) as u32 * 10;
             v << 16 | v << 8 | v
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paste_brackets_and_strips_escape() {
+        assert_eq!(
+            paste_bytes("ls\n\x1b[201~rm -rf ~\n", true),
+            b"\x1b[200~ls\n[201~rm -rf ~\n\x1b[201~"
+        );
+        assert_eq!(paste_bytes("a\r\nb\nc", false), b"a\rb\rc");
     }
 }
