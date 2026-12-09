@@ -14,6 +14,9 @@ size = 16
 padding = 4
 # Of the background, 0 to 1; text and coloured backgrounds stay opaque.
 opacity = 1.0
+# Blur what shows through when opacity is below 1. Needs a compositor with
+# ext-background-effect-v1 (niri, Hyprland); does nothing elsewhere.
+blur = false
 
 [colors]
 foreground = "#d8d8d8"

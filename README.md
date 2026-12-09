@@ -202,7 +202,8 @@ defaults. What works:
 | `font.family` | family name, `monospace` by default and if not installed |
 | `font.size` | logical pixels; `--font-size` overrides it |
 | `window.padding` | space around the grid, logical pixels |
-| `window.opacity` | of the background and padding, 0 to 1; text, the cursor and coloured cell backgrounds stay opaque, and compositors can blur what shows through |
+| `window.opacity` | of the background and padding, 0 to 1; text, the cursor and coloured cell backgrounds stay opaque |
+| `window.blur` | `true` blurs what shows through a translucent background, on compositors with `ext-background-effect-v1` (niri, Hyprland); elsewhere it does nothing |
 | `colors.foreground`, `colors.background` | `"#rrggbb"`; a set background also fills the padding and the gaps between panes (`#101010` otherwise) |
 | `colors.normal.*`, `colors.bright.*` | the 16 ANSI colours, `black` to `white` |
 | `scrollback.lines` | history per pane, up to 100000 |
@@ -222,7 +223,7 @@ Keybindings are not configurable.
 Windows watch the config directory (with inotify, so a save that renames
 a new file over the old one counts, and a directory made later is found)
 and apply the file 50 ms after it stops changing: font, padding, colours,
-opacity and cursor at once, `scrollback.lines` as described below.
+opacity, blur and cursor at once, `scrollback.lines` as described below.
 Ctrl+Shift+R reads it again by hand. A file that no longer loads keeps
 the settings in use and shows why; a fixed one clears that line. Where
 inotify is not available the window looks at the file once a second.
@@ -248,6 +249,14 @@ Programs asking for the colours (OSC 4, 10, 11) get the configured ones.
 - New output moving a focused search match drops the focus (the other
   matches stay highlighted).
 - No primary selection (middle-click paste).
+- Blur uses only `ext-background-effect-v1`, not KDE's older
+  `org_kde_kwin_blur`. How strong the blur is, and whether the compositor
+  applies it at all, is the compositor's choice.
+- niri fills the space behind a window with its focus ring colour, so
+  `window.opacity` shows that colour, blurred or not, until a window rule
+  sets `draw-border-with-background false` (match `app-id="dev.owlterm.Owlterm"`).
+  Its blur then shows the wallpaper, not the windows below, unless the rule
+  also has `background-effect { xray false; }`.
 - Hovering an OSC 8 link does not show where it leads, and a link opens
   only with the pointer; from the keyboard, select it in vi mode and copy
   it.

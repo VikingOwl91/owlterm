@@ -33,8 +33,10 @@ pub struct Font {
 pub struct Window {
     /// Space around the grid, in logical pixels.
     pub padding: Option<u32>,
-    /// Reserved: not implemented yet.
+    /// Of the background, 0 to 1.
     pub opacity: Option<f32>,
+    /// Blur what shows through a translucent background.
+    pub blur: Option<bool>,
 }
 
 #[derive(Deserialize, Debug, Default)]
@@ -305,5 +307,13 @@ mod tests {
         assert_eq!(config.cursor.blink, Some(true));
         let err = Config::parse("[cursor]\nstyle = \"bar\"\n").unwrap_err();
         assert!(err.line.contains("bar"), "{err:?}");
+    }
+
+    #[test]
+    fn window_settings_parse() {
+        let config = Config::parse("[window]\nopacity = 0.8\nblur = true\n").unwrap();
+        assert_eq!(config.window.opacity, Some(0.8));
+        assert_eq!(config.window.blur, Some(true));
+        assert!(Config::parse("[window]\nblur = 1\n").is_err());
     }
 }

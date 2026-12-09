@@ -5,6 +5,7 @@
 //! runtime in a second thread, bridged by a calloop channel inbound and a
 //! tokio mpsc outbound.
 
+mod blur;
 mod clipboard;
 mod config;
 mod keyboard;
@@ -202,6 +203,7 @@ pub fn run(paths: Paths, args: UiArgs) -> Result<()> {
     window.set_app_id(&args.app_id);
     window.set_min_size(Some((200, 120)));
     let scaling = scale::Scaling::new(&globals, &qh, window.wl_surface());
+    let blur = blur::Blur::new(&globals, &qh, window.wl_surface());
     window.commit();
 
     let loaded = config::Config::load();
@@ -241,6 +243,8 @@ pub fn run(paths: Paths, args: UiArgs) -> Result<()> {
         window_bg: window_bg(config),
         palette: Palette::new(&config.term()),
         alpha: alpha(config),
+        blur_wanted: config.window.blur.unwrap_or(false),
+        blur,
         cursor_shape: config.cursor_shape(),
         cursor_blink: config.cursor.blink.unwrap_or(false),
         focused: false,
@@ -398,6 +402,9 @@ struct App {
     blink: Blink,
     /// The size the opaque region was last set for; None if unset.
     opaque: Option<(u32, u32)>,
+    /// `window.blur`: blur what shows through a translucent background.
+    blur_wanted: bool,
+    blur: blur::Blur,
     compositor: CompositorState,
     /// The config file as last read, to see when it changes.
     config_stamp: Option<config::Stamp>,
@@ -578,6 +585,8 @@ impl App {
             *dst = src.to_le_bytes();
         }
         self.update_opaque_region();
+        let blurred = (self.blur_wanted && self.alpha < 255).then_some((self.width, self.height));
+        self.blur.update(&self.compositor, blurred);
         let surface = self.window.wl_surface();
         self.scaling.present(surface, self.width, self.height);
         for r in damage {
@@ -944,6 +953,7 @@ impl App {
         self.window_bg = window_bg(config);
         self.palette = Palette::new(&config.term());
         self.alpha = alpha(config);
+        self.blur_wanted = config.window.blur.unwrap_or(false);
         self.cursor_shape = config.cursor_shape();
         self.cursor_blink = config.cursor.blink.unwrap_or(false);
         self.restart_blink();
