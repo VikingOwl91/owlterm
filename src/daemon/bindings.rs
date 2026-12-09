@@ -1,7 +1,9 @@
 //! Keys owlterm keeps for itself instead of sending them to the program:
-//! scrolling, and vi mode, which takes every key while it is on.
+//! scrolling, search, and vi mode, which takes every key while it is on,
+//! as typing a search query does.
 
 use alacritty_terminal::grid::Scroll;
+use alacritty_terminal::index::Direction;
 use alacritty_terminal::selection::SelectionType;
 use alacritty_terminal::vi_mode::ViMotion;
 
@@ -14,9 +16,11 @@ pub struct Mode {
     /// keys owlterm leaves alone.
     pub alt_screen: bool,
     pub vi: bool,
+    /// A search query is being typed.
+    pub search: bool,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub enum Action {
     /// Moves the view only.
     Scroll(Scroll),
@@ -30,6 +34,22 @@ pub enum Action {
     /// Copies the selection and drops it.
     Copy,
     ClearSelection,
+    SearchStart(Direction),
+    SearchInput(String),
+    SearchBackspace,
+    SearchDeleteWord,
+    SearchClear,
+    /// Enter and Shift+Enter outside vi mode.
+    SearchFocus {
+        forward: bool,
+    },
+    /// Enter in vi mode.
+    SearchConfirm,
+    SearchCancel,
+    /// n and N in vi mode.
+    SearchNext {
+        forward: bool,
+    },
     /// Taken, but does nothing (an unbound key in vi mode).
     Ignore,
 }
@@ -50,8 +70,16 @@ pub fn action(input: &KeyInput, mode: Mode) -> Option<Action> {
         return None;
     }
     let m = input.mods;
-    if m.ctrl && m.shift && !m.alt && !m.logo && input.key == Key::Char(' ') {
-        return Some(Action::ToggleVi);
+    if mode.search {
+        return Some(search(input, mode.vi));
+    }
+    if m.ctrl && m.shift && !m.alt && !m.logo {
+        match input.key {
+            Key::Char(' ') => return Some(Action::ToggleVi),
+            Key::Char('f') => return Some(Action::SearchStart(Direction::Right)),
+            Key::Char('b') => return Some(Action::SearchStart(Direction::Left)),
+            _ => {}
+        }
     }
     if mode.vi {
         return Some(vi(input).unwrap_or(Action::Ignore));
@@ -122,6 +150,10 @@ fn vi(input: &KeyInput) -> Option<Action> {
             'V' => A::ToggleSelection(SelectionType::Lines),
             'y' => A::Copy,
             'i' => A::ToggleVi,
+            '/' => A::SearchStart(Direction::Right),
+            '?' => A::SearchStart(Direction::Left),
+            'n' => A::SearchNext { forward: true },
+            'N' => A::SearchNext { forward: false },
             _ => return None,
         });
     }
@@ -142,6 +174,31 @@ fn vi(input: &KeyInput) -> Option<Action> {
     })
 }
 
+/// Keys while a search query is typed: all taken, text goes into the query.
+fn search(input: &KeyInput, vi: bool) -> Action {
+    let m = input.mods;
+    if m.ctrl && !m.alt {
+        return match input.key {
+            Key::Char('c') => Action::SearchCancel,
+            Key::Char('u') => Action::SearchClear,
+            Key::Char('w') => Action::SearchDeleteWord,
+            Key::Char('h') => Action::SearchBackspace,
+            _ => Action::Ignore,
+        };
+    }
+    match input.key {
+        Key::Named(NamedKey::Escape) => Action::SearchCancel,
+        Key::Named(NamedKey::Enter) if vi => Action::SearchConfirm,
+        Key::Named(NamedKey::Enter) => Action::SearchFocus { forward: !m.shift },
+        Key::Named(NamedKey::Backspace) => Action::SearchBackspace,
+        _ if m.alt || m.logo => Action::Ignore,
+        _ if !input.text.is_empty() && !input.text.chars().any(char::is_control) => {
+            Action::SearchInput(input.text.clone())
+        }
+        _ => Action::Ignore,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -158,10 +215,12 @@ mod tests {
     const NORMAL: Mode = Mode {
         alt_screen: false,
         vi: false,
+        search: false,
     };
-    const VI: Mode = Mode {
-        alt_screen: false,
-        vi: true,
+    const VI: Mode = Mode { vi: true, ..NORMAL };
+    const SEARCH: Mode = Mode {
+        search: true,
+        ..NORMAL
     };
 
     fn key(key: NamedKey, mods: Mods) -> KeyInput {
@@ -188,7 +247,7 @@ mod tests {
         // Full-screen programs get them, and so do unshifted keys.
         let alt = Mode {
             alt_screen: true,
-            vi: false,
+            ..NORMAL
         };
         assert_eq!(scroll(&key(NamedKey::PageUp, SHIFT), alt), None);
         assert_eq!(
@@ -269,5 +328,70 @@ mod tests {
             ..typed('j', "", none)
         };
         assert_eq!(name(&release, VI), "");
+    }
+
+    #[test]
+    fn search() {
+        let none = Mods::default();
+        let ctrl = Mods { ctrl: true, ..none };
+        let ctrl_shift = Mods {
+            shift: true,
+            ..ctrl
+        };
+        assert_eq!(
+            name(&typed('f', "\x06", ctrl_shift), NORMAL),
+            "SearchStart(Right)"
+        );
+        assert_eq!(
+            name(&typed('b', "\x02", ctrl_shift), VI),
+            "SearchStart(Left)"
+        );
+        // Full-screen programs do not keep these.
+        let alt = Mode {
+            alt_screen: true,
+            ..NORMAL
+        };
+        assert_eq!(
+            name(&typed('f', "\x06", ctrl_shift), alt),
+            "SearchStart(Right)"
+        );
+        // de: / on Shift+7, ? on Shift+ß.
+        assert_eq!(name(&typed('7', "/", SHIFT), VI), "SearchStart(Right)");
+        assert_eq!(name(&typed('ß', "?", SHIFT), VI), "SearchStart(Left)");
+        assert_eq!(
+            name(&typed('n', "N", SHIFT), VI),
+            "SearchNext { forward: false }"
+        );
+        // Typing the query: text goes in, Space and AltGr text included.
+        assert_eq!(name(&typed('a', "a", none), SEARCH), "SearchInput(\"a\")");
+        assert_eq!(name(&typed(' ', " ", none), SEARCH), "SearchInput(\" \")");
+        assert_eq!(name(&typed('q', "@", none), SEARCH), "SearchInput(\"@\")");
+        assert_eq!(
+            name(&key(NamedKey::Backspace, none), SEARCH),
+            "SearchBackspace"
+        );
+        assert_eq!(name(&typed('w', "\x17", ctrl), SEARCH), "SearchDeleteWord");
+        assert_eq!(name(&typed('c', "\x03", ctrl), SEARCH), "SearchCancel");
+        assert_eq!(name(&key(NamedKey::Escape, none), SEARCH), "SearchCancel");
+        assert_eq!(
+            name(&key(NamedKey::Enter, none), SEARCH),
+            "SearchFocus { forward: true }"
+        );
+        assert_eq!(
+            name(&key(NamedKey::Enter, SHIFT), SEARCH),
+            "SearchFocus { forward: false }"
+        );
+        let vi_search = Mode { vi: true, ..SEARCH };
+        assert_eq!(
+            name(&key(NamedKey::Enter, none), vi_search),
+            "SearchConfirm"
+        );
+        // Vi mode keys and the vi toggle do not apply while typing.
+        assert_eq!(
+            name(&typed('j', "j", none), vi_search),
+            "SearchInput(\"j\")"
+        );
+        assert_eq!(name(&typed(' ', "\0", ctrl_shift), SEARCH), "Ignore");
+        assert_eq!(name(&key(NamedKey::Up, none), SEARCH), "Ignore");
     }
 }

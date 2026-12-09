@@ -58,6 +58,7 @@ Keys in the window:
 | Ctrl+Shift+W | close focused pane |
 | Shift+PageUp / PageDown | scroll the history by a page |
 | Shift+Home / End | scroll to the top or bottom of the history |
+| Ctrl+Shift+F / B | search forward / backward (regex) |
 | Ctrl+Shift+Space | vi mode: move, select and copy with the keyboard |
 | Ctrl+Shift+C | copy the selection |
 | Ctrl+Shift+V | paste the clipboard (bracketed when the program asks for it) |
@@ -113,6 +114,15 @@ characters, lines, a block or words; `y` copies; Esc drops the selection;
 `i`, Ctrl+C or Ctrl+Shift+Space leave. Letters and symbols follow the
 keyboard layout.
 
+Search (Ctrl+Shift+F, Ctrl+Shift+B, or `/` and `?` in vi mode) takes a
+regex and jumps to the nearest match while you type; matches in view are
+highlighted, the current one underlined. Enter and Shift+Enter go to the
+next and previous match, Esc ends the search and selects the current
+match, so Ctrl+Shift+C copies it. In vi mode Enter puts the cursor on the
+match and `n`/`N` go on from there. Ctrl+U clears the query, Ctrl+W
+deletes a word. The daemon searches, so remote clients only get the
+screen.
+
 Drag with the left button to select, double-click for a word, triple-click
 for a line, hold Ctrl for a block. Typing drops the selection. Programs
 that ask for the mouse (xterm modes 1000, 1002, 1003 with the default,
@@ -139,8 +149,10 @@ end
 
 - One layout shared by all clients; the last client to resize sets the size.
 - Full-screen snapshots per pane on change (coalesced, latest wins), no diffs.
-- Scroll position, selection and vi mode are per pane and shared by all
-  clients.
+- Scroll position, selection, vi mode and search are per pane and shared
+  by all clients.
+- New output moving a focused search match drops the focus (the other
+  matches stay highlighted).
 - No primary selection (middle-click paste) or HiDPI scaling.
 - Fonts come from fontconfig: the `monospace` font with its bold and
   italic faces, and fontconfig's fallback order for missing glyphs. Styles

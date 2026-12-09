@@ -7,6 +7,7 @@ mod keys;
 mod layout;
 mod mouse;
 mod pane;
+mod search;
 mod xtversion;
 
 use std::collections::HashMap;
@@ -614,12 +615,7 @@ async fn handle(
                             return Ok(());
                         }
                     } else {
-                        let mode = pane.mode();
-                        let mode = bindings::Mode {
-                            alt_screen: mode.contains(TermMode::ALT_SCREEN),
-                            vi: mode.contains(TermMode::VI),
-                        };
-                        if let Some(action) = bindings::action(&input, mode) {
+                        if let Some(action) = bindings::action(&input, pane.binding_mode()) {
                             if !consumed.contains(&input.key) {
                                 consumed.push(input.key);
                             }

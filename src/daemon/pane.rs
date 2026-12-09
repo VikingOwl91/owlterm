@@ -24,7 +24,8 @@ use anyhow::{Context, Result};
 use tokio::io::unix::AsyncFd;
 use tokio::sync::{broadcast, mpsc, watch};
 
-use super::bindings::{Action, Jump};
+use super::bindings::{self, Action, Jump};
+use super::search::Search;
 use super::{keys, xtversion};
 use crate::proto::{self, PaneId, Screen};
 
@@ -110,6 +111,8 @@ pub struct Pane {
     pid: u32,
     /// Requested size; applied once it has been stable for `RESIZE_SETTLE`.
     resize_req: watch::Sender<(u16, u16)>,
+    /// Locked after `term`, never before.
+    search: Mutex<Option<Search>>,
 }
 
 /// How long a requested size must hold before the grid is reflowed and the
@@ -207,6 +210,7 @@ impl Pane {
             master: master.clone(),
             pid,
             resize_req: watch::channel((opts.cols, opts.rows)).0,
+            search: Mutex::new(None),
         });
 
         let resizer = Arc::downgrade(&pane);
@@ -315,14 +319,32 @@ impl Pane {
         *self.term.lock().unwrap().mode()
     }
 
+    /// Which key bindings apply.
+    pub fn binding_mode(&self) -> bindings::Mode {
+        let term = self.term.lock().unwrap();
+        let mode = term.mode();
+        bindings::Mode {
+            alt_screen: mode.contains(TermMode::ALT_SCREEN),
+            vi: mode.contains(TermMode::VI),
+            search: self
+                .search
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|s| s.editing),
+        }
+    }
+
     /// Carries out a key binding. Returns text to copy, if it copied.
     pub fn apply(&self, action: Action) -> Option<String> {
         let mut term = self.term.lock().unwrap();
+        let mut search = self.search.lock().unwrap();
         let mut copied = None;
         match action {
             Action::Scroll(scroll) => term.scroll_display(scroll),
             Action::ToggleVi => {
                 if term.mode().contains(TermMode::VI) {
+                    *search = None;
                     term.toggle_vi_mode();
                     term.scroll_display(Scroll::Bottom);
                 } else {
@@ -338,6 +360,23 @@ impl Pane {
                 term.selection = None;
             }
             Action::ClearSelection => term.selection = None,
+            Action::SearchStart(direction) => *search = Some(Search::start(&term, direction)),
+            Action::SearchCancel => {
+                if let Some(s) = search.take() {
+                    s.cancel(&mut term);
+                }
+            }
+            action @ (Action::SearchInput(_)
+            | Action::SearchBackspace
+            | Action::SearchDeleteWord
+            | Action::SearchClear
+            | Action::SearchFocus { .. }
+            | Action::SearchConfirm
+            | Action::SearchNext { .. }) => {
+                if let Some(s) = search.as_mut() {
+                    s.apply(&mut term, action);
+                }
+            }
             Action::Ignore => return None,
         }
         self.generation.fetch_add(1, Ordering::Relaxed);
@@ -458,6 +497,47 @@ impl Pane {
         let term = self.term.lock().unwrap();
         let mut screen = self.screen(&term);
         let offset = term.grid().display_offset();
+        let rows = term.screen_lines();
+        if let Some(search) = self.search.lock().unwrap().as_mut() {
+            let (matches, focused) = search.visible(&term);
+            let to_cell = |point: Point| {
+                point_to_viewport(offset, point)
+                    .filter(|p| p.line < rows)
+                    .map(|p| p.line * term.columns() + p.column.0)
+            };
+            for m in &matches {
+                let focus = focused.as_ref() == Some(m);
+                let (bg, flags) = if focus {
+                    (FOCUSED_MATCH_BG, proto::FLAG_UNDERLINE)
+                } else {
+                    (MATCH_BG, 0)
+                };
+                // A match may wrap and start above or end below the view.
+                let first = to_cell(*m.start()).unwrap_or(0);
+                let last = to_cell(*m.end()).unwrap_or(screen.cells.len() - 1);
+                for cell in &mut screen.cells[first..=last] {
+                    cell.fg = MATCH_FG;
+                    cell.bg = bg;
+                    cell.flags |= flags;
+                }
+            }
+            if search.editing {
+                let colors = term.colors();
+                let fg = resolve_index(NamedColor::Background as usize, colors);
+                let bg = resolve_index(NamedColor::Foreground as usize, colors);
+                // The bar covers the last row, or the first when the focused
+                // match is there.
+                let on_last = focused
+                    .as_ref()
+                    .and_then(|m| point_to_viewport(offset, *m.start()))
+                    .is_some_and(|p| p.line + 1 == rows);
+                let row = if on_last { 0 } else { rows - 1 };
+                let prompt = search.prompt();
+                bar(&mut screen, row, &prompt, fg, bg);
+                let col = prompt.chars().count().min(usize::from(screen.cols) - 1);
+                screen.cursor = Some((col as u16, row as u16));
+            }
+        }
         let vi = term.mode().contains(TermMode::VI);
         if offset > 0 || vi {
             let colors = term.colors();
@@ -581,6 +661,11 @@ fn set_nonblocking(fd: &OwnedFd) -> Result<()> {
 }
 
 const DEFAULT_FG: u32 = 0xd8d8d8;
+/// Search matches: black on blue (8.3:1), the focused one black on orange
+/// (12.6:1) and underlined, so it does not stand out by colour alone.
+const MATCH_FG: u32 = 0x000000;
+const MATCH_BG: u32 = 0x7aa6da;
+const FOCUSED_MATCH_BG: u32 = 0xf4bf75;
 const DEFAULT_BG: u32 = 0x1c1c1c;
 
 fn pack(rgb: Rgb) -> u32 {
@@ -711,6 +796,23 @@ fn toggle_selection(term: &mut Term<Listener>, ty: SelectionType) {
     }
 }
 
+/// Fills row `row` of the screen with `text`, left-aligned, in the given
+/// colours; a text too long for it shows its end.
+fn bar(screen: &mut Screen, row: usize, text: &str, fg: u32, bg: u32) {
+    let cols = usize::from(screen.cols);
+    let chars: Vec<char> = text.chars().collect();
+    let shown = &chars[chars.len().saturating_sub(cols - 1)..];
+    let cells = &mut screen.cells[row * cols..(row + 1) * cols];
+    for (i, cell) in cells.iter_mut().enumerate() {
+        *cell = proto::Cell {
+            ch: shown.get(i).copied().unwrap_or(' '),
+            fg,
+            bg,
+            flags: 0,
+        };
+    }
+}
+
 /// Writes `text` right-aligned into row `row` of the screen, in the given
 /// colours, as far as it fits.
 fn overlay(screen: &mut Screen, row: usize, text: &str, fg: u32, bg: u32) {
@@ -773,6 +875,7 @@ fn reply_text(reply: Reply, term: &Term<Listener>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alacritty_terminal::index::Direction;
 
     #[test]
     fn paste_brackets_and_strips_escape() {
@@ -962,6 +1065,87 @@ mod tests {
         let screen = pane.snapshot();
         assert_eq!(screen.cursor, Some((11, 1)));
         assert!(!row0(&screen).contains("VI"));
+    }
+
+    fn rows(screen: &Screen) -> Vec<String> {
+        screen
+            .cells
+            .chunks(usize::from(screen.cols))
+            .map(|row| row.iter().map(|c| c.ch).collect())
+            .collect()
+    }
+
+    /// 30 lines in a 4-line pane, "needle" on lines 5 and 25.
+    async fn haystack() -> Arc<Pane> {
+        let lines: String = (1..=30)
+            .map(|i| match i {
+                5 | 25 => format!("needle {i}\\n"),
+                _ => format!("line {i}\\n"),
+            })
+            .collect();
+        pane_showing(&lines, "line 30").await
+    }
+
+    #[tokio::test]
+    async fn search_finds_focuses_and_selects() {
+        let pane = haystack().await;
+        pane.apply(Action::SearchStart(Direction::Left));
+        assert!(pane.binding_mode().search);
+        let screen = pane.snapshot();
+        assert_eq!(rows(&screen)[3], format!("{:<20}", "Backward Search:"));
+        assert_eq!(screen.cursor, Some((17, 3)));
+        pane.apply(Action::SearchInput("needle".into()));
+        // The nearest match above is in view, focused: highlighted and
+        // underlined.
+        let screen = pane.snapshot();
+        let row = rows(&screen)
+            .iter()
+            .position(|r| r.starts_with("needle 25"))
+            .unwrap();
+        let cells = &screen.cells[row * 20..row * 20 + 7];
+        assert!(
+            cells[..6]
+                .iter()
+                .all(|c| c.bg == FOCUSED_MATCH_BG && c.flags & proto::FLAG_UNDERLINE != 0)
+        );
+        assert_ne!(cells[6].bg, FOCUSED_MATCH_BG);
+        // Enter goes on in the search's direction.
+        pane.apply(Action::SearchFocus { forward: true });
+        let screen = pane.snapshot();
+        assert!(rows(&screen).iter().any(|r| r.starts_with("needle 5")));
+        // Esc makes the focused match the selection and ends the search.
+        pane.apply(Action::SearchCancel);
+        assert!(!pane.binding_mode().search);
+        assert_eq!(pane.selection_text().as_deref(), Some("needle"));
+        assert!(pane.snapshot().cells.iter().all(|c| c.bg != MATCH_BG));
+    }
+
+    #[tokio::test]
+    async fn vi_search_with_n_and_n() {
+        let pane = haystack().await;
+        pane.apply(Action::ToggleVi);
+        pane.apply(Action::SearchStart(Direction::Right));
+        // Not a valid regex yet: no matches, no harm.
+        pane.apply(Action::SearchInput("(".into()));
+        pane.apply(Action::SearchBackspace);
+        pane.apply(Action::SearchInput("needle".into()));
+        pane.apply(Action::SearchConfirm);
+        assert!(!pane.binding_mode().search);
+        let cursor_line = |pane: &Pane| {
+            let screen = pane.snapshot();
+            let (_, row) = screen.cursor.unwrap();
+            rows(&screen)[usize::from(row)].clone()
+        };
+        // Forward from the bottom wraps to the top.
+        assert!(cursor_line(&pane).starts_with("needle 5"));
+        pane.apply(Action::SearchNext { forward: true });
+        assert!(cursor_line(&pane).starts_with("needle 25"));
+        pane.apply(Action::SearchNext { forward: false });
+        assert!(cursor_line(&pane).starts_with("needle 5"));
+        // Matches stay highlighted until vi mode ends.
+        assert!(pane.snapshot().cells.iter().any(|c| c.bg == MATCH_BG));
+        pane.apply(Action::ToggleVi);
+        assert!(pane.snapshot().cells.iter().all(|c| c.bg != MATCH_BG));
     }
 
     #[test]
