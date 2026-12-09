@@ -11,21 +11,21 @@ use swash::zeno::{Angle, Transform};
 use swash::{CacheKey, FontRef};
 
 use crate::palette::Palette;
-#[cfg(test)]
-use crate::proto::PaneRect;
 use crate::proto::{
-    CursorShape, FLAG_BOLD, FLAG_ITALIC, FLAG_WIDE, Layout, PaneId, Screen, Underline,
+    CursorShape, FLAG_BOLD, FLAG_ITALIC, FLAG_WIDE, Layout, PaneId, PaneRect, Screen, Underline,
 };
 
 /// Space around the grid, in logical pixels, unless configured.
 pub const PADDING: u32 = 4;
 /// Around and between the panes, unless a background is configured.
 pub const WINDOW_BG: u32 = 0x101010;
+/// The focused pane's dividers: 4.8:1 on the default background.
 const ACCENT: u32 = 0x5f87d7;
+/// Other dividers: over 3:1 on the default and the window background.
+const DIVIDER: u32 = 0x6c6c6c;
 /// The banner: black on amber, 12.6:1.
 const BANNER_FG: u32 = 0x000000;
 const BANNER_BG: u32 = 0xf4bf75;
-const INACTIVE_BORDER: u32 = 0x303030;
 
 /// A font face with its file contents. swash parses lazily, so loading is
 /// a file read; the cache key is kept so swash's caches recognise the face.
@@ -523,23 +523,32 @@ impl Canvas {
             },
         };
         let (cw, ch) = cell;
-        let (border, line) = (glyphs.px(2), glyphs.px(1));
-        for rect in &layout.panes {
-            let focused = layout.focused == Some(rect.id);
-            let (x0, y0) = (pad + rect.x as u32 * cw, top + pad + rect.y as u32 * ch);
-            let (w, h) = (rect.cols as u32 * cw, rect.rows as u32 * ch);
-            if previous.is_none() && layout.panes.len() > 1 {
-                let color = if focused { ACCENT } else { INACTIVE_BORDER };
-                frame.clip = frame.full();
-                frame.outline(
-                    x0.saturating_sub(border),
-                    y0.saturating_sub(border),
-                    w + 2 * border,
-                    h + 2 * border,
-                    border,
+        let line = glyphs.px(1);
+        if everything {
+            frame.clip = frame.full();
+            // The focused pane's edges last, over the others.
+            let mut panes: Vec<_> = layout.panes.iter().collect();
+            panes.sort_by_key(|r| layout.focused == Some(r.id));
+            for rect in panes {
+                let color = if layout.focused == Some(rect.id) {
+                    ACCENT
+                } else {
+                    DIVIDER
+                };
+                dividers(
+                    &mut frame,
+                    rect,
+                    layout,
+                    (pad, top + pad),
+                    cell,
+                    line,
                     color,
                 );
             }
+        }
+        for rect in &layout.panes {
+            let focused = layout.focused == Some(rect.id);
+            let (x0, y0) = (pad + rect.x as u32 * cw, top + pad + rect.y as u32 * ch);
             let Some(screen) = screens.get(&rect.id) else {
                 continue;
             };
@@ -619,6 +628,48 @@ impl Canvas {
             w: self.width,
             h: self.height,
         }
+    }
+}
+
+/// Lines `t` thick through the middle of the gap cells around `rect`,
+/// long enough to meet the lines of the panes beyond.
+fn dividers(
+    frame: &mut Frame,
+    rect: &PaneRect,
+    layout: &Layout,
+    (ox, oy): (u32, u32),
+    (cw, ch): (u32, u32),
+    t: u32,
+    color: u32,
+) {
+    let left = rect.x > 0;
+    let right = rect.x + rect.cols < layout.cols;
+    let up = rect.y > 0;
+    let down = rect.y + rect.rows < layout.rows;
+    let x0 = ox + u32::from(rect.x) * cw;
+    let x1 = x0 + u32::from(rect.cols) * cw;
+    let y0 = oy + u32::from(rect.y) * ch;
+    let y1 = y0 + u32::from(rect.rows) * ch;
+    // The line in a gap cell, the same from either side of the gap.
+    let (mx, my) = ((cw - t) / 2, (ch - t) / 2);
+    // Used only where there is a gap, so a pane at the edge saturates.
+    let (lx, rx) = ((x0 + mx).saturating_sub(cw), x1 + mx);
+    let (uy, dy) = ((y0 + my).saturating_sub(ch), y1 + my);
+    let from_x = if left { lx } else { x0 };
+    let to_x = if right { rx + t } else { x1 };
+    let from_y = if up { uy } else { y0 };
+    let to_y = if down { dy + t } else { y1 };
+    if left {
+        frame.fill(lx, from_y, t, to_y - from_y, color);
+    }
+    if right {
+        frame.fill(rx, from_y, t, to_y - from_y, color);
+    }
+    if up {
+        frame.fill(from_x, uy, to_x - from_x, t, color);
+    }
+    if down {
+        frame.fill(from_x, dy, to_x - from_x, t, color);
     }
 }
 
@@ -1191,6 +1242,53 @@ mod tests {
         );
         assert_eq!(damage.len(), 3, "the cursor's row and its neighbours");
         assert!(canvas.px == hidden.px);
+    }
+
+    #[test]
+    fn dividers_meet_and_the_focused_pane_has_the_accent() {
+        let Ok(mut glyphs) = Glyphs::load(16.0, None) else {
+            return eprintln!("no font, skipped");
+        };
+        // 1 | 2
+        //   | -
+        //   | 3 (focused)
+        let rect = |id, x, y, rows| PaneRect {
+            id,
+            x,
+            y,
+            cols: 10,
+            rows,
+        };
+        let layout = Layout {
+            cols: 21,
+            rows: 3,
+            focused: Some(3),
+            panes: vec![rect(1, 0, 0, 3), rect(2, 11, 0, 1), rect(3, 11, 2, 1)],
+        };
+        let look = Look {
+            pad: 0,
+            window_bg: WINDOW_BG,
+            palette: Palette::default(),
+            alpha: 255,
+            cursor: CursorShape::Block,
+        };
+        let (cw, ch) = (glyphs.cell_w, glyphs.cell_h);
+        let mut canvas = Canvas::default();
+        canvas.resize(21 * cw, 3 * ch);
+        canvas.draw(&mut glyphs, &look, Some(&layout), &HashMap::new(), None, ON);
+        let px = |x: u32, y: u32| canvas.px[(y * canvas.width + x) as usize] & 0xff_ffff;
+        let (vx, hy) = (10 * cw + (cw - 1) / 2, ch + (ch - 1) / 2);
+        assert_eq!(px(vx, ch / 2), DIVIDER, "between 1 and 2");
+        assert_eq!(px(vx, 2 * ch + ch / 2), ACCENT, "between 1 and 3");
+        // 2's bottom and 3's top are one line, in the accent, reaching
+        // the vertical line.
+        for x in vx..21 * cw {
+            assert_eq!(px(x, hy), ACCENT, "x {x}");
+        }
+        for y in [hy - 1, hy + 1] {
+            assert_eq!(px(15 * cw, y), WINDOW_BG, "y {y}: one pixel thick");
+        }
+        assert_eq!(px(5 * cw, hy), WINDOW_BG, "no line inside pane 1");
     }
 
     #[test]

@@ -64,6 +64,9 @@ Keys in the window:
 | Ctrl+Shift+V | paste the clipboard (bracketed when the program asks for it) |
 | Ctrl+Shift+arrows / H J K L | move focus |
 
+Panes are divided by a thin grey line; the focused pane's lines are blue
+and its cursor is solid, the others show a hollow block.
+
 Closing the window only detaches; the shells keep running. Typing `exit` in
 the last pane closes the window.
 
