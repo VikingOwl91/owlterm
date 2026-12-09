@@ -418,6 +418,9 @@ pub struct Look {
     /// Around and between the panes.
     pub window_bg: u32,
     pub palette: Palette,
+    /// Of the window background and default cell backgrounds; text,
+    /// cursor and coloured backgrounds stay opaque.
+    pub alpha: u8,
 }
 
 /// What is on the canvas, to redraw only what changes.
@@ -465,10 +468,16 @@ impl Canvas {
         screens: &HashMap<PaneId, Screen>,
         banner: Option<&str>,
     ) -> Vec<Rect> {
-        let Look { pad, window_bg, .. } = *look;
+        let Look {
+            pad,
+            window_bg,
+            alpha,
+            ..
+        } = *look;
+        let background = premultiply(window_bg, alpha);
         let cell = (glyphs.cell_w, glyphs.cell_h);
         let Some(layout) = layout else {
-            self.px.fill(window_bg);
+            self.px.fill(background);
             self.drawn = None;
             return vec![self.full()];
         };
@@ -481,7 +490,7 @@ impl Canvas {
         let mut damage = Vec::new();
         let everything = previous.is_none();
         if everything {
-            self.px.fill(window_bg);
+            self.px.fill(background);
             damage.push(self.full());
         }
         // The banner has its own line: the panes start below it.
@@ -523,6 +532,7 @@ impl Canvas {
                 screen,
                 palette: &look.palette,
                 defaults: look.palette.defaults(screen),
+                alpha,
                 x0,
                 y0,
                 cols: screen.cols.min(rect.cols) as u32,
@@ -671,6 +681,8 @@ struct Pane<'a> {
     palette: &'a Palette,
     /// The screen's default foreground and background.
     defaults: (u32, u32),
+    /// Of the default background.
+    alpha: u8,
     x0: u32,
     y0: u32,
     cols: u32,
@@ -693,7 +705,12 @@ impl Pane<'_> {
         let (cw, ch) = (glyphs.cell_w, glyphs.cell_h);
         for c in 0..self.cols {
             let (_, (_, bg)) = self.cell(r, c);
-            frame.fill(self.x0 + c * cw, self.y0 + r * ch, cw, ch, bg);
+            let alpha = if bg == self.defaults.1 {
+                self.alpha
+            } else {
+                255
+            };
+            frame.fill_alpha(self.x0 + c * cw, self.y0 + r * ch, cw, ch, bg, alpha);
         }
         for row in r.saturating_sub(1)..(r + 2).min(self.rows) {
             self.draw_text(frame, glyphs, row, line);
@@ -773,6 +790,11 @@ impl Frame<'_> {
     }
 
     fn fill(&mut self, x: u32, y: u32, w: u32, h: u32, color: u32) {
+        self.fill_alpha(x, y, w, h, color, 255);
+    }
+
+    fn fill_alpha(&mut self, x: u32, y: u32, w: u32, h: u32, color: u32, alpha: u8) {
+        let color = premultiply(color, alpha);
         let Rect {
             x: cx,
             y: cy,
@@ -836,11 +858,21 @@ impl Frame<'_> {
             return;
         }
         let i = (y as u32 * self.width + x as u32) as usize;
-        let bg = self.px[i];
-        let a = alpha as u32;
-        let mix = |s: u32| ((((fg >> s) & 0xff) * a + ((bg >> s) & 0xff) * (255 - a)) / 255) << s;
-        self.px[i] = mix(16) | mix(8) | mix(0);
+        // Opaque text over a premultiplied pixel: no dark edges where the
+        // background shows through.
+        let (fg, dst, a) = (OPAQUE | fg, self.px[i], alpha as u32);
+        let mix = |s: u32| ((((fg >> s) & 0xff) * a + ((dst >> s) & 0xff) * (255 - a)) / 255) << s;
+        self.px[i] = mix(24) | mix(16) | mix(8) | mix(0);
     }
+}
+
+const OPAQUE: u32 = 0xff00_0000;
+
+/// 0xRRGGBB at `alpha` as a premultiplied 0xAARRGGBB pixel.
+fn premultiply(color: u32, alpha: u8) -> u32 {
+    let a = u32::from(alpha);
+    let channel = |s: u32| (((color >> s) & 0xff) * a / 255) << s;
+    a << 24 | channel(16) | channel(8) | channel(0)
 }
 
 /// Grid size in cells that fits a buffer of `width x height` pixels with
@@ -957,6 +989,7 @@ mod tests {
             pad: 4,
             window_bg: WINDOW_BG,
             palette: Palette::default(),
+            alpha: 255,
         };
         let mut partial = Canvas::default();
         partial.resize(w, h);
@@ -980,11 +1013,54 @@ mod tests {
         partial.draw(&mut glyphs, &look, Some(&layout), &after, banner);
         let band = banner_rect(&glyphs, w);
         let top = (band.h - 1) as usize * w as usize;
-        assert!(partial.px[..w as usize].iter().all(|&p| p == BANNER_BG));
-        assert!(partial.px[top..top + w as usize].contains(&BANNER_BG));
-        assert!(partial.px[..top].iter().any(|&p| p != BANNER_BG));
+        let banner_px = OPAQUE | BANNER_BG;
+        assert!(partial.px[..w as usize].iter().all(|&p| p == banner_px));
+        assert!(partial.px[top..top + w as usize].contains(&banner_px));
+        assert!(partial.px[..top].iter().any(|&p| p != banner_px));
         partial.draw(&mut glyphs, &look, Some(&layout), &after, None);
         assert!(partial.px == full.px, "the dismissed banner left a trace");
+    }
+
+    #[test]
+    fn opacity_leaves_text_and_coloured_backgrounds_opaque() {
+        let Ok(mut glyphs) = Glyphs::load(16.0, None) else {
+            return eprintln!("no font, skipped");
+        };
+        let layout = Layout {
+            cols: 12,
+            rows: 1,
+            focused: Some(1),
+            panes: vec![PaneRect {
+                id: 1,
+                x: 0,
+                y: 0,
+                cols: 12,
+                rows: 1,
+            }],
+        };
+        // Cells 0 and 5 have a coloured background, see `screen`.
+        let screens = HashMap::from([(1, screen(1, &["  █"], (11, 0)))]);
+        let look = Look {
+            pad: 4,
+            window_bg: WINDOW_BG,
+            palette: Palette::default(),
+            alpha: 0x80,
+        };
+        let mut canvas = Canvas::default();
+        canvas.resize(200, 40);
+        canvas.draw(&mut glyphs, &look, Some(&layout), &screens, None);
+        let (cw, ch) = (glyphs.cell_w, glyphs.cell_h);
+        let at = |col: u32, x: u32| canvas.px[((4 + ch / 2) * 200 + 4 + col * cw + x) as usize];
+        let alpha = |p: u32| p >> 24;
+        assert_eq!(alpha(canvas.px[0]), 0x80, "padding");
+        assert_eq!(alpha(at(3, cw / 2)), 0x80, "a default background");
+        assert_eq!(alpha(at(5, 0)), 0xff, "a coloured background");
+        assert_eq!(alpha(at(2, cw / 2)), 0xff, "a full block on the default");
+        // Premultiplied: no channel above the alpha.
+        assert!(canvas.px.iter().all(|&p| {
+            let a = p >> 24;
+            [16, 8, 0].iter().all(|s| (p >> s) & 0xff <= a)
+        }));
     }
 
     #[test]

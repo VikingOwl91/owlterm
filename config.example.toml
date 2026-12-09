@@ -12,8 +12,8 @@ size = 16
 [window]
 # Space around the grid, in logical pixels.
 padding = 4
-# Not supported yet:
-# opacity = 1.0
+# Of the background, 0 to 1; text and coloured backgrounds stay opaque.
+opacity = 1.0
 
 [colors]
 foreground = "#d8d8d8"

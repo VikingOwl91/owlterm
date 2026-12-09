@@ -17,7 +17,9 @@ use std::ffi::OsString;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState, FrameCallbackData};
+use smithay_client_toolkit::compositor::{
+    CompositorHandler, CompositorState, FrameCallbackData, Region,
+};
 use smithay_client_toolkit::data_device_manager::DataDeviceManagerState;
 use smithay_client_toolkit::data_device_manager::data_device::DataDevice;
 use smithay_client_toolkit::data_device_manager::data_source::CopyPasteSource;
@@ -61,6 +63,11 @@ pub const APP_ID: &str = "dev.owlterm.Owlterm";
 const FONT_SIZE: f32 = 16.0;
 /// How often to look whether the config file changed: a stat call.
 const CONFIG_POLL: Duration = Duration::from_secs(1);
+
+/// The background's alpha from `window.opacity`.
+fn alpha(config: &config::Config) -> u8 {
+    (config.window.opacity.unwrap_or(1.0) * 255.0).round() as u8
+}
 
 /// The window background from the config.
 fn window_bg(config: &config::Config) -> u32 {
@@ -199,6 +206,9 @@ pub fn run(paths: Paths, args: UiArgs) -> Result<()> {
         padding: config.window.padding.unwrap_or(render::PADDING),
         window_bg: window_bg(config),
         palette: Palette::new(&config.term()),
+        alpha: alpha(config),
+        opaque: None,
+        compositor,
         config_stamp: loaded.stamp,
         config_problems: loaded.problems,
         notices,
@@ -314,6 +324,11 @@ struct App {
     window_bg: u32,
     /// The colours this window draws with.
     palette: Palette,
+    /// `window.opacity` of the background, 0-255.
+    alpha: u8,
+    /// The size the opaque region was last set for; None if unset.
+    opaque: Option<(u32, u32)>,
+    compositor: CompositorState,
     /// The config file as last read, to see when it changes.
     config_stamp: Option<config::Stamp>,
     /// Why the config file did not load, shown in the banner.
@@ -424,6 +439,7 @@ impl App {
             pad,
             window_bg: self.window_bg,
             palette: self.palette,
+            alpha: self.alpha,
         };
         let damage = self.canvas.draw(
             &mut self.glyphs,
@@ -456,7 +472,11 @@ impl App {
             width as i32,
             height as i32,
             stride,
-            wl_shm::Format::Xrgb8888,
+            if self.alpha == 255 {
+                wl_shm::Format::Xrgb8888
+            } else {
+                wl_shm::Format::Argb8888
+            },
         ) {
             Ok(b) => b,
             Err(e) => return eprintln!("owlterm: shm buffer: {e}"),
@@ -471,6 +491,7 @@ impl App {
         {
             *dst = src.to_le_bytes();
         }
+        self.update_opaque_region();
         let surface = self.window.wl_surface();
         self.scaling.present(surface, self.width, self.height);
         for r in damage {
@@ -642,6 +663,24 @@ impl App {
         }
     }
 
+    /// Tells the compositor the window is opaque, unless it is not: then it
+    /// draws what lies behind, and can blur it.
+    fn update_opaque_region(&mut self) {
+        let wanted = (self.alpha == 255).then_some((self.width, self.height));
+        if wanted == self.opaque {
+            return;
+        }
+        let surface = self.window.wl_surface();
+        match wanted.map(|size| (size, Region::new(&self.compositor))) {
+            Some(((w, h), Ok(region))) => {
+                region.add(0, 0, w as i32, h as i32);
+                surface.set_opaque_region(Some(region.wl_region()));
+            }
+            Some((_, Err(_))) | None => surface.set_opaque_region(None),
+        }
+        self.opaque = wanted;
+    }
+
     /// The banner's line: why the config did not load, then notices.
     fn banner(&self) -> Option<String> {
         let mut messages = self.config_problems.iter().chain(&self.notices);
@@ -723,6 +762,7 @@ impl App {
         self.padding = config.window.padding.unwrap_or(render::PADDING);
         self.window_bg = window_bg(config);
         self.palette = Palette::new(&config.term());
+        self.alpha = alpha(config);
         self.send(ClientMsg::Config(config.term()));
         self.canvas.invalidate();
         if self.configured {

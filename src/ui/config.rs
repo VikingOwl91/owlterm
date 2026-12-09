@@ -190,7 +190,6 @@ impl Config {
             check(lines <= 100_000, "scrollback.lines", "0 to 100000")?;
         }
         let reserved = [
-            ("window.opacity", config.window.opacity.is_some()),
             ("cursor.style", config.cursor.style.is_some()),
             ("cursor.blink", config.cursor.blink.is_some()),
         ];
@@ -305,8 +304,8 @@ mod tests {
     fn reserved_keys_warn() {
         let (_, warnings) =
             Config::parse("[window]\nopacity = 0.9\n[cursor]\nstyle = \"beam\"\n").unwrap();
-        assert_eq!(warnings.len(), 2);
-        assert!(warnings[0].starts_with("window.opacity"));
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].starts_with("cursor.style"));
         let err = Config::parse("[cursor]\nstyle = \"bar\"\n").unwrap_err();
         assert!(err.line.contains("bar"), "{err:?}");
     }

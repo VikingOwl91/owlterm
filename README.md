@@ -185,12 +185,13 @@ defaults. What works:
 | `font.family` | family name, `monospace` by default and if not installed |
 | `font.size` | logical pixels; `--font-size` overrides it |
 | `window.padding` | space around the grid, logical pixels |
+| `window.opacity` | of the background and padding, 0 to 1; text, the cursor and coloured cell backgrounds stay opaque, and compositors can blur what shows through |
 | `colors.foreground`, `colors.background` | `"#rrggbb"`; a set background also fills the padding and the gaps between panes (`#101010` otherwise) |
 | `colors.normal.*`, `colors.bright.*` | the 16 ANSI colours, `black` to `white` |
 | `scrollback.lines` | history per pane, up to 100000 |
 
-`window.opacity`, `cursor.style` and `cursor.blink` are accepted but do
-nothing yet; setting one prints a warning. An unknown key or a wrong type
+`cursor.style` and `cursor.blink` are accepted but do nothing yet;
+setting one prints a warning. An unknown key or a wrong type
 prints the error with its line, a value out of range names the key; either
 way the window opens with the defaults and shows the error in a line
 across its top, with the full message on stderr. A click on that line or
