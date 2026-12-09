@@ -8,7 +8,7 @@ description = "PoC: daemon-backed tiling terminal with a thin Wayland UI"
 default = ["wayland"]
 # The Wayland UI. Without it the binary is daemon + ctl only and links no
 # display libraries.
-wayland = ["dep:smithay-client-toolkit", "dep:fontdue"]
+wayland = ["dep:smithay-client-toolkit", "dep:swash"]
 
 [dependencies]
 anyhow = "1"
@@ -24,4 +24,4 @@ nix = { version = "0.30", features = ["term"] }
 libc = "0.2"
 rand = "0.9"
 smithay-client-toolkit = { version = "0.21", default-features = false, features = ["calloop", "xkbcommon"], optional = true }
-fontdue = { version = "0.9", optional = true }
+swash = { version = "0.2", optional = true }

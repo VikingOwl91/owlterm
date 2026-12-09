@@ -1,9 +1,12 @@
-//! CPU renderer: cell grid into an XRGB pixel buffer, glyphs via fontdue.
+//! CPU renderer: cell grid into an XRGB pixel buffer, glyphs via swash.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
+use swash::scale::image::{Content, Image};
+use swash::scale::{Render, ScaleContext, Source, StrikeWith};
+use swash::{CacheKey, FontRef};
 
 use crate::proto::{FLAG_UNDERLINE, Layout, PaneId, Screen};
 
@@ -12,45 +15,91 @@ const WINDOW_BG: u32 = 0x101010;
 const ACCENT: u32 = 0x5f87d7;
 const INACTIVE_BORDER: u32 = 0x303030;
 
+/// A font face with its file contents. swash parses lazily, so loading is
+/// a file read; the cache key is kept so swash's caches recognise the face.
+struct Face {
+    data: Vec<u8>,
+    offset: u32,
+    key: CacheKey,
+}
+
+impl Face {
+    fn load(path: &std::path::Path, index: usize) -> Result<Self> {
+        let data =
+            std::fs::read(path).with_context(|| format!("reading font {}", path.display()))?;
+        let font = FontRef::from_index(&data, index)
+            .with_context(|| format!("{} is not a font (face {index})", path.display()))?;
+        let (offset, key) = (font.offset, font.key);
+        Ok(Self { data, offset, key })
+    }
+
+    fn font(&self) -> FontRef<'_> {
+        FontRef {
+            data: &self.data,
+            offset: self.offset,
+            key: self.key,
+        }
+    }
+}
+
 pub struct Glyphs {
-    font: fontdue::Font,
+    face: Face,
+    scaler: ScaleContext,
     size: f32,
     pub cell_w: u32,
     pub cell_h: u32,
     ascent: i32,
-    cache: HashMap<char, (fontdue::Metrics, Vec<u8>)>,
+    cache: HashMap<char, Option<Image>>,
 }
 
 impl Glyphs {
     pub fn load(size: f32) -> Result<Self> {
         let path = font_path()?;
-        let bytes =
-            std::fs::read(&path).with_context(|| format!("reading font {}", path.display()))?;
-        let font = fontdue::Font::from_bytes(bytes, fontdue::FontSettings::default())
-            .map_err(|e| anyhow::anyhow!("parsing font {}: {e}", path.display()))?;
-        let lm = font
-            .horizontal_line_metrics(size)
-            .context("font has no horizontal metrics")?;
-        let cell_w = font.metrics('M', size).advance_width.ceil() as u32;
-        let cell_h = (lm.ascent - lm.descent + lm.line_gap).ceil() as u32;
+        let face = Face::load(&path, 0)?;
+        let font = face.font();
+        let m = font.metrics(&[]).scale(size);
+        let advance = font
+            .glyph_metrics(&[])
+            .scale(size)
+            .advance_width(font.charmap().map('M'));
+        // swash reports descent as a positive distance below the baseline.
+        let cell_w = advance.ceil() as u32;
+        let cell_h = (m.ascent + m.descent + m.leading).ceil() as u32;
         if cell_w == 0 || cell_h == 0 {
             bail!("font size {size} gives an empty cell");
         }
         Ok(Self {
-            font,
+            ascent: m.ascent.round() as i32,
+            face,
+            scaler: ScaleContext::new(),
             size,
             cell_w,
             cell_h,
-            ascent: lm.ascent.round() as i32,
             cache: HashMap::new(),
         })
     }
 
-    fn glyph(&mut self, ch: char) -> &(fontdue::Metrics, Vec<u8>) {
-        let (font, size) = (&self.font, self.size);
-        self.cache
+    fn glyph(&mut self, ch: char) -> Option<&Image> {
+        let Self {
+            face,
+            scaler,
+            size,
+            cache,
+            ..
+        } = self;
+        cache
             .entry(ch)
-            .or_insert_with(|| font.rasterize(ch, size))
+            .or_insert_with(|| {
+                let font = face.font();
+                let mut scaler = scaler.builder(font).size(*size).build();
+                Render::new(&[
+                    Source::ColorOutline(0),
+                    Source::ColorBitmap(StrikeWith::BestFit),
+                    Source::Outline,
+                ])
+                .render(&mut scaler, font.charmap().map(ch))
+            })
+            .as_ref()
     }
 }
 
@@ -101,6 +150,32 @@ impl Frame<'_> {
         self.fill(x, (y + h).saturating_sub(t), w, t, color);
         self.fill(x, y, t, h, color);
         self.fill((x + w).saturating_sub(t), y, t, h, color);
+    }
+
+    /// Draws a glyph image with its top left corner at `x, y`: alpha masks
+    /// in `fg`, colour bitmaps (emoji) in their own colours.
+    fn image(&mut self, x: i32, y: i32, image: &Image, fg: u32) {
+        let w = image.placement.width as usize;
+        if w == 0 {
+            return;
+        }
+        let at = |i: usize| (x + (i % w) as i32, y + (i / w) as i32);
+        match image.content {
+            Content::Mask => {
+                for (i, &a) in image.data.iter().enumerate() {
+                    let (px, py) = at(i);
+                    self.blend(px, py, fg, a);
+                }
+            }
+            Content::Color => {
+                for (i, &[r, g, b, a]) in image.data.as_chunks::<4>().0.iter().enumerate() {
+                    let (px, py) = at(i);
+                    self.blend(px, py, u32::from_be_bytes([0, r, g, b]), a);
+                }
+            }
+            // Only produced for subpixel formats, which are not requested.
+            Content::SubpixelMask => {}
+        }
     }
 
     fn blend(&mut self, x: i32, y: i32, fg: u32, alpha: u8) {
@@ -167,12 +242,11 @@ pub fn draw(
                 };
                 if cell.ch != ' ' {
                     let ascent = glyphs.ascent;
-                    let (m, bitmap) = glyphs.glyph(cell.ch);
-                    let gx = cx as i32 + m.xmin;
-                    let gy = cy as i32 + ascent - (m.height as i32 + m.ymin);
-                    for (i, &a) in bitmap.iter().enumerate() {
-                        let (bx, by) = ((i % m.width) as i32, (i / m.width) as i32);
-                        frame.blend(gx + bx, gy + by, fg, a);
+                    if let Some(image) = glyphs.glyph(cell.ch) {
+                        // placement.top is measured up from the baseline.
+                        let gx = cx as i32 + image.placement.left;
+                        let gy = cy as i32 + ascent - image.placement.top;
+                        frame.image(gx, gy, image, fg);
                     }
                 }
                 if cell.flags & FLAG_UNDERLINE != 0 {
