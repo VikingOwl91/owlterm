@@ -47,6 +47,16 @@ enum Reply {
     /// OSC 4/10/11/12 query: needs the current palette, which only the
     /// terminal has, so it is resolved after the parser returns.
     Color(usize, ColorFormatter),
+    /// Kitty keyboard query (CSI ? u). alacritty_terminal 0.26 answers it
+    /// from the push stack, which CSI = u does not touch, so the reply is
+    /// rebuilt from the flags in effect.
+    KeyboardMode,
+}
+
+fn is_keyboard_mode_report(text: &str) -> bool {
+    text.strip_prefix("\x1b[?")
+        .and_then(|rest| rest.strip_suffix('u'))
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// Collects what the terminal wants to tell the outside world. Replies are
@@ -62,6 +72,9 @@ struct Listener {
 impl EventListener for Listener {
     fn send_event(&self, event: Event) {
         match event {
+            Event::PtyWrite(text) if is_keyboard_mode_report(&text) => {
+                self.replies.lock().unwrap().push(Reply::KeyboardMode)
+            }
             Event::PtyWrite(text) => self.replies.lock().unwrap().push(Reply::Text(text)),
             Event::ColorRequest(index, format) => self
                 .replies
@@ -239,13 +252,7 @@ impl Pane {
                         }
                         advance(&mut parser, &mut term, &buf[start..n]);
                         for reply in replies.lock().unwrap().drain(..) {
-                            let text = match reply {
-                                Reply::Text(text) => text,
-                                Reply::Color(index, format) => {
-                                    format(unpack(resolve_index(index, term.colors())))
-                                }
-                            };
-                            pane.write(text.into_bytes());
+                            pane.write(reply_text(reply, &term).into_bytes());
                         }
                         drop(term);
                         pane.generation.fetch_add(1, Ordering::Relaxed);
@@ -298,19 +305,9 @@ impl Pane {
 
     pub fn key_modes(&self) -> keys::Modes {
         let mode = *self.term.lock().unwrap().mode();
-        let kitty = [
-            (TermMode::DISAMBIGUATE_ESC_CODES, keys::DISAMBIGUATE),
-            (TermMode::REPORT_EVENT_TYPES, keys::EVENT_TYPES),
-            (TermMode::REPORT_ALTERNATE_KEYS, keys::ALTERNATE_KEYS),
-            (TermMode::REPORT_ALL_KEYS_AS_ESC, keys::ALL_KEYS),
-            (TermMode::REPORT_ASSOCIATED_TEXT, keys::ASSOCIATED_TEXT),
-        ]
-        .into_iter()
-        .filter(|(m, _)| mode.contains(*m))
-        .fold(0, |flags, (_, bit)| flags | bit);
         keys::Modes {
             app_cursor: mode.contains(TermMode::APP_CURSOR),
-            kitty,
+            kitty: kitty_flags(mode),
         }
     }
 
@@ -549,6 +546,28 @@ fn advance(parser: &mut Processor, term: &mut Term<impl EventListener>, bytes: &
     }
 }
 
+/// The kitty keyboard flags in effect.
+fn kitty_flags(mode: TermMode) -> u8 {
+    [
+        (TermMode::DISAMBIGUATE_ESC_CODES, keys::DISAMBIGUATE),
+        (TermMode::REPORT_EVENT_TYPES, keys::EVENT_TYPES),
+        (TermMode::REPORT_ALTERNATE_KEYS, keys::ALTERNATE_KEYS),
+        (TermMode::REPORT_ALL_KEYS_AS_ESC, keys::ALL_KEYS),
+        (TermMode::REPORT_ASSOCIATED_TEXT, keys::ASSOCIATED_TEXT),
+    ]
+    .into_iter()
+    .filter(|(m, _)| mode.contains(*m))
+    .fold(0, |flags, (_, bit)| flags | bit)
+}
+
+fn reply_text(reply: Reply, term: &Term<Listener>) -> String {
+    match reply {
+        Reply::Text(text) => text,
+        Reply::Color(index, format) => format(unpack(resolve_index(index, term.colors()))),
+        Reply::KeyboardMode => format!("\x1b[?{}u", kitty_flags(*term.mode())),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -564,6 +583,35 @@ mod tests {
 
     struct Quiet;
     impl EventListener for Quiet {}
+
+    #[test]
+    fn keyboard_mode_query_reports_set_flags() {
+        let replies = Arc::new(Mutex::new(Vec::new()));
+        let listener = Listener {
+            replies: replies.clone(),
+            title: Arc::default(),
+            clipboard: broadcast::channel(1).0,
+        };
+        let config = Config {
+            kitty_keyboard: true,
+            ..Config::default()
+        };
+        let mut term = Term::new(config, &Size { cols: 20, rows: 4 }, listener);
+        let mut parser = Processor::new();
+        let mut ask = |bytes: &[u8]| {
+            advance(&mut parser, &mut term, bytes);
+            let drained: Vec<Reply> = replies.lock().unwrap().drain(..).collect();
+            drained
+                .into_iter()
+                .map(|r| reply_text(r, &term))
+                .collect::<String>()
+        };
+        assert_eq!(ask(b"\x1b[?u"), "\x1b[?0u");
+        assert_eq!(ask(b"\x1b[>1u\x1b[?u"), "\x1b[?1u");
+        // CSI = sets the flags without pushing.
+        assert_eq!(ask(b"\x1b[=5u\x1b[?u"), "\x1b[?5u");
+        assert_eq!(ask(b"\x1b[<u\x1b[?u"), "\x1b[?0u");
+    }
 
     #[test]
     fn engine_panic_is_contained() {
