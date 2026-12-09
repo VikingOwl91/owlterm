@@ -37,19 +37,34 @@ impl Dimensions for Size {
     }
 }
 
-/// Collects what the terminal wants to tell the outside world: replies to
-/// queries go back to the PTY, the title is kept for snapshots.
+type ColorFormatter = Arc<dyn Fn(Rgb) -> String + Send + Sync>;
+
+/// A reply to a terminal query, waiting to be written to the PTY.
+enum Reply {
+    Text(String),
+    /// OSC 4/10/11/12 query: needs the current palette, which only the
+    /// terminal has, so it is resolved after the parser returns.
+    Color(usize, ColorFormatter),
+}
+
+/// Collects what the terminal wants to tell the outside world. Replies are
+/// queued in order and flushed after each parse: programs like fish send a
+/// colour query followed by DA1 and treat the DA1 answer as "no more
+/// replies", so a colour answer must not overtake or trail it.
 struct Listener {
-    pty: mpsc::UnboundedSender<Vec<u8>>,
+    replies: Arc<Mutex<Vec<Reply>>>,
     title: Arc<Mutex<String>>,
 }
 
 impl EventListener for Listener {
     fn send_event(&self, event: Event) {
         match event {
-            Event::PtyWrite(text) => {
-                let _ = self.pty.send(text.into_bytes());
-            }
+            Event::PtyWrite(text) => self.replies.lock().unwrap().push(Reply::Text(text)),
+            Event::ColorRequest(index, format) => self
+                .replies
+                .lock()
+                .unwrap()
+                .push(Reply::Color(index, format)),
             Event::Title(title) => *self.title.lock().unwrap() = title,
             Event::ResetTitle => self.title.lock().unwrap().clear(),
             _ => {}
@@ -125,8 +140,9 @@ impl Pane {
 
         let (input_tx, mut input_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let title = Arc::new(Mutex::new(String::new()));
+        let replies = Arc::new(Mutex::new(Vec::new()));
         let listener = Listener {
-            pty: input_tx.clone(),
+            replies: replies.clone(),
             title: title.clone(),
         };
         let term = Term::new(
@@ -189,7 +205,18 @@ impl Pane {
                     Ok(Ok(0)) | Ok(Err(_)) => break, // EOF or EIO once the shell is gone
                     Ok(Ok(n)) => {
                         let Some(pane) = reader.upgrade() else { break };
-                        parser.advance(&mut *pane.term.lock().unwrap(), &buf[..n]);
+                        let mut term = pane.term.lock().unwrap();
+                        parser.advance(&mut *term, &buf[..n]);
+                        for reply in replies.lock().unwrap().drain(..) {
+                            let text = match reply {
+                                Reply::Text(text) => text,
+                                Reply::Color(index, format) => {
+                                    format(unpack(resolve_index(index, term.colors())))
+                                }
+                            };
+                            pane.write(text.into_bytes());
+                        }
+                        drop(term);
                         pane.generation.fetch_add(1, Ordering::Relaxed);
                         changed.send_modify(|g| *g += 1);
                     }
@@ -388,21 +415,33 @@ fn resolve(color: Color, colors: &Colors, bold: bool) -> u32 {
             if bold && idx < 8 {
                 idx += 8;
             }
-            if let Some(rgb) = colors[idx] {
-                return pack(rgb);
-            }
-            match idx {
-                0..=15 => palette(idx as u8),
-                i if i == NamedColor::Background as usize => DEFAULT_BG,
-                i if (NamedColor::DimBlack as usize..=NamedColor::DimWhite as usize)
-                    .contains(&i) =>
-                {
-                    dim(palette((i - NamedColor::DimBlack as usize) as u8))
-                }
-                i if i == NamedColor::DimForeground as usize => dim(DEFAULT_FG),
-                _ => DEFAULT_FG,
-            }
+            resolve_index(idx, colors)
         }
+    }
+}
+
+/// A palette slot (0-255 indexed, then the named slots from 256 on), with
+/// runtime overrides (OSC 4/10/11/12) taking precedence over the defaults.
+fn resolve_index(idx: usize, colors: &Colors) -> u32 {
+    if let Some(rgb) = colors[idx] {
+        return pack(rgb);
+    }
+    match idx {
+        0..=255 => palette(idx as u8),
+        i if i == NamedColor::Background as usize => DEFAULT_BG,
+        i if (NamedColor::DimBlack as usize..=NamedColor::DimWhite as usize).contains(&i) => {
+            dim(palette((i - NamedColor::DimBlack as usize) as u8))
+        }
+        i if i == NamedColor::DimForeground as usize => dim(DEFAULT_FG),
+        _ => DEFAULT_FG,
+    }
+}
+
+fn unpack(c: u32) -> Rgb {
+    Rgb {
+        r: (c >> 16) as u8,
+        g: (c >> 8) as u8,
+        b: c as u8,
     }
 }
 
