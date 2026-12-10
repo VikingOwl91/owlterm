@@ -302,9 +302,16 @@ impl Pane {
                     let Ok(mut guard) = wr_fd.writable().await else {
                         return;
                     };
+                    // Read before the write: a write that would block
+                    // empties the guard.
+                    let hung_up = guard.ready().is_write_closed();
                     match guard.try_io(|f| f.get_ref().write(rest)) {
                         Ok(Ok(n)) => rest = &rest[n..],
                         Ok(Err(_)) => return,
+                        // Hung up with input it never took. From here on
+                        // the terminal counts as writable for good, so
+                        // waiting for that would not wait.
+                        Err(_would_block) if hung_up => return,
                         Err(_would_block) => continue,
                     }
                 }
@@ -1204,6 +1211,50 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         panic!("no {last:?} on screen: {:?}", pane.text());
+    }
+
+    /// A pane running `sh -c script`.
+    fn pane_running(script: &str) -> Arc<Pane> {
+        let argv = ["sh".to_string(), "-c".to_string(), script.to_string()];
+        let (exited, _gone) = mpsc::unbounded_channel();
+        let opts = SpawnOpts {
+            argv: &argv,
+            cwd: None,
+            cols: 20,
+            rows: 4,
+            clipboard: &broadcast::channel(1).0,
+            config: &Default::default(),
+            instance: "test",
+        };
+        Pane::spawn(1, opts, Arc::new(watch::channel(0).0), exited).unwrap()
+    }
+
+    async fn shows(pane: &Pane, text: &str) {
+        for _ in 0..200 {
+            if pane.text().contains(text) {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("no {text:?} on screen: {:?}", pane.text());
+    }
+
+    #[tokio::test]
+    async fn input_for_a_terminal_that_hung_up_is_dropped() {
+        // Raw mode, so the terminal takes no more once its buffer is full,
+        // and a program that reads none of it.
+        let pane = pane_running("stty raw -echo; printf ready; sleep 30");
+        shows(&pane, "ready").await;
+        pane.write(vec![b'x'; 1 << 20]);
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        pane.hangup();
+        for _ in 0..200 {
+            if pane.input.is_closed() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("still writing to a terminal that hung up");
     }
 
     #[test]
