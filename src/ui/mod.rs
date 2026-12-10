@@ -8,6 +8,7 @@
 mod blur;
 mod clipboard;
 mod config;
+mod host;
 mod keyboard;
 mod links;
 mod pointer;
@@ -57,7 +58,7 @@ use tokio::sync::mpsc;
 
 use crate::palette::Palette;
 use crate::proto::{
-    self, Bootstrap, ClientMsg, CursorShape, Direction, KeyAction, Layout, PaneId, Screen,
+    self, Bootstrap, ClientMsg, CursorShape, Direction, KeyAction, Layout, PaneId, Program, Screen,
     ServerMsg, SessionId, SplitDir,
 };
 use crate::transport::{Conn, Paths, Target};
@@ -102,15 +103,15 @@ fn alpha(config: &config::Config) -> u8 {
     (config.window.opacity.unwrap_or(1.0) * 255.0).round() as u8
 }
 
-/// What a pane runs through if it is on another machine: the first
-/// program of its foreground `job` that is one of `remote`, or else the
+/// What a pane runs through if it is on another machine: the host the
+/// first program of its foreground `job` that is one of `remote` goes to,
+/// or that program's name where its arguments do not say; or else the
 /// daemon's `host`, set when that is another machine.
-fn runs_through<'a>(
-    job: &'a [String],
-    remote: &[String],
-    host: Option<&'a String>,
-) -> Option<&'a String> {
-    job.iter().find(|p| remote.contains(p)).or(host)
+fn runs_through(job: &[Program], remote: &[String], host: Option<&String>) -> Option<String> {
+    job.iter()
+        .find(|p| remote.contains(&p.name))
+        .map(|p| host::host(p).unwrap_or_else(|| p.name.clone()))
+        .or_else(|| host.cloned())
 }
 
 /// The window background from the config.
@@ -500,7 +501,7 @@ struct App {
     /// The daemon's address, if it runs on another machine.
     daemon_host: Option<String>,
     /// The programs of each pane's foreground job.
-    foreground: HashMap<PaneId, Vec<String>>,
+    foreground: HashMap<PaneId, Vec<Program>>,
     /// The window has the keyboard.
     focused: bool,
     blink: Blink,
@@ -637,7 +638,7 @@ impl App {
             .filter_map(|rect| {
                 let job = self.foreground.get(&rect.id).map_or(&[][..], Vec::as_slice);
                 let through = runs_through(job, &self.remote_programs, self.daemon_host.as_ref())?;
-                Some((rect.id, through.clone()))
+                Some((rect.id, through))
             })
             .collect()
     }
@@ -1335,19 +1336,38 @@ mod tests {
 
     #[test]
     fn a_pane_runs_through_its_remote_program_or_the_daemons_host() {
-        let names = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        let remote = names(&["ssh", "mosh-client"]);
+        let job = |lines: &[&str]| -> Vec<Program> {
+            let program = |line: &&str| {
+                let mut words = line.split(' ').map(String::from);
+                Program {
+                    name: words.next().unwrap(),
+                    args: words.collect(),
+                }
+            };
+            lines.iter().map(program).collect()
+        };
+        let remote = ["ssh", "mosh-client", "kubectl"].map(String::from);
         let host = "192.0.2.7".to_owned();
         let through =
-            |job: &[&str], host: Option<&String>| runs_through(&names(job), &remote, host).cloned();
-        // A local daemon: only a remote program in the job counts,
-        // also behind what started it.
+            |lines: &[&str], host: Option<&String>| runs_through(&job(lines), &remote, host);
+        // A local daemon: only a remote program in the job counts, also
+        // behind what started it, and the pane is known by its host.
         assert_eq!(through(&["fish"], None), None);
         assert_eq!(through(&[], None), None);
-        assert_eq!(through(&["sudo", "ssh"], None).as_deref(), Some("ssh"));
-        // A daemon elsewhere: every pane, and ssh from there by name.
+        let sudo = ["sudo ssh me@build", "ssh me@build"];
+        assert_eq!(through(&sudo, None).as_deref(), Some("build"));
+        // By the program where its arguments name no host.
+        assert_eq!(through(&["ssh -Q mac"], None).as_deref(), Some("ssh"));
+        assert_eq!(
+            through(&["kubectl exec pod"], None).as_deref(),
+            Some("kubectl")
+        );
+        // A daemon elsewhere: every pane, and ssh from there by its host.
         assert_eq!(through(&["fish"], Some(&host)), Some(host.clone()));
         assert_eq!(through(&[], Some(&host)), Some(host.clone()));
-        assert_eq!(through(&["ssh"], Some(&host)).as_deref(), Some("ssh"));
+        assert_eq!(
+            through(&["ssh build"], Some(&host)).as_deref(),
+            Some("build")
+        );
     }
 }

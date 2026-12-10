@@ -55,9 +55,9 @@ style = "block"  # "block", "beam" or "underline"
 blink = false
 
 [remote]
-# How a pane that runs on another machine is marked: "badge" names what it
-# runs through (like ssh) in the pane's top right corner, "frame" draws a
-# line around the pane, "both" does both, "none" neither.
+# How a pane that runs on another machine is marked: "badge" names the
+# host (as typed after ssh) in the pane's top right corner, "frame" draws
+# a line around the pane, "both" does both, "none" neither.
 indicator = "badge"
 # Of the badge and the frame. The badge's text is black or white,
 # whichever reads better on it.

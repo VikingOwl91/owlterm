@@ -442,6 +442,9 @@ pub struct Mark {
     pub color: u32,
 }
 
+/// The longest label of a badge, in cells: a longer host name is cut.
+const MAX_BADGE: usize = 32;
+
 /// Black or white, whichever reads better on `color`: at least 4.5:1.
 fn text_on(color: u32) -> u32 {
     let linear = |shift: u32| {
@@ -967,7 +970,7 @@ impl Pane<'_> {
         };
         let (cw, ch) = (glyphs.cell_w, glyphs.cell_h);
         // A cell of margin on each side of the label.
-        let room = (self.cols as usize).saturating_sub(2);
+        let room = (self.cols as usize).saturating_sub(2).min(MAX_BADGE);
         if mark.badge && r == badge_row(self.screen) && room > 0 {
             let label = fit(through, room);
             let cells = label.chars().count() as u32 + 2;

@@ -227,7 +227,11 @@ async fn watch(conn: &mut Conn, frames: usize) -> Result<()> {
                 );
             }
             ServerMsg::Foreground { pane, programs } => {
-                outln!("foreground pane={pane} programs={programs:?}")
+                let lines: Vec<String> = programs
+                    .iter()
+                    .map(|p| [&[p.name.clone()][..], &p.args].concat().join(" "))
+                    .collect();
+                outln!("foreground pane={pane} programs={lines:?}")
             }
             _ => {}
         }

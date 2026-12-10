@@ -253,8 +253,13 @@ not taken for a local one. It counts as remote while one of
 `remote.programs` (`ssh`, `mosh-client`, `telnet` and a few more) is in
 its foreground job and reads the terminal: `ssh host`, also under `sudo`
 or a wrapper script, but not the `ssh` that `git fetch` runs. The badge
-names the program in the pane's top right corner, a row lower while the
-scroll marker is there; the frame is a line around the pane. In a window
+names the host in the pane's top right corner, a row lower while the
+scroll marker is there; the frame is a line around the pane. The host is
+the one the program was started with, as typed and without the user:
+`build` for `ssh -p 2222 me@build`, also when `build` is a name from
+`~/.ssh/config`. For a program in `remote.programs` whose arguments
+owlterm does not know, or that names no host, the badge has the
+program's name. In a window
 on a daemon elsewhere (`--quic` to an address other than loopback) every
 pane is marked, with that address. The daemon looks at the foreground job
 when the pane prints and a quarter of a second later, so the mark comes
@@ -286,8 +291,9 @@ Programs asking for the colours (OSC 4, 10, 11) get the configured ones.
 
 - A remote shell is known by the program in the pane's foreground, not by
   where the shell runs: `ssh` inside a local tmux or screen is not marked,
-  nor is a daemon reached through a forwarded loopback port, and the
-  badge names the program, not the host.
+  nor is a daemon reached through a forwarded loopback port. The badge
+  has the host `ssh` was started with: a second `ssh` typed on that host
+  runs there and is not seen, so the badge stays.
 
 - A detached session ends only with its last shell: attach and `exit`, as
   there is no command to end one. A daemon from before sessions (protocol

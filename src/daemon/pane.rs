@@ -140,7 +140,7 @@ pub struct Pane {
     /// Lines of history the terminal keeps. Locked after `term`.
     history: Mutex<usize>,
     /// The programs of the foreground job as last looked up.
-    foreground: Mutex<Vec<String>>,
+    foreground: Mutex<Vec<proto::Program>>,
 }
 
 /// How long a requested size must hold before the grid is reflowed and the
@@ -657,11 +657,11 @@ impl Pane {
         self.foreground_group() == Some(pgid)
     }
 
-    /// The programs of the foreground job that read the terminal, by
-    /// process name, its leader first: `ssh`, or a script and what it
+    /// The programs of the foreground job that read the terminal, its
+    /// leader first: `ssh` and where it goes, or a script and what it
     /// runs. As of the last look, which output prompts; empty before the
     /// first.
-    pub fn foreground(&self) -> Vec<String> {
+    pub fn foreground(&self) -> Vec<proto::Program> {
         self.foreground.lock().unwrap().clone()
     }
 
@@ -1251,19 +1251,40 @@ fn reads(pid: u32, tty: u64) -> bool {
 }
 
 /// The programs of process group `group` in `session` that read the
-/// terminal `tty`: the leader's name first, the others by pid, each once.
+/// terminal `tty`: the leader first, the others by pid, one of each name.
 /// Not the ssh under `git fetch`, which talks to git through pipes.
-fn job_programs(session: u32, group: u32, tty: u64) -> Option<Vec<String>> {
+fn job_programs(session: u32, group: u32, tty: u64) -> Option<Vec<proto::Program>> {
     let mut procs = session_procs(session)?;
     procs.retain(|p| p.group == group && reads(p.pid, tty));
     procs.sort_by_key(|p| (p.pid != group, p.pid));
-    let mut names: Vec<String> = Vec::new();
+    let mut programs: Vec<proto::Program> = Vec::new();
     for p in procs {
-        if names.len() < MAX_PROGRAMS && !names.contains(&p.name) {
-            names.push(p.name);
+        if programs.len() < MAX_PROGRAMS && programs.iter().all(|known| known.name != p.name) {
+            programs.push(proto::Program {
+                args: arguments(p.pid),
+                name: p.name,
+            });
         }
     }
-    Some(names)
+    Some(programs)
+}
+
+/// What process `pid` was started with, after its own name: as many
+/// whole arguments as fit `MAX_ARGS` bytes. None if it is gone already.
+fn arguments(pid: u32) -> Vec<String> {
+    let line = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+    let mut left = proto::MAX_ARGS;
+    line.strip_suffix(b"\0")
+        .unwrap_or(&line)
+        .split(|b| *b == 0)
+        .skip(1)
+        .map(|arg| String::from_utf8_lossy(arg).into_owned())
+        .take_while(|arg| {
+            let fits = arg.len() <= left;
+            left = left.saturating_sub(arg.len());
+            fits
+        })
+        .collect()
 }
 
 /// When a pane's foreground job was last looked up.
@@ -1279,7 +1300,12 @@ impl Probe {
     /// The programs of `group` in `session` on the terminal `tty`, read
     /// from `/proc` if the job is another than at the last look, new, or
     /// due again. None if they were not read.
-    async fn look(&mut self, group: Option<u32>, session: u32, tty: u64) -> Option<Vec<String>> {
+    async fn look(
+        &mut self,
+        group: Option<u32>,
+        session: u32,
+        tty: u64,
+    ) -> Option<Vec<proto::Program>> {
         let now = std::time::Instant::now();
         if self.group != group {
             (self.group, self.since) = (group, Some(now));
@@ -1904,6 +1930,12 @@ mod tests {
         pane.hangup();
     }
 
+    /// The pane's foreground programs, each as a command line.
+    fn job(pane: &Pane) -> Vec<String> {
+        let line = |p: proto::Program| [&[p.name][..], &p.args].concat().join(" ");
+        pane.foreground().into_iter().map(line).collect()
+    }
+
     #[tokio::test]
     async fn the_foreground_job_is_named_leader_first() {
         // No job control in sh -c: the pipeline stays in sh's group, the
@@ -1912,12 +1944,12 @@ mod tests {
         let script = "echo a; sleep 30 | cat; :";
         let pane = spawn_argv(&["/bin/sh", "-c", script].map(String::from));
         for _ in 0..300 {
-            if pane.foreground().len() == 2 {
+            if job(&pane).len() == 2 {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
-        assert_eq!(pane.foreground(), ["sh", "sleep"]);
+        assert_eq!(job(&pane), [format!("sh -c {script}"), "sleep 30".into()]);
         pane.hangup();
     }
 

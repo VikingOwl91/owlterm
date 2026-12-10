@@ -517,14 +517,27 @@ pub enum ServerMsg {
     /// shows the pane, so the attach needs a window of its own.
     Switched(Option<SessionId>),
     /// The programs of a pane's foreground job that read its terminal,
-    /// by process name, the job's leader first: what a window knows a
-    /// pane on `ssh` by. Sent with a pane's first screen and when they
-    /// change (`FOREGROUND`).
+    /// the job's leader first: what a window knows a pane on `ssh` by,
+    /// and where that goes. Sent with a pane's first screen and when
+    /// they change (`FOREGROUND`).
     Foreground {
         pane: PaneId,
-        programs: Vec<String>,
+        programs: Vec<Program>,
     },
 }
+
+/// A program of a pane's foreground job.
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+pub struct Program {
+    /// Its process name: the program's, cut to 15 bytes by the kernel.
+    pub name: String,
+    /// What it was started with, without its own name; the first
+    /// `MAX_ARGS` bytes of it.
+    pub args: Vec<String>,
+}
+
+/// The most a `Program` keeps of its arguments, in bytes.
+pub const MAX_ARGS: usize = 2048;
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct SessionInfo {
@@ -959,11 +972,14 @@ mod tests {
         assert_eq!(msg, [17, 7, 1, 2, 1]);
         let foreground = ServerMsg::Foreground {
             pane: 7,
-            programs: vec!["ssh".into()],
+            programs: vec![Program {
+                name: "ssh".into(),
+                args: vec!["h".into()],
+            }],
         };
         assert_eq!(
             postcard::to_stdvec(&foreground).unwrap(),
-            [11, 7, 1, 3, 115, 115, 104]
+            [11, 7, 1, 3, 115, 115, 104, 1, 1, 104]
         );
     }
 

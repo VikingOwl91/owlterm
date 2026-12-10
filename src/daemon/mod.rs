@@ -1363,7 +1363,7 @@ async fn writer(
     let mut view: Option<View> = None;
     let mut sent_layout: Option<Layout> = None;
     let mut sent_gen: HashMap<PaneId, u64> = HashMap::new();
-    let mut sent_programs: HashMap<PaneId, Vec<String>> = HashMap::new();
+    let mut sent_programs: HashMap<PaneId, Vec<proto::Program>> = HashMap::new();
     let mut last_sent: Option<tokio::time::Instant> = None;
     // A screen too large for a frame was reported once.
     let mut reported = false;
@@ -1819,7 +1819,11 @@ mod tests {
                 break programs;
             }
         };
-        assert_eq!(programs, ["cat"]);
+        let cat = proto::Program {
+            name: "cat".into(),
+            args: Vec::new(),
+        };
+        assert_eq!(programs, [cat]);
 
         // An older client is sent none: it could not read the frame.
         let (tx, mut rd) = writing(&srv);
