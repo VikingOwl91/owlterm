@@ -1339,6 +1339,13 @@ async fn reload(
             .values()
             .cloned()
             .collect();
+        // A program that reads nothing would hold a reload up for good.
+        for pane in panes.iter().filter(|pane| !pane.flushed()) {
+            eprintln!(
+                "pane {}: its program has not taken all its input, the rest is dropped",
+                pane.id
+            );
+        }
         let mut still = Vec::new();
         for pane in &panes {
             still.push(pane.freeze().await);

@@ -2228,6 +2228,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_program_that_takes_no_input_does_not_keep_a_pane_from_freezing() {
+        let pane = spawn_argv(&["/bin/sleep".to_string(), "30".to_string()]);
+        // More than a terminal holds for a program that never reads.
+        pane.write(vec![b'x'; 1 << 20]);
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(!pane.flushed());
+        let frozen = tokio::time::timeout(std::time::Duration::from_secs(2), pane.freeze());
+        let still = frozen.await.expect("the writer waits outside the lock");
+        pane.save().unwrap();
+        drop(still);
+        pane.hangup();
+    }
+
+    #[tokio::test]
     async fn a_screen_in_another_form_comes_back_blank() {
         let before = spawn_argv(&["/bin/cat".to_string()]);
         before.write(b"secret\n".to_vec());

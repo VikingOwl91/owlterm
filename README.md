@@ -165,9 +165,10 @@ new build what it can read:
 - another form of screens: refused, unless `--force`, where the shells go
   on with blank screens and no scrollback.
 
-Not kept: a selection, vi mode, and tab stops and scroll regions a
-program set (programs on the alternate screen set theirs again when they
-redraw). A window's daemon of its own (`-e`,
+Not kept: a selection, vi mode, character sets, all of the kitty keyboard
+stack but its top, and tab stops and scroll regions a program set
+(programs on the alternate screen set theirs again when they redraw).
+Input a program has not read within a second of the reload is dropped. A window's daemon of its own (`-e`,
 `--cwd`) does not reload. QUIC gets a new certificate with every start, so
 a window on another machine closes and needs the new one. A daemon from
 before protocol 14 has no reload: it has to be stopped once.
