@@ -15,11 +15,6 @@ missing things is in [docs/limits.md](docs/limits.md).
 
 ### Next
 
-- [ ] **A synchronized update that never ends freezes the pane.** A program that
-  sends `CSI ? 2026 h` and then crashes leaves the pane on its old screen, and
-  everything after it stays hidden until something sends `CSI ? 2026 l`
-  (reproduced). The PTY reader in `daemon/pane.rs` never looks at vte's
-  `sync_timeout()`. alacritty's event loop does, and calls `stop_sync()`.
 - [ ] **Holding Ctrl+Shift+W, E or O repeats the action.** With W that closes one
   pane after the other. `on_key` in `ui/mod.rs` only tells releases apart from
   presses, not repeats. The same branch ignores Alt and Super, so
@@ -64,6 +59,8 @@ All but the first two come from reading the code and haven't been reproduced.
 - [ ] `ctl key` knows F1 to F12, the protocol F1 to F35.
 - [ ] A config watch that fails later doesn't fall back to checking once a second,
   only to Ctrl+Shift+R.
+- [ ] A `daemon reload` in the middle of a synchronized update or an escape sequence
+  loses what the parser holds of it.
 - [ ] Drop the `catch_unwind` around the parser once an `alacritty_terminal` release
   fixes the panic after 4096 pushed keyboard modes.
 
@@ -76,6 +73,9 @@ All but the first two come from reading the code and haven't been reproduced.
 ## Project
 
 - [ ] CI: build with and without the window, tests, clippy, fmt, `cargo audit`.
+- [ ] Tests that fail now and then under load:
+  `a_screen_in_another_form_comes_back_blank`,
+  `the_foreground_job_is_named_leader_first` and `the_state_is_sealed_and_read_once`.
 - [ ] End-to-end tests in the repository. The scripts so far are kept outside it.
 
 ## Features

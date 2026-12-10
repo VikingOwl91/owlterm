@@ -8,6 +8,7 @@ use std::os::unix::fs::MetadataExt;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use alacritty_terminal::event::{Event, EventListener};
 use alacritty_terminal::grid::Dimensions;
@@ -457,17 +458,33 @@ impl Pane {
             let mut xtversion = xtversion::Scanner::default();
             let mut buf = vec![0u8; 64 * 1024];
             loop {
-                let Ok(mut guard) = rd_fd.readable().await else {
-                    break;
+                // vte holds back a synchronized update until the program
+                // ends it. One that does not, or crashed, gets no longer
+                // than the time vte sets: then what there is shows.
+                let held_until = parser.sync_timeout().sync_timeout();
+                let mut ready = tokio::select! {
+                    biased;
+                    () = until(held_until) => None,
+                    ready = rd_fd.readable() => match ready {
+                        Ok(guard) => Some(guard),
+                        Err(_) => break,
+                    },
                 };
                 // Not while the pane is saved: what is not read waits in
                 // the kernel for whoever reads next.
                 let _reading = rd_quiet.read().await;
-                match guard.try_io(|f| f.get_ref().read(&mut buf)) {
-                    Ok(Ok(0)) | Ok(Err(_)) => break, // EOF or EIO once the shell is gone
-                    Ok(Ok(n)) => {
-                        let Some(pane) = reader.upgrade() else { break };
-                        let mut term = pane.term.lock().unwrap();
+                let read = match &mut ready {
+                    None => None,
+                    Some(guard) => match guard.try_io(|f| f.get_ref().read(&mut buf)) {
+                        Ok(Ok(0)) | Ok(Err(_)) => break, // EOF or EIO once the shell is gone
+                        Ok(Ok(n)) => Some(n),
+                        Err(_would_block) => continue,
+                    },
+                };
+                {
+                    let Some(pane) = reader.upgrade() else { break };
+                    let mut term = pane.term.lock().unwrap();
+                    if let Some(n) = read {
                         // Split the parse at each XTVERSION query so its reply
                         // queues in order with the replies vte produces.
                         let mut start = 0;
@@ -478,17 +495,17 @@ impl Pane {
                             start += len;
                         }
                         advance(&mut parser, &mut term, &buf[start..n]);
-                        for reply in replies.lock().unwrap().drain(..) {
-                            pane.reply(reply_text(reply, &term, &pane.palette()).into_bytes());
-                        }
-                        drop(term);
-                        pane.generation.fetch_add(1, Ordering::Relaxed);
-                        changed.send_modify(|g| *g += 1);
-                        let _ = cue_tx.try_send(());
+                    } else {
+                        end_update(&mut parser, &mut term);
                     }
-                    Err(_would_block) => continue,
+                    for reply in replies.lock().unwrap().drain(..) {
+                        pane.reply(reply_text(reply, &term, &pane.palette()).into_bytes());
+                    }
+                    drop(term);
+                    pane.generation.fetch_add(1, Ordering::Relaxed);
+                    changed.send_modify(|g| *g += 1);
+                    let _ = cue_tx.try_send(());
                 }
-                drop(guard);
                 tokio::task::yield_now().await;
             }
         });
@@ -1416,9 +1433,26 @@ fn cell_point(term: &Term<Listener>, col: u16, row: u16, right_half: bool) -> (P
 }
 
 fn advance(parser: &mut Processor, term: &mut Term<impl EventListener>, bytes: &[u8]) {
-    let run = AssertUnwindSafe(|| parser.advance(&mut *term, bytes));
-    if panic::catch_unwind(run).is_err() {
+    contained(parser, |parser| parser.advance(&mut *term, bytes));
+}
+
+/// Ends a synchronized update the program did not: what vte held back of
+/// it goes to the terminal.
+fn end_update(parser: &mut Processor, term: &mut Term<impl EventListener>) {
+    contained(parser, |parser| parser.stop_sync(&mut *term));
+}
+
+fn contained(parser: &mut Processor, run: impl FnOnce(&mut Processor)) {
+    if panic::catch_unwind(AssertUnwindSafe(|| run(&mut *parser))).is_err() {
         *parser = Processor::new();
+    }
+}
+
+/// Waits until `deadline`, for good without one.
+async fn until(deadline: Option<Instant>) {
+    match deadline {
+        Some(at) => tokio::time::sleep_until(at.into()).await,
+        None => std::future::pending().await,
     }
 }
 
@@ -1686,6 +1720,38 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         panic!("no {text:?} on screen: {:?}", pane.text());
+    }
+
+    #[tokio::test]
+    async fn a_synchronized_update_that_never_ends_is_shown() {
+        // As a program leaves it that crashes while it draws.
+        let pane = pane_running(
+            "printf 'before\\033[?2026h\\r\\nheld\\033[c'; read -r _; printf '\\r\\nlater'; sleep 30",
+        );
+        shows(&pane, "before").await;
+        shows(&pane, "held").await;
+        // What was held back is answered too, and the pane goes on.
+        shows(&pane, "[?6c").await;
+        pane.write(b"\n".to_vec());
+        shows(&pane, "later").await;
+        pane.hangup();
+    }
+
+    #[tokio::test]
+    async fn a_synchronized_update_shows_once_it_is_complete() {
+        let pane = pane_running(
+            "printf '\\033[?2026hone'; sleep 0.05; printf ' two\\033[?2026l'; sleep 30",
+        );
+        for _ in 0..200 {
+            let text = pane.text();
+            if text.contains("one") {
+                assert!(text.contains("one two"), "half an update: {text:?}");
+                pane.hangup();
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        panic!("the update never showed");
     }
 
     #[tokio::test]
