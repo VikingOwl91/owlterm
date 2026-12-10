@@ -25,9 +25,6 @@ missing things is in [docs/limits.md](docs/limits.md).
 
 ### Robustness
 
-- [ ] `quic-cert.der` is written before the QUIC address is bound, and the
-  certificate and token are removed on exit even if this daemon runs without QUIC.
-  Either can take them away from another daemon in the same directory.
 - [ ] A panic while a lock is held poisons it, and every later `lock().unwrap()`
   panics too. The daemon is then stuck with its shells alive.
 - [ ] vte keeps an OSC sequence that never ends in memory, without a limit.
@@ -38,7 +35,7 @@ missing things is in [docs/limits.md](docs/limits.md).
   reader task and its file descriptor.
 - [ ] `Pane::hangup` can signal a pid that was already reaped and reused.
 
-All but the first come from reading the code and haven't been reproduced.
+These come from reading the code and haven't been reproduced.
 
 ### Small
 

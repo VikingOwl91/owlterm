@@ -1144,14 +1144,14 @@ pub async fn run(opts: DaemonOpts) -> Result<()> {
         .filter(|token| !token.is_empty());
     let token = kept.unwrap_or_else(random_hex);
     let quic = match quic_addr.map(|addr| (addr, transport::quic_server(addr, &paths))) {
-        Some((_, Ok(ep))) => {
+        Some((_, Ok((ep, cert)))) => {
             transport::write_private(&paths.token, token.as_bytes())?;
             eprintln!(
                 "owlterm daemon: QUIC on {} (cert {})",
                 ep.local_addr()?,
                 paths.cert.display()
             );
-            Some(ep)
+            Some((ep, cert))
         }
         // Most likely a daemon of an older protocol that still runs panes:
         // local windows need this one all the same.
@@ -1204,7 +1204,7 @@ pub async fn run(opts: DaemonOpts) -> Result<()> {
         }
     });
 
-    let quic_ep = quic.clone();
+    let quic_ep = quic.as_ref().map(|(ep, _)| ep.clone());
     let srv = server.clone();
     tokio::spawn(async move {
         let Some(ep) = quic_ep else { return };
@@ -1268,12 +1268,12 @@ pub async fn run(opts: DaemonOpts) -> Result<()> {
     for pane in server.inner.lock().unwrap().panes.values() {
         pane.hangup();
     }
-    if let Some(ep) = quic {
+    if let Some((ep, cert)) = quic {
         ep.close(0u32.into(), b"daemon shutdown");
+        transport::remove_own(&paths.cert, &cert);
+        transport::remove_own(&paths.token, server.token.as_bytes());
     }
     let _ = std::fs::remove_file(&paths.socket);
-    let _ = std::fs::remove_file(&paths.token);
-    let _ = std::fs::remove_file(&paths.cert);
     if opts_standalone {
         // A standalone instance has a directory of its own. The lock of a
         // shared one stays: removed, the next daemon and one that opened

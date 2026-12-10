@@ -223,8 +223,9 @@ pub async fn connect(target: &Target) -> Result<Conn> {
 }
 
 /// A fresh self-signed cert per daemon start. Clients pin it by reading the
-/// DER file, so no verification is ever skipped.
-pub fn quic_server(addr: SocketAddr, paths: &Paths) -> Result<quinn::Endpoint> {
+/// DER file, so no verification is ever skipped. Returns what is in that
+/// file as well.
+pub fn quic_server(addr: SocketAddr, paths: &Paths) -> Result<(quinn::Endpoint, Vec<u8>)> {
     install_crypto_provider();
     let mut names = vec![SERVER_NAME.to_owned()];
     if let Ok(host) = std::fs::read_to_string("/etc/hostname") {
@@ -233,14 +234,49 @@ pub fn quic_server(addr: SocketAddr, paths: &Paths) -> Result<quinn::Endpoint> {
     let ck = rcgen::generate_simple_self_signed(names)?;
     let cert = ck.cert.der().clone();
     let key = rustls::pki_types::PrivateKeyDer::Pkcs8(ck.signing_key.serialize_der().into());
-    write_private(&paths.cert, &cert)?;
 
     let mut tls = rustls::ServerConfig::builder()
         .with_no_client_auth()
-        .with_single_cert(vec![cert], key)
+        .with_single_cert(vec![cert.clone()], key)
         .map_err(|e| anyhow!("tls config: {e}"))?;
     tls.alpn_protocols = vec![ALPN.to_vec()];
     let quic_tls = quinn::crypto::rustls::QuicServerConfig::try_from(tls)?;
     let cfg = quinn::ServerConfig::with_crypto(Arc::new(quic_tls));
-    quinn::Endpoint::server(cfg, addr).with_context(|| format!("binding QUIC on {addr}"))
+    let endpoint =
+        quinn::Endpoint::server(cfg, addr).with_context(|| format!("binding QUIC on {addr}"))?;
+    // Not before the address is ours: the file may belong to the daemon
+    // that has it.
+    write_private(&paths.cert, &cert)?;
+    Ok((endpoint, cert.to_vec()))
+}
+
+/// Removes the file at `path` if it still holds `data`: another daemon in
+/// the same directory may have put its own there.
+pub fn remove_own(path: &Path, data: &[u8]) {
+    if std::fs::read(path).is_ok_and(|found| found == data) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_daemon_without_an_address_leaves_the_certificate_of_the_other() {
+        let dir = std::env::temp_dir().join(format!("owlterm-cert-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths = Paths::new(Some(dir.join("s")));
+        let any = "127.0.0.1:0".parse().unwrap();
+        let (first, ours) = quic_server(any, &paths).unwrap();
+        assert!(quic_server(first.local_addr().unwrap(), &paths).is_err());
+        assert_eq!(std::fs::read(&paths.cert).unwrap(), ours);
+        // Nor does one remove what another wrote.
+        let (_second, theirs) = quic_server(any, &paths).unwrap();
+        remove_own(&paths.cert, &ours);
+        assert!(paths.cert.exists());
+        remove_own(&paths.cert, &theirs);
+        assert!(!paths.cert.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }
