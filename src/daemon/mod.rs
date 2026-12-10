@@ -7,12 +7,14 @@ mod keys;
 mod layout;
 mod mouse;
 mod pane;
+mod reload;
 mod search;
 mod state;
 mod xtversion;
 
 use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
+use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
@@ -71,7 +73,12 @@ pub struct DaemonOpts {
     pub cwd: Option<PathBuf>,
     /// Exit when the last pane closes or the last window detaches.
     pub standalone: bool,
+    /// The fd with the state of the image this one replaces: everything
+    /// else here is then taken from that state.
+    pub restore: Option<i32>,
 }
+
+pub use reload::{forms as state_forms, name_process};
 
 /// Panes in a layout of their own, shown by the windows attached to it.
 /// Every window starts one; closing a window leaves it running, detached,
@@ -203,6 +210,28 @@ pub struct Server {
     /// Tells this daemon's panes from another's: panes get it as
     /// OWLTERM_DAEMON, `owlterm attach` typed in one sends it back.
     instance: String,
+    /// Set while the daemon replaces itself: every connection is told
+    /// and closed.
+    leaving: watch::Sender<bool>,
+    /// The connections that speak the framed protocol.
+    clients: std::sync::atomic::AtomicUsize,
+    /// Where a `Reload` request goes: the task that owns the listener.
+    reloads: mpsc::UnboundedSender<Ask>,
+}
+
+/// A request to reload, with the connection to answer on.
+struct Ask {
+    force: bool,
+    wr: BoxWrite,
+}
+
+/// Counts a connection among `Server::clients` while it lives.
+struct ClientGuard(Arc<Server>);
+
+impl Drop for ClientGuard {
+    fn drop(&mut self) {
+        self.0.clients.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 /// A connection's window while it lives; its session is detached when the
@@ -219,6 +248,108 @@ impl Drop for WindowGuard {
 }
 
 impl Server {
+    /// The sessions as the next image gets them, each with a place among
+    /// the detached: those a window shows after all that are detached
+    /// already, in their own order. Taken before the windows are sent
+    /// away, which detaches them in no order at all. Returns the highest
+    /// place given too.
+    fn hand_on(&self) -> (Vec<reload::Session>, u64) {
+        let inner = self.inner.lock().unwrap();
+        let mut detaches = inner.detaches;
+        let sessions = inner
+            .sessions
+            .iter()
+            .map(|(id, s)| reload::Session {
+                id: *id,
+                tree: s.tree.clone(),
+                focused: s.focused,
+                cols: s.cols,
+                rows: s.rows,
+                detached: s.detached.unwrap_or_else(|| {
+                    detaches += 1;
+                    detaches
+                }),
+            })
+            .collect();
+        (sessions, detaches)
+    }
+
+    /// The state of a daemon that hands on `sessions`, with its panes
+    /// as they are now: for panes that are frozen.
+    fn save(
+        &self,
+        (sessions, detaches): (Vec<reload::Session>, u64),
+        fds: (i32, i32),
+        socket: &Path,
+        quic: Option<SocketAddr>,
+    ) -> Result<reload::Saved> {
+        let inner = self.inner.lock().unwrap();
+        let mut panes = Vec::new();
+        for (id, pane) in &inner.panes {
+            let session = inner.owner.get(id).context("a pane without a session")?;
+            panes.push((*session, pane.save()?));
+        }
+        panes.sort_by_key(|(_, pane)| pane.id);
+        Ok(reload::Saved {
+            instance: self.instance.clone(),
+            shell: self.shell.clone(),
+            cwd: self.cwd.clone(),
+            socket: socket.to_path_buf(),
+            quic,
+            listener: fds.0,
+            lock: fds.1,
+            // A session that ended meanwhile took its panes along.
+            sessions: sessions
+                .into_iter()
+                .filter(|s| inner.sessions.contains_key(&s.id))
+                .collect(),
+            active: inner.active,
+            next_pane: inner.next_id,
+            next_session: inner.next_session,
+            detaches,
+            config: inner.config.clone(),
+            panes,
+        })
+    }
+
+    /// Takes over the sessions and shells of the image before this one.
+    /// No window shows any of them yet: each is detached, and taken, so
+    /// that a new window starts a session of its own.
+    fn resume(&self, saved: reload::Saved, masters: Vec<std::os::fd::OwnedFd>) -> Result<()> {
+        let mut inner = self.inner.lock().unwrap();
+        inner.next_id = saved.next_pane;
+        inner.next_session = saved.next_session;
+        inner.detaches = saved.detaches;
+        inner.active = saved.active;
+        inner.config = saved.config;
+        inner.command = None;
+        for s in saved.sessions {
+            let session = Session {
+                tree: s.tree,
+                focused: s.focused,
+                cols: s.cols,
+                rows: s.rows,
+                claimed: true,
+                detached: Some(s.detached),
+            };
+            inner.sessions.insert(s.id, session);
+        }
+        for ((session, pane), master) in saved.panes.into_iter().zip(masters) {
+            let id = pane.id;
+            let (changed, exited) = (self.changed.clone(), self.exited.clone());
+            let pane = Pane::adopt(pane, master, &self.clipboard, changed, exited)?;
+            pane.redraw_full_screen();
+            inner.panes.insert(id, pane);
+            inner.owner.insert(id, session);
+        }
+        Ok(())
+    }
+
+    /// The session `window` shows.
+    fn session_of(&self, window: WindowId) -> Option<SessionId> {
+        self.inner.lock().unwrap().resolve(Some(window)).ok()
+    }
+
     fn bump_layout(&self) {
         self.changed.send_modify(|g| *g += 1);
     }
@@ -897,14 +1028,26 @@ async fn claim(paths: &Paths, patience: Duration) -> Result<std::fs::File> {
     }
 }
 
-pub async fn run(opts: DaemonOpts) -> Result<()> {
-    // Claim the readiness fd first so no shell inherits it.
-    let ready = crate::ready::take_from_env();
+/// How a daemon begins: from nothing, or from the image before it.
+struct Begin {
+    paths: Paths,
+    unix: UnixListener,
+    lock: std::fs::File,
+    quic: Option<SocketAddr>,
+    shell: String,
+    cwd: PathBuf,
+    command: Vec<String>,
+    standalone: bool,
+    /// What the image before left, with the PTYs of its panes.
+    taken: Option<(reload::Saved, Vec<std::os::fd::OwnedFd>)>,
+}
+
+/// Claims the socket and makes the options good for any directory.
+async fn begin(opts: DaemonOpts) -> Result<Begin> {
     // Everything named from the directory this was started in, made good
     // for any, before that directory is left.
     let launched_in = std::env::current_dir().ok();
     let paths = opts.paths.absolute()?;
-    let opts_standalone = opts.standalone;
     let asked = opts.cwd.map(std::path::absolute).transpose()?;
     // `./script` and a shell named that way are looked up where panes
     // started before: in the directory asked for, else in this one.
@@ -920,7 +1063,7 @@ pub async fn run(opts: DaemonOpts) -> Result<()> {
     // daemon runs, and it may be gone long before.
     std::env::set_current_dir("/")?;
     paths.ensure_dir()?;
-    let _lock = claim(&paths, CLAIM_TIMEOUT).await?;
+    let lock = claim(&paths, CLAIM_TIMEOUT).await?;
     // A daemon from before the lock holds none.
     if tokio::net::UnixStream::connect(&paths.socket).await.is_ok() {
         bail!(
@@ -935,12 +1078,72 @@ pub async fn run(opts: DaemonOpts) -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&paths.socket, std::fs::Permissions::from_mode(0o600))?;
     }
+    Ok(Begin {
+        paths,
+        unix,
+        lock,
+        quic: opts.quic,
+        shell,
+        cwd,
+        command,
+        standalone: opts.standalone,
+        taken: None,
+    })
+}
 
-    let token = random_hex();
-    let quic = match opts
-        .quic
-        .map(|addr| (addr, transport::quic_server(addr, &paths)))
-    {
+/// Begins where the image before this one stopped: its socket, still
+/// listening, its lock, still held, and its state from fd `memfd`.
+fn begin_again(memfd: i32) -> Result<Begin> {
+    let taken = reload::take(memfd)?;
+    std::env::set_current_dir("/")?;
+    let unix = std::os::unix::net::UnixListener::from(taken.listener);
+    unix.set_nonblocking(true)?;
+    let saved = taken.saved;
+    Ok(Begin {
+        paths: Paths::new(Some(saved.socket.clone())),
+        unix: UnixListener::from_std(unix)?,
+        lock: taken.lock.into(),
+        quic: saved.quic,
+        shell: saved.shell.clone(),
+        cwd: saved.cwd.clone(),
+        command: Vec::new(),
+        standalone: false,
+        taken: Some((saved, taken.masters)),
+    })
+}
+
+pub async fn run(opts: DaemonOpts) -> Result<()> {
+    // Claim the readiness fd first so no shell inherits it. A daemon
+    // that takes over has no starter: the variable it inherited names an
+    // fd of the image before, which is some other fd by now.
+    let ready = match opts.restore {
+        Some(_) => None,
+        None => crate::ready::take_from_env(),
+    };
+    let Begin {
+        paths,
+        unix,
+        lock,
+        quic: quic_addr,
+        shell,
+        cwd,
+        command,
+        standalone: opts_standalone,
+        taken,
+    } = match opts.restore {
+        // First of all: until then every child inherits what it names.
+        Some(memfd) => begin_again(memfd)?,
+        None => begin(opts).await?,
+    };
+
+    // The token of the image before, which clients on this machine and
+    // others hold: it is on disk, not in the state.
+    let kept = taken
+        .as_ref()
+        .and_then(|_| std::fs::read_to_string(&paths.token).ok())
+        .filter(|token| !token.is_empty());
+    let token = kept.unwrap_or_else(random_hex);
+    let quic = match quic_addr.map(|addr| (addr, transport::quic_server(addr, &paths))) {
         Some((_, Ok(ep))) => {
             transport::write_private(&paths.token, token.as_bytes())?;
             eprintln!(
@@ -963,6 +1166,8 @@ pub async fn run(opts: DaemonOpts) -> Result<()> {
 
     let (exited_tx, mut exited_rx) = mpsc::unbounded_channel();
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+    let (reloads_tx, mut reloads_rx) = mpsc::unbounded_channel();
+    let instance = taken.as_ref().map(|(saved, _)| saved.instance.clone());
     let server = Arc::new(Server {
         inner: Mutex::new(Inner::new(command)),
         changed: Arc::new(watch::channel(0).0),
@@ -971,12 +1176,22 @@ pub async fn run(opts: DaemonOpts) -> Result<()> {
         shutdown: shutdown_tx,
         shell,
         cwd,
-        standalone: opts.standalone,
+        standalone: opts_standalone,
         token,
-        instance: random_hex(),
+        instance: instance.unwrap_or_else(random_hex),
+        leaving: watch::channel(false).0,
+        clients: Default::default(),
+        reloads: reloads_tx,
     });
-    // The terminal lives here, with or without a UI: start one shell now.
-    server.start_session()?;
+    match taken {
+        Some((saved, masters)) => {
+            let panes = saved.panes.len();
+            server.resume(saved, masters)?;
+            eprintln!("owlterm daemon: took over {panes} panes");
+        }
+        // The terminal lives here, with or without a UI: start one shell now.
+        None => server.start_session()?,
+    }
     // Both listeners are bound: connections queue until accepted below.
     if let Some(fd) = ready {
         crate::ready::notify(fd);
@@ -1035,6 +1250,14 @@ pub async fn run(opts: DaemonOpts) -> Result<()> {
                     }
                 });
             }
+            Some(mut ask) = reloads_rx.recv() => {
+                // Returns only if the daemon stays what it is.
+                let fds = (unix.as_raw_fd(), lock.as_raw_fd());
+                let why = reload(&server, fds, &paths, quic_addr, &mut ask).await;
+                eprintln!("owlterm daemon: not reloaded: {why:#}");
+                let refusal = proto::ReloadReply { going: false, note: format!("{why:#}") };
+                let _ = refusal.write(&mut ask.wr).await;
+            }
             _ = tokio::signal::ctrl_c() => break,
             _ = terminate.recv() => break,
             _ = shutdown_rx.wait_for(|stop| *stop) => break,
@@ -1061,6 +1284,80 @@ pub async fn run(opts: DaemonOpts) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// How long a reload waits for the connections to close, and for what
+/// was typed to reach the shells.
+const LEAVE_PATIENCE: Duration = Duration::from_secs(1);
+
+/// Replaces the daemon with the installed binary, which takes over its
+/// panes. Returns only if that did not happen, with why; the daemon is
+/// then as it was, but for its windows, which come back by themselves.
+async fn reload(
+    server: &Arc<Server>,
+    fds: (i32, i32),
+    paths: &Paths,
+    quic: Option<SocketAddr>,
+    ask: &mut Ask,
+) -> anyhow::Error {
+    let handed_over = async {
+        if server.standalone {
+            bail!("this daemon belongs to one window and ends with it");
+        }
+        let binary = reload::binary()?;
+        if !reload::asks(&binary).await? && !ask.force {
+            bail!(
+                "the installed owlterm keeps screens in another form: with --force the \
+                 shells go on, with blank screens and no history"
+            );
+        }
+        // Before the windows go, which detaches their sessions.
+        let sessions = server.hand_on();
+        server.leaving.send_replace(true);
+        let deadline = tokio::time::Instant::now() + LEAVE_PATIENCE;
+        let settled = |server: &Server| {
+            let panes = server
+                .inner
+                .lock()
+                .unwrap()
+                .panes
+                .values()
+                .cloned()
+                .collect::<Vec<_>>();
+            server.clients.load(Ordering::Relaxed) == 0 && panes.iter().all(|p| p.flushed())
+        };
+        while !settled(server) && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // From here on nothing is read from a PTY: it waits there for
+        // the next image.
+        let panes: Vec<_> = server
+            .inner
+            .lock()
+            .unwrap()
+            .panes
+            .values()
+            .cloned()
+            .collect();
+        let mut still = Vec::new();
+        for pane in &panes {
+            still.push(pane.freeze().await);
+        }
+        let saved = server.save(sessions, fds, &paths.socket, quic)?;
+        let memfd = reload::seal(&saved)?;
+        let going = proto::ReloadReply {
+            going: true,
+            note: String::new(),
+        };
+        going.write(&mut ask.wr).await?;
+        Err::<std::convert::Infallible, _>(reload::exec(&binary, &memfd, &saved))
+    };
+    let why = match handed_over.await {
+        Ok(never) => match never {},
+        Err(why) => why,
+    };
+    server.leaving.send_replace(false);
+    why
 }
 
 /// What a connection is sent the layout and screens of.
@@ -1108,6 +1405,15 @@ async fn handle(
             }
             return Ok(());
         }
+        Some(Request::Reload) if need_token => bail!("control request over QUIC"),
+        Some(Request::Reload) => {
+            let force = rd.read_u8().await? == 1;
+            let _ = srv.reloads.send(Ask { force, wr });
+            // Answered on `wr` by the task that owns the listener; this
+            // end is done once the client closes or the daemon is gone.
+            let _ = rd.read_u8().await;
+            return Ok(());
+        }
         Some(Request::Session) => {}
         None => bail!("unknown request"),
     }
@@ -1126,6 +1432,9 @@ async fn handle(
         None => return Ok(()),
     }
     proto::write_msg(&mut wr, &ServerMsg::Welcome).await?;
+    srv.clients.fetch_add(1, Ordering::Relaxed);
+    let _client = ClientGuard(srv.clone());
+    let mut leaving = srv.leaving.subscribe();
 
     let mut window: Option<WindowGuard> = None;
     // The window this connection shows, once it attached.
@@ -1140,7 +1449,14 @@ async fn handle(
     let (tx, rx) = mpsc::unbounded_channel::<Out>();
     let writer = tokio::spawn(writer(srv.clone(), wr, rx, agreed.version));
 
-    while let Some(msg) = proto::read_msg::<_, ClientMsg>(&mut rd).await? {
+    loop {
+        let msg = tokio::select! {
+            msg = proto::read_msg::<_, ClientMsg>(&mut rd) => msg?,
+            // The writer tells the client; what it sends now is for the
+            // next image, on a new connection.
+            _ = async { let _ = leaving.wait_for(|leaving| *leaving).await; } => break,
+        };
+        let Some(msg) = msg else { break };
         let reply = |m: ServerMsg| {
             tx.send(Out::Msg(m))
                 .map_err(|_| anyhow::anyhow!("writer gone"))
@@ -1365,6 +1681,10 @@ async fn writer(
     let mut sent_layout: Option<Layout> = None;
     let mut sent_gen: HashMap<PaneId, u64> = HashMap::new();
     let mut sent_programs: HashMap<PaneId, Vec<proto::Program>> = HashMap::new();
+    let mut sent_session: Option<SessionId> = None;
+    let mut leaving = srv.leaving.subscribe();
+    // To a client that comes back by itself: why the connection closes.
+    let reloading = (version >= proto::RELOAD).then_some(ServerMsg::Reloading);
     let mut last_sent: Option<tokio::time::Instant> = None;
     // A screen too large for a frame was reported once.
     let mut reported = false;
@@ -1380,8 +1700,23 @@ async fn writer(
                     continue;
                 }
                 Some(Out::Show(shown)) => view = Some(shown),
-                None => return Ok(()),
+                None => {
+                    // Closed for a reload, or by the client.
+                    if let Some(reloading) = &reloading
+                        && *srv.leaving.borrow()
+                    {
+                        proto::write_msg(&mut wr, reloading).await?;
+                    }
+                    return Ok(());
+                }
             },
+            // In a block: what `wait_for` returns is a lock.
+            _ = async { let _ = leaving.wait_for(|leaving| *leaving).await; } => {
+                if let Some(reloading) = &reloading {
+                    proto::write_msg(&mut wr, reloading).await?;
+                }
+                return Ok(());
+            }
             copy = clipboard.recv(), if matches!(view, Some(View::Window(_))) => {
                 match copy {
                     // For the windows that show the pane. Another
@@ -1416,6 +1751,16 @@ async fn writer(
         let Some(view) = view else {
             continue;
         };
+        // A window is told which session it shows, to ask for it again
+        // after a reload.
+        if let View::Window(window) = view
+            && version >= proto::RELOAD
+            && let Some(session) = srv.session_of(window)
+            && sent_session != Some(session)
+        {
+            proto::write_msg(&mut wr, &ServerMsg::Session(session)).await?;
+            sent_session = Some(session);
+        }
         let layout = srv.layout(view);
         if sent_layout.as_ref() != Some(&layout) {
             proto::write_msg(&mut wr, &ServerMsg::Layout(layout.clone())).await?;
@@ -1469,7 +1814,124 @@ mod tests {
             standalone: false,
             token: String::new(),
             instance: "test".into(),
+            leaving: watch::channel(false).0,
+            clients: Default::default(),
+            reloads: mpsc::unbounded_channel().0,
         })
+    }
+
+    /// The daemon `srv` becomes in a reload: built from its state as it
+    /// goes through the memfd, with copies of its PTYs. `srv`'s panes
+    /// stay frozen for as long as the guards live.
+    async fn reloaded(srv: &Server) -> (Arc<Server>, Vec<impl Sized + use<>>) {
+        let sessions = srv.hand_on();
+        let panes: Vec<_> = srv.inner.lock().unwrap().panes.values().cloned().collect();
+        let mut still = Vec::new();
+        for pane in &panes {
+            still.push(pane.freeze().await);
+        }
+        let saved = srv.save(sessions, (-1, -1), Path::new("/s"), None).unwrap();
+        let bytes = postcard::to_stdvec(&saved).unwrap();
+        let saved: reload::Saved = postcard::from_bytes(&bytes).unwrap();
+        let masters = saved.panes.iter().map(|(_, pane)| {
+            // SAFETY: the fd of a pane that lives in `srv`.
+            let fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(pane.fd) };
+            fd.try_clone_to_owned().unwrap()
+        });
+        let masters = masters.collect();
+        let after = server();
+        after.resume(saved, masters).unwrap();
+        (after, still)
+    }
+
+    #[tokio::test]
+    async fn sessions_come_back_as_they_were() {
+        let srv = server();
+        srv.start_session().unwrap();
+        let a = srv.attach_new(80, 24).unwrap();
+        srv.split(Some(a), SplitDir::Horizontal).unwrap();
+        let b = srv.attach_new(100, 30).unwrap();
+        srv.split(Some(b), SplitDir::Vertical).unwrap();
+        srv.split(Some(b), SplitDir::Horizontal).unwrap();
+        let c = srv.attach_new(80, 24).unwrap();
+        let ids = [a, b, c].map(|window| session(&srv, window));
+        // The third is detached already; the others have windows.
+        srv.close_window(c);
+        let shown = [a, b].map(|window| panes(&srv, window));
+        let trees = |srv: &Server| {
+            let inner = srv.inner.lock().unwrap();
+            let seen = inner.sessions.iter();
+            seen.map(|(id, s)| (*id, s.tree.clone(), s.focused))
+                .collect::<Vec<_>>()
+        };
+
+        let (after, _still) = reloaded(&srv).await;
+        assert_eq!(trees(&after), trees(&srv));
+        assert_eq!(after.status().panes, 6);
+        assert_eq!(after.status().windows, 0);
+        // All detached now: the one that was, first, so that a plain
+        // `attach` takes a session a window showed until the reload.
+        let detached = ids.map(|id| info(&after, id).detached);
+        assert_eq!(detached, [Some(2), Some(3), Some(1)]);
+
+        // Each is some window's: a new window gets a session of its own,
+        // with numbers nothing had before.
+        let new = after.attach_new(80, 24).unwrap();
+        assert!(!ids.contains(&session(&after, new)));
+        assert_eq!(session(&after, new), ids[2] + 1);
+        assert_eq!(panes(&after, new)[0].0, 7);
+        // The windows that come back show what they showed.
+        let back = [
+            after.join(ids[0], 80, 24).unwrap(),
+            after.join(ids[1], 100, 30).unwrap(),
+        ];
+        assert_eq!(back.map(|window| panes(&after, window)), shown);
+        assert_eq!(info(&after, ids[0]).detached, None);
+        // And a detach after the reload is the latest one.
+        after.close_window(back[0]);
+        assert_eq!(info(&after, ids[0]).detached, Some(4));
+    }
+
+    #[tokio::test]
+    async fn a_reloaded_pane_is_the_same_shell() {
+        let srv = server();
+        srv.start_session().unwrap();
+        let pane = srv.inner.lock().unwrap().panes[&1].clone();
+        pane.write(b"before\n".to_vec());
+        for _ in 0..300 {
+            if pane.text().contains("before\nbefore") && pane.flushed() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let (after, _still) = reloaded(&srv).await;
+        let taken = after.inner.lock().unwrap().panes[&1].clone();
+        assert_eq!(taken.pid(), pane.pid());
+        assert_eq!(taken.text(), pane.text());
+        taken.write(b"after\n".to_vec());
+        for _ in 0..300 {
+            if taken.text().contains("after\nafter") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(taken.text().contains("before\nbefore\nafter\nafter"));
+    }
+
+    #[tokio::test]
+    async fn a_window_of_its_own_is_not_reloaded() {
+        let mut srv = server();
+        Arc::get_mut(&mut srv).unwrap().standalone = true;
+        srv.start_session().unwrap();
+        let mut ask = Ask {
+            force: true,
+            wr: Box::new(tokio::io::sink()),
+        };
+        let paths = Paths::new(Some("/s".into()));
+        let why = reload(&srv, (-1, -1), &paths, None, &mut ask).await;
+        assert!(why.to_string().contains("belongs to one window"), "{why}");
+        // Nothing was sent away for it.
+        assert!(!*srv.leaving.borrow());
     }
 
     /// What a window shows: pane, columns, rows.

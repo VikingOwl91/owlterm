@@ -8,7 +8,7 @@ use crate::proto::{Direction, PaneId, PaneRect, SplitDir};
 pub const MIN_COLS: u16 = 2;
 pub const MIN_ROWS: u16 = 1;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Node {
     Leaf(PaneId),
     Split {

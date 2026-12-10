@@ -185,6 +185,10 @@ struct DaemonRunArgs {
     /// Exit when the last pane closes or the last window detaches.
     #[arg(long, global = true)]
     standalone: bool,
+    /// Take over from the daemon this process was before: its state is
+    /// in this fd. Set by a daemon that reloads, never by hand.
+    #[arg(long = "restore-fd", global = true, hide = true, value_name = "FD")]
+    restore_fd: Option<i32>,
     /// Run CMD in the first pane instead of the shell. Everything after
     /// -e belongs to the command.
     #[arg(
@@ -208,6 +212,18 @@ enum DaemonAction {
     Stop,
     /// Show whether a daemon is running and its panes.
     Status,
+    /// Replace the running daemon with the installed owlterm. Its shells
+    /// go on and its windows find it again.
+    Reload {
+        /// Go on although the installed owlterm keeps screens in another
+        /// form: the shells go on, with blank screens and no history.
+        #[arg(long)]
+        force: bool,
+    },
+    /// The forms of saved state this build reads, for a daemon about to
+    /// hand itself over to it.
+    #[command(hide = true)]
+    StateFormat,
 }
 
 fn main() -> Result<()> {
@@ -228,7 +244,14 @@ fn main() -> Result<()> {
             ui.attach = Some(session);
             ui::run(paths, ui)
         }
-        Some(Cmd::Daemon(args)) => runtime()?.block_on(daemon_cmd(paths, cli.socket, args)),
+        Some(Cmd::Daemon(args)) => {
+            // Started from an fd by the daemon it replaces, the process
+            // would be named after that fd's number.
+            if args.run.restore_fd.is_some() {
+                daemon::name_process();
+            }
+            runtime()?.block_on(daemon_cmd(paths, cli.socket, args))
+        }
         Some(Cmd::Ctl { conn, cmd }) => runtime()?.block_on(ctl::run(conn.target(&paths), cmd)),
     }
 }
@@ -292,6 +315,7 @@ async fn daemon_cmd(paths: Paths, socket: Option<PathBuf>, args: DaemonArgs) -> 
                 command: args.run.command,
                 cwd: args.run.working_directory,
                 standalone: args.run.standalone,
+                restore: args.run.restore_fd,
             })
             .await
         }
@@ -306,6 +330,22 @@ async fn daemon_cmd(paths: Paths, socket: Option<PathBuf>, args: DaemonArgs) -> 
         DaemonAction::Stop => {
             ctl::run(target, ctl::CtlCmd::Shutdown).await?;
             outln!("daemon stopped");
+            Ok(())
+        }
+        DaemonAction::Reload { force } => {
+            let done = client::reload(&paths.socket, force).await?;
+            outln!(
+                "daemon reloaded: pid {}, {} pane{}, protocol {}",
+                done.pid,
+                done.panes,
+                if done.panes == 1 { "" } else { "s" },
+                done.protocol
+            );
+            Ok(())
+        }
+        DaemonAction::StateFormat => {
+            let (header, terminal) = daemon::state_forms();
+            outln!("{header} {terminal}");
             Ok(())
         }
         DaemonAction::Status => match client::connect(&target).await {

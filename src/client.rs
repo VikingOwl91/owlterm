@@ -129,6 +129,76 @@ async fn control(socket: &Path, request: Request) -> Result<(Bootstrap, Status)>
     Ok((peer, status))
 }
 
+/// What a reload left: the daemon as it answers afterwards.
+pub struct Reloaded {
+    pub pid: i32,
+    pub panes: u32,
+    pub protocol: u16,
+}
+
+/// The pid of the daemon listening on `socket`.
+async fn daemon_pid(socket: &Path) -> Result<i32> {
+    let stream = tokio::net::UnixStream::connect(socket)
+        .await
+        .with_context(|| format!("no daemon on {}", socket.display()))?;
+    stream
+        .peer_cred()?
+        .pid()
+        .context("the daemon's pid is not known")
+}
+
+/// Has the daemon on `socket` replace itself with the installed owlterm,
+/// and looks at what answers afterwards: the same process with the same
+/// panes, or it says what is different.
+pub async fn reload(socket: &Path, force: bool) -> Result<Reloaded> {
+    let before_pid = daemon_pid(socket).await?;
+    let (_, before) = control(socket, Request::Status).await?;
+    let mut conn = transport::connect(&Target::Unix(socket.to_path_buf())).await?;
+    let mut opening = Bootstrap::OURS.encode().to_vec();
+    opening.extend([Request::Reload as u8, u8::from(force)]);
+    conn.wr.write_all(&opening).await?;
+    let peer = Bootstrap::read(&mut conn.rd).await?;
+    if peer.max < proto::RELOAD {
+        bail!(
+            "the daemon speaks protocol {}, from before reload: only `owlterm daemon stop` \
+             and a new start replace it, which ends its shells",
+            peer.range()
+        );
+    }
+    match proto::ReloadReply::read(&mut conn.rd).await? {
+        Some(reply) if reply.going => {}
+        Some(refusal) => bail!("not reloaded: {}", refusal.note),
+        None => bail!("the daemon closed the connection without an answer"),
+    }
+    // It is on its way: the connection closes with the old image, or the
+    // daemon says why it is still the old one.
+    if let Some(failure) = proto::ReloadReply::read(&mut conn.rd).await? {
+        bail!("not reloaded: {}", failure.note);
+    }
+    // The listening socket was never closed, so this waits for the new
+    // image instead of failing.
+    let (peer, status) =
+        tokio::time::timeout(Duration::from_secs(30), control(socket, Request::Status))
+            .await
+            .map_err(|_| anyhow::anyhow!("the new daemon does not answer"))?
+            .context("the new daemon did not come up: its shells are lost")?;
+    let pid = daemon_pid(socket).await?;
+    if pid != before_pid {
+        bail!("another daemon answers now: pid {pid}, not {before_pid}");
+    }
+    if status.panes != before.panes {
+        eprintln!(
+            "owlterm: the daemon had {} panes and has {} now",
+            before.panes, status.panes
+        );
+    }
+    Ok(Reloaded {
+        pid,
+        panes: status.panes,
+        protocol: peer.max,
+    })
+}
+
 /// Starts a daemon on the local socket unless one answers, and replaces
 /// one older than this build if it has neither panes nor windows: there
 /// is nothing to lose, and the new one speaks the newest protocol.

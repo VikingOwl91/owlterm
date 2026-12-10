@@ -12,8 +12,9 @@ pub type SessionId = u32;
 /// The newest protocol this build speaks. An additive change (a message
 /// appended) raises only this; senders check `Agreed::version` before using
 /// what the peer may not know. 10: sessions (`Join`, `Sessions`); 11:
-/// `Switch`; 12: `Watch`; 13: `Foreground`.
-pub const PROTOCOL: u16 = 13;
+/// `Switch`; 12: `Watch`; 13: `Foreground`; 14: reload (`Session`,
+/// `Reloading`, `Request::Reload`).
+pub const PROTOCOL: u16 = 14;
 /// The first protocol with sessions; older daemons show every window the
 /// same panes.
 pub const SESSIONS: u16 = 10;
@@ -24,6 +25,9 @@ pub const SWITCH: u16 = 11;
 pub const WATCH: u16 = 12;
 /// The first protocol with `Foreground`.
 pub const FOREGROUND: u16 = 13;
+/// The first protocol of a daemon that replaces itself and of windows
+/// that find it again.
+pub const RELOAD: u16 = 14;
 /// The oldest protocol this build speaks. A change older peers cannot read
 /// raises it to `PROTOCOL`; the local socket is named after it, so daemons
 /// of different epochs run side by side. postcard is positional: changing
@@ -148,6 +152,46 @@ pub enum Request {
     /// The daemon exits if it has no pane and no window; answered with a
     /// `Status` from before. Local socket only.
     ShutdownIfIdle = 3,
+    /// The daemon replaces itself with the installed binary and keeps
+    /// its panes. One more byte follows: 1 to go on although the screens
+    /// do not come along. Answered with `ReloadReply`s. Local socket
+    /// only (`RELOAD`).
+    Reload = 4,
+}
+
+/// A daemon's answer to `Reload`. `going: false` is a refusal, with why.
+/// `going: true` comes right before it replaces itself: the connection
+/// then closes, or a refusal follows if that failed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReloadReply {
+    pub going: bool,
+    pub note: String,
+}
+
+impl ReloadReply {
+    pub async fn write<W: AsyncWrite + Unpin + ?Sized>(&self, w: &mut W) -> Result<()> {
+        let note = &self.note.as_bytes()[..self.note.len().min(usize::from(u16::MAX))];
+        w.write_u8(u8::from(self.going)).await?;
+        w.write_u16(note.len() as u16).await?;
+        w.write_all(note).await?;
+        w.flush().await?;
+        Ok(())
+    }
+
+    /// None once the daemon has closed the connection.
+    pub async fn read<R: AsyncRead + Unpin + ?Sized>(r: &mut R) -> Result<Option<ReloadReply>> {
+        let going = match r.read_u8().await {
+            Ok(byte) => byte == 1,
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let mut note = vec![0; usize::from(r.read_u16().await?)];
+        r.read_exact(&mut note).await?;
+        Ok(Some(ReloadReply {
+            going,
+            note: String::from_utf8_lossy(&note).into_owned(),
+        }))
+    }
 }
 
 impl Request {
@@ -156,6 +200,7 @@ impl Request {
             1 => Some(Request::Session),
             2 => Some(Request::Status),
             3 => Some(Request::ShutdownIfIdle),
+            4 => Some(Request::Reload),
             _ => None,
         }
     }
@@ -524,6 +569,12 @@ pub enum ServerMsg {
         pane: PaneId,
         programs: Vec<Program>,
     },
+    /// The session the window shows, sent when it attaches and when that
+    /// changes: what it asks for again after `Reloading` (`RELOAD`).
+    Session(SessionId),
+    /// The daemon replaces itself and closes this connection: the same
+    /// sessions are there to `Join` on a new one in a moment (`RELOAD`).
+    Reloading,
 }
 
 /// A program of a pane's foreground job.
@@ -981,6 +1032,9 @@ mod tests {
             postcard::to_stdvec(&foreground).unwrap(),
             [11, 7, 1, 3, 115, 115, 104, 1, 1, 104]
         );
+        let session = postcard::to_stdvec(&ServerMsg::Session(300)).unwrap();
+        assert_eq!(session, [12, 172, 2]);
+        assert_eq!(postcard::to_stdvec(&ServerMsg::Reloading).unwrap(), [13]);
     }
 
     #[test]
