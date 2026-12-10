@@ -571,7 +571,9 @@ impl App {
         let focused = self.layout.as_ref().and_then(|l| l.focused);
         let title = focused
             .and_then(|id| self.screens.get(&id))
-            .map(|s| s.title.clone())
+            // Cut here too: an older daemon sends titles of any length,
+            // and one past a Wayland message ends the connection.
+            .map(|s| proto::fit_title(&s.title))
             .filter(|t| !t.is_empty())
             .map_or_else(|| "owlterm".to_owned(), |t| format!("{t} - owlterm"));
         if title != self.title {

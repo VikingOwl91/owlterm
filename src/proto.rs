@@ -28,6 +28,15 @@ pub const MIN_PROTOCOL: u16 = 9;
 /// Optional features, one bit each; a connection uses those both sides set.
 pub const CAPABILITIES: u64 = 0;
 const MAX_FRAME: usize = 16 << 20;
+/// The longest title a pane keeps, in bytes. Every `Screen` carries the
+/// title, and a window sets it in one Wayland message of at most 4096
+/// bytes.
+pub const MAX_TITLE: usize = 1024;
+
+/// `title` cut to `MAX_TITLE` bytes, between two characters.
+pub fn fit_title(title: &str) -> &str {
+    &title[..title.floor_char_boundary(MAX_TITLE)]
+}
 
 /// The unversioned start of every connection, before any postcard frame,
 /// in both directions: magic, protocol range, capabilities. Never changes,
@@ -789,6 +798,16 @@ mod tests {
             (range(8, 8).range(), b.range()),
             ("8".into(), "8-10".into())
         );
+    }
+
+    #[test]
+    fn titles_are_cut_between_characters() {
+        assert_eq!(fit_title("short"), "short");
+        // 'é' is two bytes: an odd limit must not split one.
+        let long = format!("a{}", "é".repeat(MAX_TITLE));
+        let cut = fit_title(&long);
+        assert_eq!(cut.len(), MAX_TITLE - 1);
+        assert!(cut.ends_with('é'));
     }
 
     #[test]

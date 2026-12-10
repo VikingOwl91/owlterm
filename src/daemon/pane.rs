@@ -95,7 +95,10 @@ impl EventListener for Listener {
             Event::ClipboardStore(ClipboardType::Clipboard, text) if text.len() <= MAX_COPY => {
                 let _ = self.clipboard.send(text);
             }
-            Event::Title(title) => *self.title.lock().unwrap() = title,
+            // A program sets it: kept short enough for a frame and a window.
+            Event::Title(title) => {
+                *self.title.lock().unwrap() = proto::fit_title(&title).to_owned()
+            }
             Event::ResetTitle => self.title.lock().unwrap().clear(),
             _ => {}
         }
@@ -129,6 +132,12 @@ const RESIZE_SETTLE: std::time::Duration = std::time::Duration::from_millis(25);
 
 /// OSC 52 copies larger than this are dropped.
 const MAX_COPY: usize = 1 << 20;
+
+/// An OSC 8 link with a longer target, or one past this many on a screen,
+/// is shown as plain text: a `Screen` has to fit a frame, and a target cut
+/// short would open something else.
+const MAX_LINK: usize = 2048;
+const MAX_LINKS: usize = 1024;
 
 pub struct SpawnOpts<'a> {
     /// Program and arguments, never empty.
@@ -712,11 +721,17 @@ impl Pane {
                 }
                 if let Some(link) = cell.hyperlink() {
                     let key = (link.id().to_owned(), link.uri().to_owned());
-                    let index = links.iter().position(|l| *l == key).unwrap_or_else(|| {
-                        links.push(key);
-                        links.len() - 1
+                    let known = links.iter().position(|l| *l == key);
+                    let index = known.or_else(|| {
+                        let fits = key.1.len() <= MAX_LINK && links.len() < MAX_LINKS;
+                        fits.then(|| {
+                            links.push(key);
+                            links.len() - 1
+                        })
                     });
-                    add_span(&mut spans, r, col, proto::SpanKind::Link(index as u16));
+                    if let Some(index) = index {
+                        add_span(&mut spans, r, col, proto::SpanKind::Link(index as u16));
+                    }
                 }
                 cells.push(out);
             }
@@ -1321,6 +1336,24 @@ mod tests {
         );
         assert_eq!(screen.modes, proto::MODE_MOUSE);
         assert_eq!((screen.fg, screen.bg), (None, None));
+    }
+
+    #[tokio::test]
+    async fn long_titles_are_cut_and_long_links_left_out() {
+        let title = "é".repeat(3000);
+        let target = format!("https://x.test/{}", "a".repeat(MAX_LINK));
+        let text = format!(
+            "\\033]0;{title}\\007\\033]8;;{target}\\033\\\\L\\033]8;;\\033\\\\\
+             \\033]8;;https://ok.test\\033\\\\K\\033]8;;\\033\\\\Z"
+        );
+        let pane = pane_showing(&text, "Z").await;
+        assert_eq!(pane.title().len(), proto::MAX_TITLE);
+        let screen = pane.snapshot();
+        assert_eq!(screen.title, pane.title());
+        // The long link's cell is plain text; the next link is the first.
+        assert_eq!(screen.links, ["https://ok.test"]);
+        let spans: Vec<_> = screen.spans.iter().map(|s| (s.start, s.end)).collect();
+        assert_eq!(spans, [(1, 2)]);
     }
 
     #[tokio::test]
