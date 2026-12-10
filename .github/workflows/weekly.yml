@@ -1,0 +1,46 @@
+name: Weekly
+
+on:
+  schedule:
+    # Mondays, 05:23 UTC: off the full hour, when GitHub is busiest.
+    - cron: "23 5 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # A new Rust or a new advisory can break what passed last week.
+  verify:
+    uses: ./.github/workflows/ci.yml
+
+  # What a user gets who installs without --locked, and an early word on
+  # updates that break owlterm, the Wayland crates above all.
+  newest:
+    name: newest dependencies
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libxkbcommon-dev fontconfig fonts-dejavu-core
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - name: Update the lock file
+        run: |
+          {
+            echo '### Updates tested, and what stays behind its latest release'
+            echo '```'
+            CARGO_TERM_COLOR=never cargo update --verbose 2>&1
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+      - run: cargo test

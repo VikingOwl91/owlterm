@@ -60,7 +60,6 @@ All but the first two come from reading the code and haven't been reproduced.
 
 ## Project
 
-- [ ] CI: build with and without the window, tests, clippy, fmt, `cargo audit`.
 - [ ] End-to-end tests in the repository. The scripts so far are kept outside it.
 
 ## Features

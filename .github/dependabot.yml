@@ -1,0 +1,7 @@
+version: 2
+updates:
+  # The workflows name actions by commit, which nothing else moves on.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly

@@ -14,6 +14,22 @@ process that needs random numbers, because aws-lc then seeds from `getrandom(2)`
 instead of CPU jitter. Inside the repository `.cargo/config.toml` does it for you,
 but Cargo only reads that file for builds started here.
 
+### Checks
+
+GitHub runs these for every push to `main` and every pull request, with the window
+and without:
+
+```sh
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings   # and with --no-default-features
+cargo test --locked                                  # and with --no-default-features
+cargo audit
+```
+
+Every Monday it runs them again, because a new Rust release or security advisory can
+break what passed before. It also tests owlterm with the newest versions of its
+dependencies and lists those that are behind.
+
 ## How the parts fit
 
 ```text
