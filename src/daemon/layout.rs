@@ -3,6 +3,11 @@
 
 use crate::proto::{Direction, PaneId, PaneRect, SplitDir};
 
+/// The smallest pane. alacritty_terminal needs two columns: a wide
+/// character in a grid of one panics it.
+pub const MIN_COLS: u16 = 2;
+pub const MIN_ROWS: u16 = 1;
+
 #[derive(Debug, Clone)]
 pub enum Node {
     Leaf(PaneId),
@@ -56,7 +61,9 @@ impl Node {
     }
 
     /// Lays the tree out in a `cols x rows` cell grid, with one cell of
-    /// separator between the two halves of every split.
+    /// separator between the two halves of every split. No pane gets less
+    /// than the smallest size: in a grid too small for them all, panes
+    /// reach past its edge.
     pub fn rects(&self, cols: u16, rows: u16) -> Vec<PaneRect> {
         let mut out = Vec::new();
         self.layout(0, 0, cols, rows, &mut out);
@@ -69,15 +76,15 @@ impl Node {
                 id: *id,
                 x,
                 y,
-                cols: cols.max(1),
-                rows: rows.max(1),
+                cols: cols.max(MIN_COLS),
+                rows: rows.max(MIN_ROWS),
             }),
             Node::Split {
                 dir: SplitDir::Horizontal,
                 a,
                 b,
             } => {
-                let (first, second) = halves(cols);
+                let (first, second) = halves(cols, MIN_COLS);
                 a.layout(x, y, first, rows, out);
                 b.layout(x + first + 1, y, second, rows, out);
             }
@@ -86,7 +93,7 @@ impl Node {
                 a,
                 b,
             } => {
-                let (first, second) = halves(rows);
+                let (first, second) = halves(rows, MIN_ROWS);
                 a.layout(x, y, cols, first, out);
                 b.layout(x, y + first + 1, cols, second, out);
             }
@@ -94,10 +101,19 @@ impl Node {
     }
 }
 
-fn halves(total: u16) -> (u16, u16) {
-    let usable = total.saturating_sub(1).max(2);
+/// `total` cells as two halves around a separator, each at least `min`.
+fn halves(total: u16, min: u16) -> (u16, u16) {
+    let usable = total.saturating_sub(1).max(2 * min);
     let first = usable / 2;
     (first, usable - first)
+}
+
+/// Whether a pane of `cols x rows` has room for a split in `dir`.
+pub fn splits(cols: u16, rows: u16, dir: SplitDir) -> bool {
+    match dir {
+        SplitDir::Horizontal => cols > 2 * MIN_COLS,
+        SplitDir::Vertical => rows > 2 * MIN_ROWS,
+    }
 }
 
 /// The pane next to `from` in `dir`: it must lie entirely on that side and
@@ -177,6 +193,23 @@ mod tests {
                 rows: 12
             }
         );
+    }
+
+    #[test]
+    fn no_pane_is_smaller_than_the_engine_takes() {
+        // 1 | 2 | 3 over 4, in grids down to one too small for any of it.
+        let mut n = tree();
+        assert!(n.split(1, 4, SplitDir::Horizontal));
+        for (cols, rows) in [(81, 25), (9, 3), (4, 2), (2, 2), (0, 0)] {
+            for r in n.rects(cols, rows) {
+                assert!(
+                    r.cols >= MIN_COLS && r.rows >= MIN_ROWS,
+                    "{r:?} in {cols}x{rows}"
+                );
+            }
+        }
+        assert!(splits(5, 1, SplitDir::Horizontal) && !splits(4, 9, SplitDir::Horizontal));
+        assert!(splits(2, 3, SplitDir::Vertical) && !splits(9, 2, SplitDir::Vertical));
     }
 
     #[test]

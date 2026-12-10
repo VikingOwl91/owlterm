@@ -490,6 +490,12 @@ impl Server {
         let session = inner.resolve(conn)?;
         let s = &inner.sessions[&session];
         let target = s.focused;
+        let rects = s.tree.rects(s.cols, s.rows);
+        if let Some(r) = rects.iter().find(|r| r.id == target)
+            && !layout::splits(r.cols, r.rows, dir)
+        {
+            bail!("pane {target} is too small to split");
+        }
         // Spawn at the future size so the shell starts with the right winsize.
         let mut probe = s.tree.clone();
         probe.split(target, PaneId::MAX, dir);
@@ -1492,6 +1498,21 @@ mod tests {
         pane.select(SelectionType::Semantic, 1, 0, false);
         assert_eq!(srv.selection_text(Some(a)).as_deref(), Some("secret"));
         assert_eq!(srv.selection_text(Some(b)), None, "another window's copy");
+    }
+
+    #[tokio::test]
+    async fn a_pane_too_small_is_not_split() {
+        let srv = server();
+        let a = srv.attach_new(4, 2).unwrap();
+        assert!(srv.split(Some(a), SplitDir::Horizontal).is_err());
+        assert!(srv.split(Some(a), SplitDir::Vertical).is_err());
+        assert_eq!(panes(&srv, a).len(), 1);
+        srv.resize(Some(a), 5, 3).unwrap();
+        srv.split(Some(a), SplitDir::Horizontal).unwrap();
+        assert_eq!(panes(&srv, a), [(1, 2, 3), (2, 2, 3)]);
+        // A window shrunk after the split: its panes keep two columns.
+        srv.resize(Some(a), 2, 2).unwrap();
+        assert_eq!(panes(&srv, a), [(1, 2, 2), (2, 2, 2)]);
     }
 
     #[tokio::test]
