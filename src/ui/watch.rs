@@ -115,12 +115,22 @@ impl Watch {
         }
     }
 
-    /// Watches again after the watched directory changed; says so if
-    /// nothing can be watched any more.
+    /// Watches again after the watched directory changed.
     fn rearm(&mut self) {
         if let Err(e) = self.arm() {
-            eprintln!("owlterm: cannot watch the config any more ({e}): Ctrl+Shift+R reads it");
+            self.lose(e);
         }
+    }
+
+    fn lose(&mut self, e: Errno) {
+        eprintln!("owlterm: cannot watch the config any more ({e}): looking at it every second");
+        self.watched = None;
+    }
+
+    /// Whether nothing is watched any more: the caller has to look at the
+    /// file itself.
+    pub fn lost(&self) -> bool {
+        self.watched.is_none()
     }
 
     /// Reads what happened; true if the config file may have changed.
@@ -136,8 +146,8 @@ impl Watch {
                 Ok(_) | Err(Errno::EAGAIN) => return changed,
                 Err(Errno::EINTR) => {}
                 Err(e) => {
-                    eprintln!("owlterm: watching the config: {e}");
-                    return changed;
+                    self.lose(e);
+                    return true;
                 }
             }
         }
@@ -325,6 +335,28 @@ mod tests {
         // watched, as when the watch limit is used up: the caller then
         // looks at the file instead.
         assert!(Watch::new(PathBuf::from("owlterm-watch-missing/owlterm")).is_err());
+    }
+
+    #[test]
+    fn a_watch_that_cannot_go_on_says_so() {
+        let scratch = Scratch::new("lost");
+        let dir = scratch.0.join("owlterm");
+        fs::create_dir(&dir).unwrap();
+        let mut watch = Watch::new(dir.clone()).unwrap();
+        assert!(!watch.lost());
+        // A path with nothing above it that exists stands in for a kernel
+        // that gives out no more watches.
+        watch.dir = PathBuf::from("owlterm-none");
+        fs::remove_dir(&dir).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut changed = false;
+        while !watch.lost() {
+            assert!(std::time::Instant::now() < deadline, "still watching");
+            changed |= watch.read();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(changed, "the file went with the directory");
+        assert!(!watch.read(), "nothing more to come");
     }
 
     #[test]

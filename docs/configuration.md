@@ -53,7 +53,7 @@ Everything applies to running windows, with one exception. `scrollback.lines`
 only ever gives running panes *more* history. A smaller value applies to new
 panes.
 
-If inotify isn't available, owlterm checks the file once a second instead.
+If inotify isn't available or stops working, owlterm checks the file once a second instead.
 
 ## When something is wrong
 

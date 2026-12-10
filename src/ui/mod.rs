@@ -420,22 +420,27 @@ pub fn run(paths: Paths, args: UiArgs) -> Result<()> {
             event_loop
                 .handle()
                 .insert_source(source, |_, _, app| {
-                    if app.config_watch.as_mut().is_some_and(watch::Watch::read) {
+                    let Some(watch) = &mut app.config_watch else {
+                        return Ok(PostAction::Remove);
+                    };
+                    let (touched, lost) = (watch.read(), watch.lost());
+                    if touched {
                         app.config_touched();
                     }
-                    Ok(PostAction::Continue)
+                    if !lost {
+                        return Ok(PostAction::Continue);
+                    }
+                    app.config_watch = None;
+                    if let Err(e) = app.poll_config() {
+                        eprintln!("owlterm: {e}: Ctrl+Shift+R reads the config");
+                    }
+                    Ok(PostAction::Remove)
                 })
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
         }
         Some(Err(e)) => {
             eprintln!("owlterm: cannot watch the config ({e}): looking at it every second");
-            event_loop
-                .handle()
-                .insert_source(Timer::from_duration(CONFIG_POLL), |_, _, app| {
-                    app.check_config(false);
-                    TimeoutAction::ToDuration(CONFIG_POLL)
-                })
-                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            app.poll_config()?;
         }
         // No home: no config.
         None => {}
@@ -1049,6 +1054,17 @@ impl App {
                 TimeoutAction::Drop
             }
         }
+    }
+
+    /// Looks at the config every second from now on.
+    fn poll_config(&self) -> Result<()> {
+        self.loop_handle
+            .insert_source(Timer::from_duration(CONFIG_POLL), |_, _, app| {
+                app.check_config(false);
+                TimeoutAction::ToDuration(CONFIG_POLL)
+            })
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        Ok(())
     }
 
     /// Reads the config file again if it changed, or anyway with `force`
