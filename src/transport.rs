@@ -57,6 +57,14 @@ impl Paths {
         }
     }
 
+    /// The lock a daemon holds from before it binds the socket until it
+    /// exits.
+    pub fn lock(&self) -> PathBuf {
+        let mut name = self.socket.clone().into_os_string();
+        name.push(".lock");
+        name.into()
+    }
+
     /// A private instance for one window, removed when its daemon exits.
     #[cfg(feature = "wayland")]
     pub fn standalone() -> Self {

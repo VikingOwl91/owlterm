@@ -288,6 +288,11 @@ pub async fn spawn_daemon(
         Ok(Ok(1)) => Ok(()),
         Ok(Ok(_)) => {
             let status = child.wait()?;
+            // Another daemon started on the socket at the same moment and
+            // this one made way: that one serves here too.
+            if transport::connect(&target).await.is_ok() {
+                return Ok(());
+            }
             bail!("daemon exited with {status}, see {}", log_path.display())
         }
         Ok(Err(e)) => Err(e).context("waiting for the daemon"),

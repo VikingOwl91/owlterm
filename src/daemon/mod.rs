@@ -804,12 +804,57 @@ impl Server {
     }
 }
 
+/// How long a daemon waits for the holder of the lock to listen or to go.
+const CLAIM_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Takes the instance's lock, held for as long as the file it returns
+/// lives. Looking for a listener, removing the socket and binding it are
+/// three steps: of two daemons started together, both got past the first,
+/// and one took the socket from under the other.
+async fn claim(paths: &Paths, patience: Duration) -> Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = paths.lock();
+    let lock = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&path)
+        .with_context(|| format!("opening {}", path.display()))?;
+    let deadline = tokio::time::Instant::now() + patience;
+    loop {
+        match lock.try_lock() {
+            Ok(()) => return Ok(lock),
+            Err(std::fs::TryLockError::WouldBlock) => {}
+            Err(std::fs::TryLockError::Error(e)) => {
+                return Err(e).with_context(|| format!("locking {}", path.display()));
+            }
+        }
+        // Its holder is starting, running or on its way out.
+        if tokio::net::UnixStream::connect(&paths.socket).await.is_ok() {
+            bail!(
+                "a daemon is already listening on {}",
+                paths.socket.display()
+            );
+        }
+        if tokio::time::Instant::now() >= deadline {
+            bail!(
+                "another daemon holds {} and does not answer",
+                path.display()
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 pub async fn run(opts: DaemonOpts) -> Result<()> {
     // Claim the readiness fd first so no shell inherits it.
     let ready = crate::ready::take_from_env();
     let paths = opts.paths;
     let opts_standalone = opts.standalone;
     paths.ensure_dir()?;
+    let _lock = claim(&paths, CLAIM_TIMEOUT).await?;
+    // A daemon from before the lock holds none.
     if tokio::net::UnixStream::connect(&paths.socket).await.is_ok() {
         bail!(
             "a daemon is already listening on {}",
@@ -937,7 +982,10 @@ pub async fn run(opts: DaemonOpts) -> Result<()> {
     let _ = std::fs::remove_file(&paths.token);
     let _ = std::fs::remove_file(&paths.cert);
     if opts_standalone {
-        // A standalone instance has a directory of its own.
+        // A standalone instance has a directory of its own. The lock of a
+        // shared one stays: removed, the next daemon and one that opened
+        // it just before would each hold a lock of their own.
+        let _ = std::fs::remove_file(paths.lock());
         if let Some(dir) = paths.socket.parent() {
             let _ = std::fs::remove_dir(dir);
         }
@@ -1498,6 +1546,32 @@ mod tests {
         pane.select(SelectionType::Semantic, 1, 0, false);
         assert_eq!(srv.selection_text(Some(a)).as_deref(), Some("secret"));
         assert_eq!(srv.selection_text(Some(b)), None, "another window's copy");
+    }
+
+    #[tokio::test]
+    async fn one_daemon_at_a_time_claims_a_socket() {
+        let dir = std::env::temp_dir().join(format!("owlterm-claim-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths = Paths::new(Some(dir.join("o.sock")));
+        let short = Duration::from_millis(100);
+        let first = claim(&paths, short).await.unwrap();
+        // Held, and nobody listens: its holder is starting or leaving.
+        let waited = claim(&paths, short).await.unwrap_err();
+        assert!(waited.to_string().contains("does not answer"), "{waited}");
+        // Held, and its holder listens.
+        let listener = UnixListener::bind(&paths.socket).unwrap();
+        let taken = claim(&paths, short).await.unwrap_err();
+        assert!(taken.to_string().contains("already listening"), "{taken}");
+        // The holder goes while the next one waits: that one gets it.
+        drop(listener);
+        std::fs::remove_file(&paths.socket).unwrap();
+        let leaving = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            drop(first);
+        });
+        claim(&paths, Duration::from_secs(5)).await.unwrap();
+        leaving.await.unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[tokio::test]
