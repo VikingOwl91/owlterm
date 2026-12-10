@@ -40,6 +40,7 @@ owlterm --app-id float --title notes   # for compositor window rules
 owlterm daemon           # run the daemon in the foreground
 owlterm daemon start     # ... or in the background (log: $XDG_STATE_HOME/owlterm/daemon.log)
 owlterm daemon status
+owlterm daemon reload    # take up a newly installed owlterm, shells and windows stay
 owlterm daemon stop
 
 owlterm ctl sessions
@@ -143,6 +144,33 @@ Starting a window or `owlterm daemon start` also:
   pid) on stderr.
 
 `owlterm daemon status` shows the protocol in use.
+
+### Reload
+
+After installing a new build, `owlterm daemon reload` has the running
+daemon replace itself with it: the same process, the same shells. Screens
+and scrollback come along, programs on the alternate screen (an editor, a
+pager) are asked to draw again, and every window finds the daemon again
+and shows the session it showed. What is typed while the daemon is away is
+sent afterwards. The command reports the daemon's pid and pane count once the
+new one answers.
+
+The daemon runs the file it was started from, as that is on disk now. It
+takes no path from anyone, and refuses a file that is not its user's or
+root's, or that others can write. Before it gives anything up it asks the
+new build what it can read:
+
+- another form of the daemon's own state: refused, only `daemon stop` and
+  a new start get there;
+- another form of screens: refused, unless `--force`, where the shells go
+  on with blank screens and no scrollback.
+
+Not kept: a selection, vi mode, and tab stops and scroll regions a
+program set (programs on the alternate screen set theirs again when they
+redraw). A window's daemon of its own (`-e`,
+`--cwd`) does not reload. QUIC gets a new certificate with every start, so
+a window on another machine closes and needs the new one. A daemon from
+before protocol 14 has no reload: it has to be stopped once.
 
 ## Shells
 
