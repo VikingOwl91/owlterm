@@ -94,6 +94,7 @@ opacity = 0.9
 | [Programs and shells](docs/programs.md) | what programs in a pane see, fish setup |
 | [Known limits](docs/limits.md) | what is missing or behaves oddly |
 | [Development](docs/development.md) | building, how the parts fit, debugging |
+| [TODO](TODO.md) | open fixes and ideas |
 
 ## License
 
