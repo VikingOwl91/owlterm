@@ -11,6 +11,7 @@ mod config;
 mod host;
 mod keyboard;
 mod links;
+mod net;
 mod pointer;
 mod render;
 mod scale;
@@ -63,6 +64,7 @@ use crate::proto::{
 };
 use crate::transport::{Conn, Paths, Target};
 use crate::{UiArgs, client};
+use net::NetEvent;
 use render::{Canvas, Glyphs};
 
 pub const APP_ID: &str = "dev.owlterm.Owlterm";
@@ -137,13 +139,6 @@ async fn pick_session(conn: &mut Conn, wanted: Option<SessionId>) -> Result<Sess
         (None, Some(id)) => anyhow::bail!("no session {id}; `owlterm ctl sessions` lists them"),
         (None, None) => anyhow::bail!("no detached session; `owlterm ctl sessions` lists them"),
     }
-}
-
-enum NetEvent {
-    Msg(ServerMsg),
-    /// Something to tell in the banner.
-    Notice(String),
-    Closed(String),
 }
 
 pub fn run(paths: Paths, args: UiArgs) -> Result<()> {
@@ -239,7 +234,7 @@ pub fn run(paths: Paths, args: UiArgs) -> Result<()> {
     let (net_tx, net_rx) = mpsc::unbounded_channel::<ClientMsg>();
     std::thread::Builder::new()
         .name("owlterm-net".into())
-        .spawn(move || rt.block_on(network(conn, ui_tx, net_rx)))?;
+        .spawn(move || rt.block_on(net::network(conn, target, ui_tx, net_rx)))?;
 
     let wl = Connection::connect_to_env().context("connecting to the Wayland compositor")?;
     let (globals, queue) = registry_queue_init(&wl)?;
@@ -253,6 +248,7 @@ pub fn run(paths: Paths, args: UiArgs) -> Result<()> {
         .insert_source(ui_rx, move |event, _, app: &mut App| match event {
             channel::Event::Msg(NetEvent::Msg(msg)) => app.on_server(msg),
             channel::Event::Msg(NetEvent::Notice(message)) => app.notify(message),
+            channel::Event::Msg(NetEvent::Rejoined) => app.rejoining = true,
             channel::Event::Msg(NetEvent::Closed(reason)) => {
                 // A standalone daemon ends with its command; nothing to report.
                 if !standalone {
@@ -339,6 +335,7 @@ pub fn run(paths: Paths, args: UiArgs) -> Result<()> {
         configured: false,
         join,
         attached: false,
+        rejoining: false,
         grid: (0, 0),
         frame_pending: false,
         dirty: false,
@@ -400,50 +397,6 @@ pub fn run(paths: Paths, args: UiArgs) -> Result<()> {
         ));
     }
     Ok(())
-}
-
-async fn network(
-    conn: Conn,
-    ui: channel::Sender<NetEvent>,
-    mut out: mpsc::UnboundedReceiver<ClientMsg>,
-) {
-    // Keep the QUIC endpoint alive for as long as the streams are in use.
-    let Conn {
-        mut rd,
-        mut wr,
-        quic: _quic,
-        ..
-    } = conn;
-    let notices = ui.clone();
-    tokio::spawn(async move {
-        while let Some(msg) = out.recv().await {
-            match proto::write_msg(&mut wr, &msg).await {
-                Ok(()) => {}
-                // Not sent, and said so: dropping it quietly, or ending
-                // here, would leave a window that takes no more input.
-                Err(e) if e.is::<proto::FrameTooLarge>() => {
-                    let what = match msg {
-                        ClientMsg::Paste(_) => "Not pasted: the clipboard is too large",
-                        _ => "Not sent: too large for the daemon",
-                    };
-                    let _ = notices.send(NetEvent::Notice(what.to_owned()));
-                }
-                Err(_) => break,
-            }
-        }
-    });
-    let reason = loop {
-        match proto::read_msg::<_, ServerMsg>(&mut rd).await {
-            Ok(Some(msg)) => {
-                if ui.send(NetEvent::Msg(msg)).is_err() {
-                    return;
-                }
-            }
-            Ok(None) => break "daemon closed the connection".to_owned(),
-            Err(e) => break format!("connection lost: {e:#}"),
-        }
-    };
-    let _ = ui.send(NetEvent::Closed(reason));
 }
 
 struct App {
@@ -528,6 +481,9 @@ struct App {
     /// The session `owlterm attach` opens; a new one if None.
     join: Option<SessionId>,
     attached: bool,
+    /// Asked for its session again after the daemon reloaded, and not
+    /// shown it yet.
+    rejoining: bool,
     grid: (u16, u16),
     frame_pending: bool,
     dirty: bool,
@@ -563,6 +519,7 @@ impl App {
                 self.foreground
                     .retain(|id, _| layout.panes.iter().any(|r| r.id == *id));
                 self.layout = Some(layout);
+                self.rejoining = false;
                 self.update_hover();
             }
             ServerMsg::Screen(screen) => {
@@ -585,8 +542,9 @@ impl App {
             ServerMsg::Error(e) => {
                 eprintln!("owlterm: daemon: {e}");
                 // Refused before it showed anything, as when the session
-                // to attach to ended meanwhile: nothing to show.
-                if self.attached && self.layout.is_none() {
+                // to attach to ended meanwhile: nothing to show. The same
+                // after a reload, for the session this window had.
+                if self.attached && (self.layout.is_none() || self.rejoining) {
                     self.exit = true;
                 }
             }
