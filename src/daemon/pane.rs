@@ -130,6 +130,7 @@ pub struct Pane {
     replies_queued: Arc<AtomicUsize>,
     master: Arc<AsyncFd<File>>,
     pid: u32,
+    shell: Option<Shell>,
     /// The terminal's device number, as a program's standard input has it.
     tty: u64,
     /// Requested size; applied once it has been stable for `RESIZE_SETTLE`.
@@ -163,6 +164,40 @@ struct Parts {
     exit: Exit,
 }
 
+/// A handle on the shell's process. Its pid names another process once
+/// the shell is reaped and the number is given out again; this never does.
+#[derive(Clone)]
+struct Shell(Arc<OwnedFd>);
+
+impl Shell {
+    /// For a child that is not reaped yet. None if it is gone, or on a
+    /// kernel before 5.3.
+    fn open(pid: u32) -> Option<Shell> {
+        // SAFETY: pidfd_open returns a new fd or -1.
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, libc::PIDFD_NONBLOCK) };
+        // SAFETY: a fresh fd nothing else owns.
+        (fd >= 0).then(|| Shell(Arc::new(unsafe { OwnedFd::from_raw_fd(fd as i32) })))
+    }
+
+    fn signal(&self, signal: i32) -> std::io::Result<()> {
+        let info = std::ptr::null::<libc::siginfo_t>();
+        // SAFETY: pidfd_send_signal on our own fd, as kill(2) would.
+        let sent = unsafe {
+            libc::syscall(
+                libc::SYS_pidfd_send_signal,
+                self.0.as_raw_fd(),
+                signal,
+                info,
+                0,
+            )
+        };
+        if sent < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+}
+
 /// How a pane learns that its shell is gone.
 enum Exit {
     /// Started here.
@@ -174,24 +209,17 @@ enum Exit {
 
 impl Exit {
     /// Returns once the shell `pid` is gone, and reaps it.
-    async fn wait(self, pid: u32) {
+    async fn wait(self, pid: u32, shell: Option<Shell>) {
         match self {
             Exit::Child(mut child) => {
                 let _ = child.wait().await;
             }
             Exit::Adopted => {
-                // Readable once the process ends. Without one (gone and
-                // reaped, or a kernel before 5.3) there is nothing to
-                // wait for.
-                // SAFETY: pidfd_open returns a new fd or -1.
-                let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, libc::PIDFD_NONBLOCK) };
-                if fd >= 0 {
-                    // SAFETY: a fresh fd nothing else owns.
-                    let fd = unsafe { OwnedFd::from_raw_fd(fd as i32) };
-                    // SAFETY: the fd is owned by the AsyncFd until drop.
-                    if let Ok(fd) = unsafe { AsyncFd::register(fd) } {
-                        let _ = fd.readable().await;
-                    }
+                // Readable once the process ends. Without one there is
+                // nothing to wait for.
+                // SAFETY: the AsyncFd shares the fd until drop.
+                if let Some(Ok(fd)) = shell.map(|shell| unsafe { AsyncFd::register(shell.0) }) {
+                    let _ = fd.readable().await;
                 }
                 // SAFETY: waitpid on a child of this process.
                 unsafe { libc::waitpid(pid as i32, std::ptr::null_mut(), libc::WNOHANG) };
@@ -353,6 +381,8 @@ impl Pane {
             clipboard,
             exit,
         } = parts;
+        // Before anything waits for the shell, which reaps it.
+        let shell = Shell::open(pid);
         let (input_tx, mut input_rx) = mpsc::unbounded_channel::<Input>();
         let replies_queued = Arc::new(AtomicUsize::new(0));
         let title = Arc::new(Mutex::new(title));
@@ -381,6 +411,7 @@ impl Pane {
             replies_queued: replies_queued.clone(),
             master: master.clone(),
             pid,
+            shell: shell.clone(),
             tty,
             resize_req: watch::channel(size).0,
             search: Mutex::new(None),
@@ -542,7 +573,7 @@ impl Pane {
         });
 
         tokio::spawn(async move {
-            exit.wait(pid).await;
+            exit.wait(pid, shell).await;
             let _ = exited.send(id);
         });
 
@@ -937,9 +968,8 @@ impl Pane {
 
     /// Asks the shell to go away, as closing a terminal window would.
     pub fn hangup(&self) {
-        if self.pid > 0 {
-            // SAFETY: plain kill(2) on our own child.
-            unsafe { libc::kill(self.pid as i32, libc::SIGHUP) };
+        if let Some(shell) = &self.shell {
+            let _ = shell.signal(libc::SIGHUP);
         }
     }
 
@@ -2255,6 +2285,29 @@ mod tests {
         }
         assert_eq!(job(&pane), [format!("sh -c {script}"), "sleep 30".into()]);
         pane.hangup();
+    }
+
+    #[tokio::test]
+    async fn a_shell_that_is_gone_gets_no_signal() {
+        let (exited, mut gone) = mpsc::unbounded_channel();
+        let opts = SpawnOpts {
+            argv: &["/bin/cat".to_string()],
+            cwd: None,
+            cols: 20,
+            rows: 4,
+            clipboard: &broadcast::channel(1).0,
+            config: &Default::default(),
+            instance: "test",
+        };
+        let pane = Pane::spawn(1, opts, Arc::new(watch::channel(0).0), exited).unwrap();
+        let shell = pane.shell.clone().unwrap();
+        shell.signal(0).unwrap();
+        pane.hangup();
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(5), gone.recv()).await;
+        assert_eq!(ended.expect("in time"), Some(1));
+        // Reaped: its pid may be another process by now.
+        let error = shell.signal(0).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::ESRCH));
     }
 
     #[tokio::test]

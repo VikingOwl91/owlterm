@@ -23,7 +23,6 @@ missing things is in [docs/limits.md](docs/limits.md).
   screens full of links or coloured underlines.
 - [ ] A background job that keeps the PTY open after its shell exits also keeps the
   reader task and its file descriptor.
-- [ ] `Pane::hangup` can signal a pid that was already reaped and reused.
 
 These come from reading the code and haven't been reproduced.
 
