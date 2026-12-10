@@ -14,7 +14,7 @@ wayland = ["dep:smithay-client-toolkit", "dep:swash", "dep:toml", "dep:xkbcommon
 anyhow = "1"
 clap = { version = "4", features = ["derive", "env"] }
 serde = { version = "1", features = ["derive"] }
-postcard = { version = "1", features = ["use-std"] }
+postcard = { version = "1", default-features = false, features = ["use-std"] }
 tokio = { version = "1", features = ["full"] }
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs", "log"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
