@@ -99,3 +99,7 @@ opacity = 0.9
 ## License
 
 GNU General Public License v3.0 or later. See [LICENSE](LICENSE).
+
+Search (`src/daemon/search.rs`) and the selection preview (`src/select.rs`) are
+adapted from [Alacritty](https://github.com/alacritty/alacritty), Copyright 2020
+The Alacritty Project, under the [Apache License 2.0](LICENSES/Apache-2.0.txt).

@@ -1,5 +1,9 @@
 //! Regex search through the screen and the history, after Alacritty's:
 //! incremental while typing, then on with Enter, or n and N in vi mode.
+//!
+//! Adapted from Alacritty (event.rs and display/hint.rs), Copyright 2020 The Alacritty
+//! Project, under the Apache License 2.0 (LICENSES/Apache-2.0.txt), and
+//! changed for owlterm: it runs in the daemon, per pane.
 
 use alacritty_terminal::event::EventListener;
 use alacritty_terminal::grid::{Dimensions, Scroll};

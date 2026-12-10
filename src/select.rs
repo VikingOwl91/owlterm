@@ -2,6 +2,11 @@
 //! asking the daemon at every cell: alacritty's rules, on the cells the
 //! window has. The daemon computes the same from the whole grid once the
 //! drag ends; for text in view the two agree.
+//!
+//! Adapted from Alacritty (selection.rs and term/search.rs of
+//! alacritty_terminal), Copyright 2020 The Alacritty
+//! Project, under the Apache License 2.0 (LICENSES/Apache-2.0.txt), and
+//! changed for owlterm: it works on the screens a window gets.
 
 use crate::proto::{Cell, FLAG_WIDE, GridPoint, Screen, SelectionRange};
 
