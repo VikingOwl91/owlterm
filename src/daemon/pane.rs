@@ -7,8 +7,8 @@ use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::MetadataExt;
 use std::panic::{self, AssertUnwindSafe};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use alacritty_terminal::event::{Event, EventListener};
@@ -25,6 +25,7 @@ use alacritty_terminal::term::{
 use alacritty_terminal::vi_mode::ViMotion;
 use alacritty_terminal::vte::ansi::{Color, CursorShape, CursorStyle, NamedColor, Processor, Rgb};
 use anyhow::{Context, Result};
+use parking_lot::{Mutex, MutexGuard};
 use tokio::io::unix::AsyncFd;
 use tokio::sync::{broadcast, mpsc, watch};
 
@@ -89,24 +90,20 @@ impl EventListener for Listener {
     fn send_event(&self, event: Event) {
         match event {
             Event::PtyWrite(text) if is_keyboard_mode_report(&text) => {
-                self.replies.lock().unwrap().push(Reply::KeyboardMode)
+                self.replies.lock().push(Reply::KeyboardMode)
             }
-            Event::PtyWrite(text) => self.replies.lock().unwrap().push(Reply::Text(text)),
-            Event::ColorRequest(index, format) => self
-                .replies
-                .lock()
-                .unwrap()
-                .push(Reply::Color(index, format)),
+            Event::PtyWrite(text) => self.replies.lock().push(Reply::Text(text)),
+            Event::ColorRequest(index, format) => {
+                self.replies.lock().push(Reply::Color(index, format))
+            }
             // OSC 52 writes. The engine refuses reads (its default policy);
             // the primary selection is left alone.
             Event::ClipboardStore(ClipboardType::Clipboard, text) if text.len() <= MAX_COPY => {
                 let _ = self.clipboard.send((self.pane, text));
             }
             // A program sets it: kept short enough for a frame and a window.
-            Event::Title(title) => {
-                *self.title.lock().unwrap() = proto::fit_title(&title).to_owned()
-            }
-            Event::ResetTitle => self.title.lock().unwrap().clear(),
+            Event::Title(title) => *self.title.lock() = proto::fit_title(&title).to_owned(),
+            Event::ResetTitle => self.title.lock().clear(),
             _ => {}
         }
     }
@@ -477,8 +474,7 @@ impl Pane {
                 // without printing.
                 again = cued || probe.group != group;
                 if let Some(programs) = probe.look(group, pane.pid, pane.tty).await
-                    && std::mem::replace(&mut *pane.foreground.lock().unwrap(), programs.clone())
-                        != programs
+                    && std::mem::replace(&mut *pane.foreground.lock(), programs.clone()) != programs
                 {
                     probe_changed.send_modify(|g| *g += 1);
                 }
@@ -522,7 +518,7 @@ impl Pane {
                 };
                 {
                     let Some(pane) = reader.upgrade() else { break };
-                    let mut term = pane.term.lock().unwrap();
+                    let mut term = pane.term.lock();
                     if let Some(n) = read {
                         // Split the parse at each XTVERSION query so its reply
                         // queues in order with the replies vte produces.
@@ -530,14 +526,14 @@ impl Pane {
                         while let Some(len) = xtversion.find(&buf[start..n]) {
                             advance(&mut parser, &mut term, &buf[start..start + len]);
                             let reply = Reply::Text(xtversion::REPLY.to_owned());
-                            replies.lock().unwrap().push(reply);
+                            replies.lock().push(reply);
                             start += len;
                         }
                         advance(&mut parser, &mut term, &buf[start..n]);
                     } else {
                         end_update(&mut parser, &mut term);
                     }
-                    for reply in replies.lock().unwrap().drain(..) {
+                    for reply in replies.lock().drain(..) {
                         pane.reply(reply_text(reply, &term, &pane.palette()).into_bytes());
                     }
                     drop(term);
@@ -657,7 +653,7 @@ impl Pane {
     /// What the next image needs to take the pane over. For a frozen
     /// pane, or what it reads meanwhile is lost.
     pub fn save(&self) -> Result<Saved> {
-        let mut term = self.term.lock().unwrap();
+        let mut term = self.term.lock();
         let palette = self.palette();
         Ok(Saved {
             id: self.id,
@@ -667,7 +663,7 @@ impl Pane {
             cols: term.columns() as u16,
             rows: term.screen_lines() as u16,
             title: self.title(),
-            history: *self.history.lock().unwrap(),
+            history: *self.history.lock(),
             palette: (palette.fg, palette.bg, palette.ansi),
             format: state::FORMAT,
             term: state::save(&mut term)?,
@@ -677,12 +673,7 @@ impl Pane {
     /// Tells a full-screen program to draw again, as after a resize: the
     /// scroll region and tab stops it set did not come along.
     pub fn redraw_full_screen(&self) {
-        let full_screen = self
-            .term
-            .lock()
-            .unwrap()
-            .mode()
-            .contains(TermMode::ALT_SCREEN);
+        let full_screen = self.term.lock().mode().contains(TermMode::ALT_SCREEN);
         if let Some(group) = self.foreground_group().filter(|_| full_screen) {
             // SAFETY: a signal to the job on our own terminal.
             unsafe { libc::kill(-(group as i32), libc::SIGWINCH) };
@@ -712,8 +703,8 @@ impl Pane {
     /// Pastes into the search query while one is typed, otherwise to the
     /// program; true for the program.
     pub fn paste(&self, text: &str) -> bool {
-        let mut term = self.term.lock().unwrap();
-        if let Some(search) = self.search.lock().unwrap().as_mut().filter(|s| s.editing) {
+        let mut term = self.term.lock();
+        if let Some(search) = self.search.lock().as_mut().filter(|s| s.editing) {
             let text = text.chars().filter(|c| !c.is_control()).collect();
             search.apply(&mut term, Action::SearchInput(text));
             self.generation.fetch_add(1, Ordering::Relaxed);
@@ -727,10 +718,10 @@ impl Pane {
     /// Takes the daemon's config: colours, and more history if it asks
     /// for more. History never shrinks under a running program.
     pub fn configure(&self, config: &proto::TermConfig) {
-        let mut term = self.term.lock().unwrap();
-        *self.palette.lock().unwrap() = Palette::new(config);
+        let mut term = self.term.lock();
+        *self.palette.lock() = Palette::new(config);
         let options = term_options(config);
-        let mut history = self.history.lock().unwrap();
+        let mut history = self.history.lock();
         if options.scrolling_history > *history {
             *history = options.scrolling_history;
             term.set_options(options);
@@ -739,33 +730,28 @@ impl Pane {
     }
 
     fn palette(&self) -> Palette {
-        *self.palette.lock().unwrap()
+        *self.palette.lock()
     }
 
     pub fn mode(&self) -> TermMode {
-        *self.term.lock().unwrap().mode()
+        *self.term.lock().mode()
     }
 
     /// Which key bindings apply.
     pub fn binding_mode(&self) -> bindings::Mode {
-        let term = self.term.lock().unwrap();
+        let term = self.term.lock();
         let mode = term.mode();
         bindings::Mode {
             alt_screen: mode.contains(TermMode::ALT_SCREEN),
             vi: mode.contains(TermMode::VI),
-            search: self
-                .search
-                .lock()
-                .unwrap()
-                .as_ref()
-                .is_some_and(|s| s.editing),
+            search: self.search.lock().as_ref().is_some_and(|s| s.editing),
         }
     }
 
     /// Carries out a key binding. Returns text to copy, if it copied.
     pub fn apply(&self, action: Action) -> Option<String> {
-        let mut term = self.term.lock().unwrap();
-        let mut search = self.search.lock().unwrap();
+        let mut term = self.term.lock();
+        let mut search = self.search.lock();
         let mut copied = None;
         match action {
             Action::Scroll(scroll) => term.scroll_display(scroll),
@@ -812,7 +798,7 @@ impl Pane {
 
     /// Moves the view through the scrollback; false if it did not move.
     pub fn scroll(&self, scroll: Scroll) -> bool {
-        let mut term = self.term.lock().unwrap();
+        let mut term = self.term.lock();
         let old = term.grid().display_offset();
         term.scroll_display(scroll);
         let moved = term.grid().display_offset() != old;
@@ -823,7 +809,7 @@ impl Pane {
     }
 
     pub fn key_modes(&self) -> keys::Modes {
-        let mode = *self.term.lock().unwrap().mode();
+        let mode = *self.term.lock().mode();
         keys::Modes {
             app_cursor: mode.contains(TermMode::APP_CURSOR),
             kitty: kitty_flags(mode),
@@ -832,7 +818,7 @@ impl Pane {
 
     /// Starts a selection at a cell of the visible screen.
     pub fn select(&self, ty: SelectionType, col: u16, row: u16, right_half: bool) {
-        let mut term = self.term.lock().unwrap();
+        let mut term = self.term.lock();
         let (point, side) = cell_point(&term, col, row, right_half);
         let mut selection = Selection::new(ty, point, side);
         // In vi mode the cursor follows the mouse.
@@ -846,7 +832,7 @@ impl Pane {
 
     /// Moves the end of the selection; false if there is none.
     pub fn extend_selection(&self, col: u16, row: u16, right_half: bool) -> bool {
-        let term = self.term.lock().unwrap();
+        let term = self.term.lock();
         let (point, side) = cell_point(&term, col, row, right_half);
         self.move_selection(term, point, side)
     }
@@ -854,7 +840,7 @@ impl Pane {
     /// Moves the moving end of the selection to a place in the text,
     /// clamped to it: what a window that follows a drag itself sends.
     pub fn select_to(&self, at: proto::GridPoint, right_half: bool) -> bool {
-        let term = self.term.lock().unwrap();
+        let term = self.term.lock();
         let line = at
             .line
             .clamp(term.topmost_line().0, term.bottommost_line().0);
@@ -865,7 +851,7 @@ impl Pane {
 
     fn move_selection(
         &self,
-        mut term: std::sync::MutexGuard<'_, Term<Listener>>,
+        mut term: MutexGuard<'_, Term<Listener>>,
         point: Point,
         side: Side,
     ) -> bool {
@@ -884,7 +870,7 @@ impl Pane {
 
     /// Drops the selection; false if there was none.
     pub fn clear_selection(&self) -> bool {
-        let cleared = self.term.lock().unwrap().selection.take().is_some();
+        let cleared = self.term.lock().selection.take().is_some();
         if cleared {
             self.generation.fetch_add(1, Ordering::Relaxed);
         }
@@ -895,18 +881,17 @@ impl Pane {
     pub fn selection_text(&self) -> Option<String> {
         self.term
             .lock()
-            .unwrap()
             .selection_to_string()
             .filter(|text| !text.is_empty())
     }
 
     pub fn size(&self) -> (u16, u16) {
-        let term = self.term.lock().unwrap();
+        let term = self.term.lock();
         (term.columns() as u16, term.screen_lines() as u16)
     }
 
     pub fn title(&self) -> String {
-        self.title.lock().unwrap().clone()
+        self.title.lock().clone()
     }
 
     /// Requests a new size. It takes effect after `RESIZE_SETTLE` without
@@ -920,7 +905,7 @@ impl Pane {
     }
 
     fn apply_resize(&self, cols: u16, rows: u16) -> bool {
-        let mut term = self.term.lock().unwrap();
+        let mut term = self.term.lock();
         if term.columns() == cols as usize && term.screen_lines() == rows as usize {
             return false;
         }
@@ -950,7 +935,7 @@ impl Pane {
     /// runs. As of the last look, which output prompts; empty before the
     /// first.
     pub fn foreground(&self) -> Vec<proto::Program> {
-        self.foreground.lock().unwrap().clone()
+        self.foreground.lock().clone()
     }
 
     /// Whether the shell runs nothing but process `pid` and what that runs
@@ -970,6 +955,13 @@ impl Pane {
         parents.is_empty()
     }
 
+    /// Runs `f` with the terminal locked.
+    #[cfg(test)]
+    pub fn while_locked(&self, f: impl FnOnce()) {
+        let _term = self.term.lock();
+        f();
+    }
+
     #[cfg(test)]
     pub fn pid(&self) -> u32 {
         self.pid
@@ -984,11 +976,11 @@ impl Pane {
 
     /// The visible screen, with owlterm's own marks drawn over it.
     pub fn snapshot(&self) -> Screen {
-        let term = self.term.lock().unwrap();
+        let term = self.term.lock();
         let mut screen = self.screen(&term);
         let offset = term.grid().display_offset();
         let rows = term.screen_lines();
-        if let Some(search) = self.search.lock().unwrap().as_mut() {
+        if let Some(search) = self.search.lock().as_mut() {
             let (matches, focused) = search.visible(&term);
             let to_cell = |point: Point| {
                 point_to_viewport(offset, point)
@@ -1163,7 +1155,7 @@ impl Pane {
 
     /// The visible screen as plain text, one line per row, trailing blanks cut.
     pub fn text(&self) -> String {
-        let screen = self.screen(&self.term.lock().unwrap());
+        let screen = self.screen(&self.term.lock());
         let mut out = String::new();
         for row in screen.cells.chunks(screen.cols as usize) {
             let line: String = row.iter().map(|c| c.ch).collect();
@@ -1408,11 +1400,6 @@ fn unpack(c: u32) -> Rgb {
     }
 }
 
-/// Feeds program output to the terminal. A panic in the engine drops the
-/// rest of `bytes` and resets the parser instead of taking the daemon down:
-/// the caller's lock on `term` is still held, so it is not poisoned.
-/// alacritty_terminal 0.26 panics once a program pushes more than 4096
-/// keyboard modes (fixed upstream, unreleased).
 /// Scrolls by a page or to either end, taking the vi cursor along, as
 /// Alacritty does.
 fn vi_jump(term: &mut Term<Listener>, jump: Jump) {
@@ -1504,6 +1491,10 @@ fn cell_point(term: &Term<Listener>, col: u16, row: u16, right_half: bool) -> (P
     (point, side)
 }
 
+/// Feeds program output to the terminal. A panic in the engine drops the
+/// rest of `bytes` and resets the parser instead of ending the pane's reader.
+/// alacritty_terminal 0.26 panics once a program pushes more than 4096
+/// keyboard modes (fixed upstream, unreleased).
 fn advance(parser: &mut Processor, term: &mut Term<impl EventListener>, bytes: &[u8]) {
     contained(parser, |parser| parser.advance(&mut *term, bytes));
 }
@@ -1727,7 +1718,7 @@ mod tests {
         let mut parser = Processor::new();
         let mut ask = |bytes: &[u8]| {
             advance(&mut parser, &mut term, bytes);
-            let drained: Vec<Reply> = replies.lock().unwrap().drain(..).collect();
+            let drained: Vec<Reply> = replies.lock().drain(..).collect();
             drained
                 .into_iter()
                 .map(|r| reply_text(r, &term, &Palette::new(&Default::default())))
@@ -2503,7 +2494,7 @@ mod tests {
     #[tokio::test]
     async fn history_grows_but_never_shrinks() {
         let pane = haystack().await;
-        let history = |pane: &Pane| pane.term.lock().unwrap().grid().history_size();
+        let history = |pane: &Pane| pane.term.lock().grid().history_size();
         let before = history(&pane);
         assert!(before > 0);
         let lines = |n| proto::TermConfig {
@@ -2512,9 +2503,9 @@ mod tests {
         };
         pane.configure(&lines(0));
         assert_eq!(history(&pane), before);
-        assert_eq!(*pane.history.lock().unwrap(), DEFAULT_SCROLLBACK);
+        assert_eq!(*pane.history.lock(), DEFAULT_SCROLLBACK);
         pane.configure(&lines(50_000));
-        assert_eq!(*pane.history.lock().unwrap(), 50_000);
+        assert_eq!(*pane.history.lock(), 50_000);
         assert_eq!(history(&pane), before);
     }
 

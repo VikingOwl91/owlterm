@@ -15,11 +15,9 @@ missing things is in [docs/limits.md](docs/limits.md).
 
 ### Robustness
 
-- [ ] A panic while a lock is held poisons it, and every later `lock().unwrap()`
-  panics too. The daemon is then stuck with its shells alive.
 - [ ] vte keeps an OSC sequence that never ends in memory, without a limit.
 
-These come from reading the code and haven't been reproduced.
+This comes from reading the code and hasn't been reproduced.
 
 ### Small
 

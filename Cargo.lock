@@ -786,6 +786,7 @@ dependencies = [
  "libc",
  "memchr",
  "nix",
+ "parking_lot",
  "postcard",
  "quinn",
  "rand 0.9.5",

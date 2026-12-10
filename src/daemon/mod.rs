@@ -17,11 +17,12 @@ use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, SocketAddr};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use parking_lot::Mutex;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixListener;
 use tokio::sync::{broadcast, mpsc, watch};
@@ -196,6 +197,8 @@ impl Inner {
 }
 
 pub struct Server {
+    /// A panic does not poison this lock or any other of the daemon's: that
+    /// would end every other task too, with the shells still running.
     inner: Mutex<Inner>,
     /// Bumped on any change: pane output, layout, focus.
     changed: Arc<watch::Sender<u64>>,
@@ -256,7 +259,7 @@ impl Server {
     /// away, which detaches them in no order at all. Returns the highest
     /// place given too.
     fn hand_on(&self) -> (Vec<reload::Session>, u64) {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.inner.lock();
         let mut detaches = inner.detaches;
         let sessions = inner
             .sessions
@@ -285,7 +288,7 @@ impl Server {
         socket: &Path,
         quic: Option<SocketAddr>,
     ) -> Result<reload::Saved> {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.inner.lock();
         let mut panes = Vec::new();
         for (id, pane) in &inner.panes {
             let session = inner.owner.get(id).context("a pane without a session")?;
@@ -318,7 +321,7 @@ impl Server {
     /// No window shows any of them yet: each is detached, and taken, so
     /// that a new window starts a session of its own.
     fn resume(&self, saved: reload::Saved, masters: Vec<std::os::fd::OwnedFd>) -> Result<()> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock();
         inner.next_id = saved.next_pane;
         inner.next_session = saved.next_session;
         inner.detaches = saved.detaches;
@@ -349,7 +352,7 @@ impl Server {
 
     /// The session `window` shows.
     fn session_of(&self, window: WindowId) -> Option<SessionId> {
-        self.inner.lock().unwrap().resolve(Some(window)).ok()
+        self.inner.lock().resolve(Some(window)).ok()
     }
 
     fn bump_layout(&self) {
@@ -406,7 +409,7 @@ impl Server {
     /// The session a daemon starts with, so the terminal lives without a
     /// window too.
     fn start_session(&self) -> Result<()> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock();
         self.new_session(&mut inner, 80, 24)?;
         Ok(())
     }
@@ -415,7 +418,7 @@ impl Server {
     /// a daemon starts with), or starts one.
     fn attach_new(&self, cols: u16, rows: u16) -> Result<WindowId> {
         let (cols, rows) = window_size(cols, rows);
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock();
         let fresh = inner
             .sessions
             .iter()
@@ -433,7 +436,7 @@ impl Server {
 
     /// A window for a session that exists, detached or shown elsewhere.
     fn join(&self, session: SessionId, cols: u16, rows: u16) -> Result<WindowId> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock();
         if !inner.sessions.contains_key(&session) {
             bail!("no session {session}");
         }
@@ -470,7 +473,7 @@ impl Server {
     /// A window went away. Its session keeps running, detached once no
     /// window shows it; it may have ended already.
     fn close_window(&self, window: WindowId) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock();
         if let Some(shown) = inner.windows.remove(&window) {
             inner.detach_if_unseen(shown.session);
         }
@@ -495,7 +498,7 @@ impl Server {
         pgid: u32,
         pid: u32,
     ) -> Result<Option<(SessionId, bool)>> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock();
         // A pane gone since, or a program started from it elsewhere.
         let (Some(shell), Some(&from)) = (inner.panes.get(&pane).cloned(), inner.owner.get(&pane))
         else {
@@ -550,7 +553,7 @@ impl Server {
     /// Ends the session `owlterm attach` left, if it is still that one
     /// pane and no window shows it.
     fn end_left(&self, pane: PaneId) {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.inner.lock();
         let alone = inner.owner.get(&pane).is_some_and(|session| {
             inner.shown_by(*session) == 0
                 && inner
@@ -567,7 +570,7 @@ impl Server {
     /// A window's input: ctl commands now go to its session.
     fn touch(&self, conn: Option<WindowId>) {
         if let Some(window) = conn {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.inner.lock();
             if let Some(shown) = inner.windows.get(&window) {
                 inner.active = Some(shown.session);
             }
@@ -589,7 +592,7 @@ impl Server {
     /// The layout a window shows; without panes once its session ended.
     /// Whether `window` shows the session `pane` is in.
     fn shows(&self, window: WindowId, pane: PaneId) -> bool {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.inner.lock();
         let shown = inner.windows.get(&window).map(|w| w.session);
         shown.is_some() && shown == inner.owner.get(&pane).copied()
     }
@@ -597,7 +600,7 @@ impl Server {
     /// The session a connection watches: the one it names, else the one
     /// ctl commands go to.
     fn watched(&self, session: Option<SessionId>) -> Result<SessionId> {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.inner.lock();
         match session {
             Some(id) if inner.sessions.contains_key(&id) => Ok(id),
             Some(id) => bail!("no session {id}"),
@@ -606,7 +609,7 @@ impl Server {
     }
 
     fn layout(&self, view: View) -> Layout {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.inner.lock();
         let session = match view {
             View::Window(window) => inner.windows.get(&window).map(|w| w.session),
             View::Session(session) => Some(session),
@@ -629,7 +632,7 @@ impl Server {
 
     fn resize(&self, conn: Option<WindowId>, cols: u16, rows: u16) -> Result<()> {
         let (cols, rows) = window_size(cols, rows);
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock();
         if let Some(shown) = conn.and_then(|w| inner.windows.get_mut(&w)) {
             (shown.cols, shown.rows) = (cols, rows);
         }
@@ -643,7 +646,7 @@ impl Server {
     }
 
     fn split(&self, conn: Option<WindowId>, dir: proto::SplitDir) -> Result<()> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock();
         let session = inner.resolve(conn)?;
         let s = &inner.sessions[&session];
         let target = s.focused;
@@ -674,7 +677,7 @@ impl Server {
     /// Closes a pane; a session whose last pane closed ends, and with it
     /// its windows.
     fn remove_pane(&self, id: PaneId) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock();
         let Some(pane) = inner.panes.remove(&id) else {
             return;
         };
@@ -704,7 +707,7 @@ impl Server {
     }
 
     fn focus(&self, conn: Option<WindowId>, dir: proto::Direction) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock();
         let Ok(session) = inner.resolve(conn) else {
             return;
         };
@@ -720,7 +723,7 @@ impl Server {
     /// history length if it has one. Running panes get the colours and
     /// more history, never less; new panes get both.
     fn configure(&self, config: TermConfig) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock();
         if config.has_colors() {
             inner.config.foreground = config.foreground;
             inner.config.background = config.background;
@@ -738,7 +741,7 @@ impl Server {
 
     /// Panes and attached windows, for control requests.
     fn status(&self) -> Status {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.inner.lock();
         Status {
             panes: inner.panes.len() as u32,
             windows: inner.windows.len() as u32,
@@ -747,7 +750,7 @@ impl Server {
 
     /// Focuses a pane in its session.
     fn focus_pane(&self, id: PaneId) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock();
         let Some(session) = inner.owner.get(&id).copied() else {
             return;
         };
@@ -854,7 +857,7 @@ impl Server {
             };
             // One selection per session, so copying has a single source.
             let others = {
-                let inner = self.inner.lock().unwrap();
+                let inner = self.inner.lock();
                 match inner.owner.get(&pane.id) {
                     Some(session) => inner.session_panes(*session),
                     None => Vec::new(),
@@ -897,7 +900,7 @@ impl Server {
     /// The selected text in a session, from its focused pane or else
     /// another of its panes.
     fn selection_text(&self, conn: Option<WindowId>) -> Option<String> {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.inner.lock();
         let session = inner.resolve(conn).ok()?;
         inner
             .session_panes(session)
@@ -907,7 +910,7 @@ impl Server {
 
     /// A pane by id, or the focused one of the connection's session.
     fn pane(&self, conn: Option<WindowId>, id: Option<PaneId>) -> Result<Arc<Pane>> {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.inner.lock();
         let id = match id {
             Some(id) => id,
             None => inner.sessions[&inner.resolve(conn)?].focused,
@@ -920,7 +923,7 @@ impl Server {
     }
 
     fn list(&self) -> Vec<PaneInfo> {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.inner.lock();
         let mut out: Vec<_> = inner
             .panes
             .values()
@@ -941,7 +944,7 @@ impl Server {
     }
 
     fn sessions(&self) -> Vec<SessionInfo> {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.inner.lock();
         inner
             .sessions
             .iter()
@@ -1264,7 +1267,7 @@ pub async fn run(opts: DaemonOpts) -> Result<()> {
     }
 
     eprintln!("owlterm daemon: shutting down");
-    for pane in server.inner.lock().unwrap().panes.values() {
+    for pane in server.inner.lock().panes.values() {
         pane.hangup();
     }
     if let Some((ep, cert)) = quic {
@@ -1318,7 +1321,6 @@ async fn reload(
             let panes = server
                 .inner
                 .lock()
-                .unwrap()
                 .panes
                 .values()
                 .cloned()
@@ -1330,14 +1332,7 @@ async fn reload(
         }
         // From here on nothing is read from a PTY: it waits there for
         // the next image.
-        let panes: Vec<_> = server
-            .inner
-            .lock()
-            .unwrap()
-            .panes
-            .values()
-            .cloned()
-            .collect();
+        let panes: Vec<_> = server.inner.lock().panes.values().cloned().collect();
         // A program that reads nothing would hold a reload up for good.
         for pane in panes.iter().filter(|pane| !pane.flushed()) {
             eprintln!(
@@ -1437,11 +1432,7 @@ async fn handle(
         Some(ClientMsg::Hello { token }) => {
             if let Some(from) = from {
                 let (token, now) = (token.as_deref(), std::time::Instant::now());
-                let checked = srv
-                    .guesses
-                    .lock()
-                    .unwrap()
-                    .check(from, token, &srv.token, now);
+                let checked = srv.guesses.lock().check(from, token, &srv.token, now);
                 if let Err(why) = checked {
                     proto::write_msg(&mut wr, &ServerMsg::Error(why.into())).await?;
                     bail!("rejected a client from {from}: {why}");
@@ -1856,7 +1847,7 @@ mod tests {
     /// stay frozen for as long as the guards live.
     async fn reloaded(srv: &Server) -> (Arc<Server>, Vec<impl Sized + use<>>) {
         let sessions = srv.hand_on();
-        let panes: Vec<_> = srv.inner.lock().unwrap().panes.values().cloned().collect();
+        let panes: Vec<_> = srv.inner.lock().panes.values().cloned().collect();
         let mut still = Vec::new();
         for pane in &panes {
             still.push(pane.freeze().await);
@@ -1890,7 +1881,7 @@ mod tests {
         srv.close_window(c);
         let shown = [a, b].map(|window| panes(&srv, window));
         let trees = |srv: &Server| {
-            let inner = srv.inner.lock().unwrap();
+            let inner = srv.inner.lock();
             let seen = inner.sessions.iter();
             seen.map(|(id, s)| (*id, s.tree.clone(), s.focused))
                 .collect::<Vec<_>>()
@@ -1927,7 +1918,7 @@ mod tests {
     async fn a_reloaded_pane_is_the_same_shell() {
         let srv = server();
         srv.start_session().unwrap();
-        let pane = srv.inner.lock().unwrap().panes[&1].clone();
+        let pane = srv.inner.lock().panes[&1].clone();
         pane.write(b"before\n".to_vec());
         for _ in 0..300 {
             if pane.text().contains("before\nbefore") && pane.flushed() {
@@ -1936,7 +1927,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         let (after, _still) = reloaded(&srv).await;
-        let taken = after.inner.lock().unwrap().panes[&1].clone();
+        let taken = after.inner.lock().panes[&1].clone();
         assert_eq!(taken.pid(), pane.pid());
         assert_eq!(taken.text(), pane.text());
         taken.write(b"after\n".to_vec());
@@ -1976,7 +1967,7 @@ mod tests {
     }
 
     fn session(srv: &Server, window: WindowId) -> SessionId {
-        srv.inner.lock().unwrap().resolve(Some(window)).unwrap()
+        srv.inner.lock().resolve(Some(window)).unwrap()
     }
 
     fn info(srv: &Server, id: SessionId) -> SessionInfo {
@@ -2007,7 +1998,7 @@ mod tests {
         assert_eq!(srv.layout(View::Window(b)).focused, Some(3));
         assert_eq!(srv.layout(View::Window(a)).focused, Some(1));
         let ids = |w| -> Vec<_> {
-            let inner = srv.inner.lock().unwrap();
+            let inner = srv.inner.lock();
             let session = inner.resolve(Some(w)).unwrap();
             inner.session_panes(session).iter().map(|p| p.id).collect()
         };
@@ -2278,6 +2269,27 @@ mod tests {
         Bootstrap::read(&mut client).await.unwrap();
         assert!(matches!(next(&mut client).await, ServerMsg::Welcome));
         client
+    }
+
+    #[tokio::test]
+    async fn a_panic_in_one_task_does_not_lock_out_the_others() {
+        let srv = server();
+        let window = srv.attach_new(80, 24).unwrap();
+        let pane = srv.pane(Some(window), None).unwrap();
+        let (theirs, held) = (srv.clone(), pane.clone());
+        let panicked = tokio::spawn(async move {
+            let _inner = theirs.inner.lock();
+            held.while_locked(|| panic!("on purpose"));
+        });
+        assert!(panicked.await.is_err());
+        assert_eq!(srv.status().panes, 1);
+        assert_eq!(pane.size(), (80, 24));
+        // And a client is served.
+        let mut client = connected(&srv, None).await;
+        proto::write_msg(&mut client, &ClientMsg::List)
+            .await
+            .unwrap();
+        assert!(matches!(next(&mut client).await, ServerMsg::Panes(p) if p.len() == 1));
     }
 
     #[tokio::test]
