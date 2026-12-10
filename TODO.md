@@ -15,10 +15,6 @@ missing things is in [docs/limits.md](docs/limits.md).
 
 ### Next
 
-- [ ] **Holding Ctrl+Shift+W, E or O repeats the action.** With W that closes one
-  pane after the other. `on_key` in `ui/mod.rs` only tells releases apart from
-  presses, not repeats. The same branch ignores Alt and Super, so
-  Ctrl+Shift+Alt+E splits too.
 - [ ] **A QUIC client can stop the daemon.** Status, `ShutdownIfIdle` and reload are
   refused over QUIC, `ClientMsg::Shutdown` isn't. Refuse it as well, then update
   `docs/remote.md`.

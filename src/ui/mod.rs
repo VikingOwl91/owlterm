@@ -124,6 +124,54 @@ fn window_bg(config: &config::Config) -> u32 {
         .map_or(render::WINDOW_BG, |config::Rgb(v)| v)
 }
 
+/// What a key does in the window itself instead of going to the daemon.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Shortcut {
+    DismissBanner,
+    ReloadConfig,
+    Split(SplitDir),
+    Close,
+    Focus(Direction),
+    Copy,
+    Paste,
+}
+
+impl Shortcut {
+    /// Whether holding the key does it again and again. Not where one too
+    /// many costs a shell or leaves a pile of them.
+    fn repeats(self) -> bool {
+        !matches!(self, Shortcut::Split(_) | Shortcut::Close)
+    }
+}
+
+/// The window's shortcuts: Ctrl+Shift and nothing else held.
+fn shortcut(sym: Keysym, mods: Modifiers) -> Option<Shortcut> {
+    if !mods.ctrl || !mods.shift || mods.alt || mods.logo {
+        return None;
+    }
+    Some(match sym {
+        Keysym::Escape => Shortcut::DismissBanner,
+        Keysym::Return => Shortcut::Split(SplitDir::Horizontal),
+        Keysym::Left => Shortcut::Focus(Direction::Left),
+        Keysym::Down => Shortcut::Focus(Direction::Down),
+        Keysym::Up => Shortcut::Focus(Direction::Up),
+        Keysym::Right => Shortcut::Focus(Direction::Right),
+        _ => match sym.key_char()?.to_ascii_lowercase() {
+            'r' => Shortcut::ReloadConfig,
+            'e' => Shortcut::Split(SplitDir::Horizontal),
+            'o' => Shortcut::Split(SplitDir::Vertical),
+            'w' => Shortcut::Close,
+            'c' => Shortcut::Copy,
+            'v' => Shortcut::Paste,
+            'h' => Shortcut::Focus(Direction::Left),
+            'j' => Shortcut::Focus(Direction::Down),
+            'k' => Shortcut::Focus(Direction::Up),
+            'l' => Shortcut::Focus(Direction::Right),
+            _ => return None,
+        },
+    })
+}
+
 /// The session `owlterm attach` asked for, or the one detached last.
 async fn pick_session(conn: &mut Conn, wanted: Option<SessionId>) -> Result<SessionId> {
     let sessions = client::sessions(conn).await?;
@@ -710,37 +758,24 @@ impl App {
                 self.swallowed_keys.swap_remove(i);
                 return;
             }
-        } else if m.ctrl && m.shift {
-            if sym == Keysym::Escape && self.has_banner() {
-                self.swallow(event.raw_code);
-                return self.dismiss_banner();
+        } else if let Some(shortcut) = shortcut(sym, m)
+            && (shortcut != Shortcut::DismissBanner || self.has_banner())
+        {
+            if action == KeyAction::Repeat && !shortcut.repeats() {
+                return;
             }
-            let lower = sym.key_char().map(|c| c.to_ascii_lowercase());
-            if lower == Some('r') {
-                self.swallow(event.raw_code);
-                return self.check_config(true);
-            }
-            let action = match (sym, lower) {
-                (Keysym::Return, _) | (_, Some('e')) => {
-                    Some(ClientMsg::Split(SplitDir::Horizontal))
-                }
-                (_, Some('o')) => Some(ClientMsg::Split(SplitDir::Vertical)),
-                (_, Some('w')) => Some(ClientMsg::Close),
-                (_, Some('c')) => {
-                    self.sync_drag();
-                    Some(ClientMsg::Copy)
-                }
-                (_, Some('v')) => None,
-                (Keysym::Left, _) | (_, Some('h')) => Some(ClientMsg::Focus(Direction::Left)),
-                (Keysym::Down, _) | (_, Some('j')) => Some(ClientMsg::Focus(Direction::Down)),
-                (Keysym::Up, _) | (_, Some('k')) => Some(ClientMsg::Focus(Direction::Up)),
-                (Keysym::Right, _) | (_, Some('l')) => Some(ClientMsg::Focus(Direction::Right)),
-                _ => return self.send_key(&event, action),
-            };
             self.swallow(event.raw_code);
-            return match action {
-                Some(msg) => self.send(msg),
-                None => self.paste(),
+            return match shortcut {
+                Shortcut::DismissBanner => self.dismiss_banner(),
+                Shortcut::ReloadConfig => self.check_config(true),
+                Shortcut::Split(dir) => self.send(ClientMsg::Split(dir)),
+                Shortcut::Close => self.send(ClientMsg::Close),
+                Shortcut::Focus(dir) => self.send(ClientMsg::Focus(dir)),
+                Shortcut::Copy => {
+                    self.sync_drag();
+                    self.send(ClientMsg::Copy);
+                }
+                Shortcut::Paste => self.paste(),
             };
         }
         self.send_key(&event, action);
@@ -1291,6 +1326,56 @@ smithay_client_toolkit::delegate_dispatch2!(App);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const CTRL_SHIFT: Modifiers = Modifiers {
+        ctrl: true,
+        shift: true,
+        alt: false,
+        caps_lock: false,
+        logo: false,
+        num_lock: false,
+    };
+
+    #[test]
+    fn holding_a_key_splits_or_closes_once() {
+        let held = |sym| shortcut(sym, CTRL_SHIFT).unwrap().repeats();
+        for once in [Keysym::W, Keysym::E, Keysym::O, Keysym::Return] {
+            assert!(!held(once), "{once:?}");
+        }
+        for again in [Keysym::Left, Keysym::L, Keysym::V] {
+            assert!(held(again), "{again:?}");
+        }
+    }
+
+    #[test]
+    fn shortcuts_are_ctrl_and_shift_alone() {
+        let close = Some(Shortcut::Close);
+        assert_eq!(shortcut(Keysym::W, CTRL_SHIFT), close);
+        // Caps Lock turns the letter around, and Num Lock is always on.
+        let locks = Modifiers {
+            caps_lock: true,
+            num_lock: true,
+            ..CTRL_SHIFT
+        };
+        assert_eq!(shortcut(Keysym::w, locks), close);
+        for other in [
+            Modifiers {
+                alt: true,
+                ..CTRL_SHIFT
+            },
+            Modifiers {
+                logo: true,
+                ..CTRL_SHIFT
+            },
+            Modifiers {
+                shift: false,
+                ..CTRL_SHIFT
+            },
+        ] {
+            assert_eq!(shortcut(Keysym::W, other), None);
+        }
+        assert_eq!(shortcut(Keysym::X, CTRL_SHIFT), None);
+    }
 
     #[test]
     fn a_pane_runs_through_its_remote_program_or_the_daemons_host() {
