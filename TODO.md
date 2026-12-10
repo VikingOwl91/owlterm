@@ -25,8 +25,6 @@ missing things is in [docs/limits.md](docs/limits.md).
 
 ### Robustness
 
-- [ ] `owlterm` without a compositor fails, but leaves the daemon it started
-  running. Connect to Wayland first.
 - [ ] `quic-cert.der` is written before the QUIC address is bound, and the
   certificate and token are removed on exit even if this daemon runs without QUIC.
   Either can take them away from another daemon in the same directory.
@@ -40,7 +38,7 @@ missing things is in [docs/limits.md](docs/limits.md).
   reader task and its file descriptor.
 - [ ] `Pane::hangup` can signal a pid that was already reaped and reused.
 
-All but the first two come from reading the code and haven't been reproduced.
+All but the first come from reading the code and haven't been reproduced.
 
 ### Small
 

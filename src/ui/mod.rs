@@ -189,6 +189,10 @@ async fn pick_session(conn: &mut Conn, wanted: Option<SessionId>) -> Result<Sess
     }
 }
 
+fn compositor() -> Result<Connection> {
+    Connection::connect_to_env().context("connecting to the Wayland compositor")
+}
+
 pub fn run(paths: Paths, args: UiArgs) -> Result<()> {
     let command = if args.exec.is_empty() {
         args.trailing
@@ -205,6 +209,13 @@ pub fn run(paths: Paths, args: UiArgs) -> Result<()> {
     if standalone && args.attach.is_some() {
         anyhow::bail!("attach opens a session as it is, without a command or a directory");
     }
+    // Before a daemon is started, which would be left running without a
+    // window. An attach starts none, and typed in a pane it needs no
+    // compositor.
+    let wl = match args.attach {
+        None => Some(compositor()?),
+        Some(_) => None,
+    };
     // Older daemons still running panes beside the one this window uses.
     let mut notices = Vec::new();
     let paths = if !standalone {
@@ -284,7 +295,7 @@ pub fn run(paths: Paths, args: UiArgs) -> Result<()> {
         .name("owlterm-net".into())
         .spawn(move || rt.block_on(net::network(conn, target, ui_tx, net_rx)))?;
 
-    let wl = Connection::connect_to_env().context("connecting to the Wayland compositor")?;
+    let wl = wl.map_or_else(compositor, Ok)?;
     let (globals, queue) = registry_queue_init(&wl)?;
     let qh = queue.handle();
     let mut event_loop: EventLoop<App> = EventLoop::try_new()?;
