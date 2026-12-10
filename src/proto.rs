@@ -28,6 +28,11 @@ pub const MIN_PROTOCOL: u16 = 9;
 /// Optional features, one bit each; a connection uses those both sides set.
 pub const CAPABILITIES: u64 = 0;
 const MAX_FRAME: usize = 16 << 20;
+/// The largest window, in cells. A screen of this size fits a frame even
+/// with every cell a character of four bytes in colours of its own, and
+/// the daemon never keeps a grid larger than a window asked for in earnest.
+pub const MAX_COLS: u16 = 1000;
+pub const MAX_ROWS: u16 = 500;
 /// The longest title a pane keeps, in bytes. Every `Screen` carries the
 /// title, and a window sets it in one Wayland message of at most 4096
 /// bytes.
@@ -934,6 +939,28 @@ mod tests {
             ]
         );
         assert_eq!(msg, [17, 7, 1, 2, 1]);
+    }
+
+    #[test]
+    fn the_largest_screen_fits_a_frame() {
+        let mut cell = Cell {
+            ch: char::MAX,
+            fg: Color::Rgb(0xffffff),
+            bg: Color::Rgb(0xffffff),
+            flags: u16::MAX,
+        };
+        cell.set_underline(Underline::Dashed);
+        let (screen, _) = samples();
+        let screen = Screen {
+            cols: MAX_COLS,
+            rows: MAX_ROWS,
+            cells: vec![cell; usize::from(MAX_COLS) * usize::from(MAX_ROWS)],
+            wrapped: vec![true; usize::from(MAX_ROWS)],
+            title: "t".repeat(MAX_TITLE),
+            ..screen
+        };
+        let frame = postcard::to_stdvec(&ServerMsg::Screen(screen)).unwrap();
+        assert!(frame.len() <= MAX_FRAME, "{} bytes", frame.len());
     }
 
     #[tokio::test]

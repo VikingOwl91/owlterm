@@ -263,6 +263,8 @@ Programs asking for the colours (OSC 4, 10, 11) get the configured ones.
   9) keeps showing every window the same panes until it restarts; windows
   say so.
 - Full-screen snapshots per pane on change (coalesced, latest wins), no diffs.
+- A window is at most 1000 by 500 cells; a larger one leaves the rest
+  empty.
 - Scroll position, selection, vi mode and search are per pane and shared
   by all windows on its session.
 - Programs asking for the colours get those of the last window to attach

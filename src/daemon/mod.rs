@@ -50,6 +50,15 @@ struct Grab {
     local: bool,
 }
 
+/// A window's size as the daemon takes it. A client can ask for any:
+/// too small leaves no room for a cell, too large a grid of gigabytes.
+fn window_size(cols: u16, rows: u16) -> (u16, u16) {
+    (
+        cols.clamp(2, proto::MAX_COLS),
+        rows.clamp(2, proto::MAX_ROWS),
+    )
+}
+
 pub struct DaemonOpts {
     pub paths: Paths,
     pub quic: Option<SocketAddr>,
@@ -269,7 +278,7 @@ impl Server {
     /// A new window: it takes a session no window has shown yet (the one
     /// a daemon starts with), or starts one.
     fn attach_new(&self, cols: u16, rows: u16) -> Result<WindowId> {
-        let (cols, rows) = (cols.max(2), rows.max(2));
+        let (cols, rows) = window_size(cols, rows);
         let mut inner = self.inner.lock().unwrap();
         let fresh = inner
             .sessions
@@ -292,7 +301,8 @@ impl Server {
         if !inner.sessions.contains_key(&session) {
             bail!("no session {session}");
         }
-        let window = self.show(&mut inner, session, cols.max(2), rows.max(2));
+        let (cols, rows) = window_size(cols, rows);
+        let window = self.show(&mut inner, session, cols, rows);
         drop(inner);
         self.bump_layout();
         Ok(window)
@@ -461,7 +471,7 @@ impl Server {
     }
 
     fn resize(&self, conn: Option<WindowId>, cols: u16, rows: u16) -> Result<()> {
-        let (cols, rows) = (cols.max(2), rows.max(2));
+        let (cols, rows) = window_size(cols, rows);
         let mut inner = self.inner.lock().unwrap();
         if let Some(shown) = conn.and_then(|w| inner.windows.get_mut(&w)) {
             (shown.cols, shown.rows) = (cols, rows);
@@ -1482,6 +1492,20 @@ mod tests {
         pane.select(SelectionType::Semantic, 1, 0, false);
         assert_eq!(srv.selection_text(Some(a)).as_deref(), Some("secret"));
         assert_eq!(srv.selection_text(Some(b)), None, "another window's copy");
+    }
+
+    #[tokio::test]
+    async fn window_sizes_are_kept_in_bounds() {
+        let srv = server();
+        let size = |w| (srv.layout(w).cols, srv.layout(w).rows);
+        let a = srv.attach_new(u16::MAX, u16::MAX).unwrap();
+        assert_eq!(size(a), (proto::MAX_COLS, proto::MAX_ROWS));
+        srv.resize(Some(a), 0, 0).unwrap();
+        assert_eq!(size(a), (2, 2));
+        srv.resize(Some(a), u16::MAX, 30).unwrap();
+        assert_eq!(size(a), (proto::MAX_COLS, 30));
+        let joined = srv.join(session(&srv, a), 40, u16::MAX).unwrap();
+        assert_eq!(size(joined), (40, proto::MAX_ROWS));
     }
 
     /// A connection's writer on one end of a pipe: where to queue what it
