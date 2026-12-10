@@ -104,7 +104,8 @@ the one marked `*` in `ctl sessions`.
 
 **Key names** for `ctl key`: `enter`, `backspace`, `tab`, `esc`, `up`, `down`,
 `left`, `right`, `home`, `end`, `pageup`, `pagedown`, `insert`, `delete` and
-`f1` to `f12`. Use `ctl send` for letters.
+`f1` to `f35`. From `f13` on they only reach programs that use the kitty keyboard
+protocol. Use `ctl send` for letters.
 
 **`ctl watch`** stops after one screen update, or gives up after 5 seconds,
 unless told otherwise. It doesn't count as a window: the session keeps its size

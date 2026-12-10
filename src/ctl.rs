@@ -293,9 +293,24 @@ fn parse_key(name: &str) -> Result<NamedKey> {
         "insert" => NamedKey::Insert,
         "delete" => NamedKey::Delete,
         f if f.starts_with('f') => match f[1..].parse::<u8>() {
-            Ok(n @ 1..=12) => NamedKey::F(n),
+            Ok(n @ 1..=35) => NamedKey::F(n),
             _ => bail!("unknown key {name}"),
         },
         _ => bail!("unknown key {name}"),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_function_key_has_a_name() {
+        for n in 1..=35 {
+            assert_eq!(parse_key(&format!("F{n}")).unwrap(), NamedKey::F(n));
+        }
+        for name in ["f", "f0", "f36", "f300", "foo"] {
+            assert!(parse_key(name).is_err(), "{name}");
+        }
+    }
 }

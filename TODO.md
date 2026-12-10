@@ -15,7 +15,6 @@ missing things is in [docs/limits.md](docs/limits.md).
 
 ### Small
 
-- [ ] `ctl key` knows F1 to F12, the protocol F1 to F35.
 - [ ] A config watch that fails later doesn't fall back to checking once a second,
   only to Ctrl+Shift+R.
 - [ ] A `daemon reload` in the middle of a synchronized update or an escape sequence
