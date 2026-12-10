@@ -1626,6 +1626,9 @@ async fn handle(
                         reply(ServerMsg::Clipboard(text))?;
                     }
                 }
+                ClientMsg::Shutdown if need_token => {
+                    bail!("a daemon is stopped on its own machine, not over QUIC")
+                }
                 ClientMsg::Shutdown => {
                     let _ = srv.shutdown.send(true);
                     reply(ServerMsg::Pong)?;
@@ -2238,6 +2241,44 @@ mod tests {
         let read = proto::read_msg(rd);
         let msg = tokio::time::timeout(Duration::from_secs(5), read).await;
         msg.expect("a frame in time").unwrap().expect("a frame")
+    }
+
+    /// What a client gets that asks the daemon to stop, over QUIC or the
+    /// local socket, and whether the daemon does.
+    async fn asked_to_stop(quic: bool) -> (ServerMsg, bool) {
+        let srv = server();
+        // As the daemon does: without a receiver nothing is sent.
+        let stopping = srv.shutdown.subscribe();
+        let (mut client, theirs) = tokio::io::duplex(1 << 16);
+        let (rd, wr) = tokio::io::split(theirs);
+        tokio::spawn(handle(srv.clone(), Box::new(rd), Box::new(wr), quic));
+        Bootstrap::OURS.write(&mut client).await.unwrap();
+        client.write_u8(Request::Session as u8).await.unwrap();
+        let hello = ClientMsg::Hello {
+            token: Some(srv.token.clone()),
+        };
+        proto::write_msg(&mut client, &hello).await.unwrap();
+        Bootstrap::read(&mut client).await.unwrap();
+        assert!(matches!(next(&mut client).await, ServerMsg::Welcome));
+        let stop = ClientMsg::Shutdown;
+        proto::write_msg(&mut client, &stop).await.unwrap();
+        let answer = next(&mut client).await;
+        // The connection goes on either way.
+        proto::write_msg(&mut client, &ClientMsg::Ping)
+            .await
+            .unwrap();
+        assert!(matches!(next(&mut client).await, ServerMsg::Pong));
+        (answer, *stopping.borrow())
+    }
+
+    #[tokio::test]
+    async fn only_local_clients_stop_the_daemon() {
+        let (answer, stops) = asked_to_stop(false).await;
+        assert!(matches!(answer, ServerMsg::Pong), "{answer:?}");
+        assert!(stops);
+        let (answer, stops) = asked_to_stop(true).await;
+        assert!(matches!(answer, ServerMsg::Error(_)), "{answer:?}");
+        assert!(!stops);
     }
 
     #[tokio::test]

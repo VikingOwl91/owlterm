@@ -13,12 +13,6 @@ missing things is in [docs/limits.md](docs/limits.md).
 
 ## Fixes
 
-### Next
-
-- [ ] **A QUIC client can stop the daemon.** Status, `ShutdownIfIdle` and reload are
-  refused over QUIC, `ClientMsg::Shutdown` isn't. Refuse it as well, then update
-  `docs/remote.md`.
-
 ### Security
 
 - [ ] `--help` prints the value of `OWLTERM_TOKEN` (reproduced). clap's

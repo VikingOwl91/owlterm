@@ -3,9 +3,9 @@
 A window on your machine can show sessions of a daemon on another one. The
 connection uses QUIC.
 
-> **A QUIC client has a shell on the daemon's machine, and can stop the daemon.**
-> Whoever has the token can do both. By default the daemon only listens on
-> `127.0.0.1:7271`; open it up further only on purpose.
+> **A QUIC client has a shell on the daemon's machine.** That goes for whoever has
+> the token. By default the daemon only listens on `127.0.0.1:7271`; open it up
+> further only on purpose.
 
 ## Connecting
 
@@ -53,6 +53,8 @@ address, unless you turned that off.
   `daemon reload` you have to copy it again.
 - Every connection must also present the token, a random value. It survives a
   reload but not a restart.
-- `daemon status` and `daemon reload` only work on the daemon's own machine.
+- The daemon refuses to be stopped, reloaded or asked for its status over QUIC.
+  That guards against mistakes, not against someone with the token: their shell runs
+  on the daemon's machine, where `owlterm daemon stop` works.
 
 If the address is already taken, the daemon logs it and runs without QUIC.
