@@ -94,3 +94,7 @@ opacity = 0.9
 | [Programs and shells](docs/programs.md) | what programs in a pane see, fish setup |
 | [Known limits](docs/limits.md) | what is missing or behaves oddly |
 | [Development](docs/development.md) | building, how the parts fit, debugging |
+
+## License
+
+GNU General Public License v3.0 or later. See [LICENSE](LICENSE).

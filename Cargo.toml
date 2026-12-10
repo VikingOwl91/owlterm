@@ -3,6 +3,7 @@ name = "owlterm"
 version = "0.1.0"
 edition = "2024"
 description = "PoC: daemon-backed tiling terminal with a thin Wayland UI"
+license = "GPL-3.0-or-later"
 
 [features]
 default = ["wayland"]
