@@ -999,6 +999,8 @@ pub async fn run(opts: DaemonOpts) -> Result<()> {
         }
     });
 
+    // What kill, systemd and the end of a login session send.
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     loop {
         tokio::select! {
             accepted = unix.accept() => {
@@ -1012,6 +1014,7 @@ pub async fn run(opts: DaemonOpts) -> Result<()> {
                 });
             }
             _ = tokio::signal::ctrl_c() => break,
+            _ = terminate.recv() => break,
             _ = shutdown_rx.wait_for(|stop| *stop) => break,
         }
     }
