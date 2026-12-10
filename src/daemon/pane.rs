@@ -1739,19 +1739,24 @@ mod tests {
 
     #[tokio::test]
     async fn a_synchronized_update_shows_once_it_is_complete() {
+        let started = Instant::now();
         let pane = pane_running(
             "printf '\\033[?2026hone'; sleep 0.05; printf ' two\\033[?2026l'; sleep 30",
         );
-        for _ in 0..200 {
+        loop {
             let text = pane.text();
-            if text.contains("one") {
-                assert!(text.contains("one two"), "half an update: {text:?}");
-                pane.hangup();
-                return;
+            if text.contains("one two") {
+                break;
             }
+            // On a busy machine the sleep may take longer than vte waits:
+            // half an update is wrong only before that.
+            let elapsed = started.elapsed();
+            let early = elapsed < std::time::Duration::from_millis(150);
+            assert!(!early || !text.contains("one"), "shown after {elapsed:?}");
+            assert!(elapsed.as_secs() < 5, "never shown: {text:?}");
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
-        panic!("the update never showed");
+        pane.hangup();
     }
 
     #[tokio::test]
@@ -2239,11 +2244,14 @@ mod tests {
         // sleep and is not named.
         let script = "echo a; sleep 30 | cat; :";
         let pane = spawn_argv(&["/bin/sh", "-c", script].map(String::from));
-        for _ in 0..300 {
+        for _ in 0..100 {
             if job(&pane).len() == 2 {
                 break;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            // A pane looks when there is output, and sleep may start long
+            // after the a: the terminal echoes this.
+            pane.write(b"\n".to_vec());
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
         assert_eq!(job(&pane), [format!("sh -c {script}"), "sleep 30".into()]);
         pane.hangup();
@@ -2309,29 +2317,26 @@ mod tests {
 
     #[tokio::test]
     async fn a_screen_in_another_form_comes_back_blank() {
-        let before = spawn_argv(&["/bin/cat".to_string()]);
-        before.write(b"secret\n".to_vec());
-        shows(&before, "secret").await;
-        let _still = before.freeze().await;
-        let master = || before.master.get_ref().try_clone().unwrap().into();
-        let adopt = |saved: Saved| {
+        let other_form = |saved: &mut Saved| saved.format += 1;
+        let damaged = |saved: &mut Saved| saved.term.truncate(saved.term.len() / 2);
+        // A cat for each: the pane that took it over ends it when dropped.
+        for spoil in [other_form as fn(&mut Saved), damaged] {
+            let before = spawn_argv(&["/bin/cat".to_string()]);
+            before.write(b"secret\n".to_vec());
+            shows(&before, "secret").await;
+            let _still = before.freeze().await;
+            let mut saved = before.save().unwrap();
+            spoil(&mut saved);
+            let master = before.master.get_ref().try_clone().unwrap();
             let (exited, _) = mpsc::unbounded_channel();
             let clipboard = broadcast::channel(1).0;
             let changed = Arc::new(watch::channel(0).0);
-            Pane::adopt(saved, master(), &clipboard, changed, exited).unwrap()
-        };
-        let mut other_form = before.save().unwrap();
-        other_form.format += 1;
-        let mut damaged = before.save().unwrap();
-        damaged.term.truncate(damaged.term.len() / 2);
-        for saved in [other_form, damaged] {
-            let after = adopt(saved);
+            let after = Pane::adopt(saved, master.into(), &clipboard, changed, exited).unwrap();
             assert_eq!(after.text().trim(), "");
             assert_eq!(after.size(), before.size());
             after.write(b"still here\n".to_vec());
             shows(&after, "still here").await;
         }
-        before.hangup();
     }
 
     #[tokio::test]

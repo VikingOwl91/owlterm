@@ -61,9 +61,6 @@ All but the first two come from reading the code and haven't been reproduced.
 ## Project
 
 - [ ] CI: build with and without the window, tests, clippy, fmt, `cargo audit`.
-- [ ] Tests that fail now and then under load:
-  `a_screen_in_another_form_comes_back_blank`,
-  `the_foreground_job_is_named_leader_first` and `the_state_is_sealed_and_read_once`.
 - [ ] End-to-end tests in the repository. The scripts so far are kept outside it.
 
 ## Features

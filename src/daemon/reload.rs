@@ -443,7 +443,11 @@ mod tests {
             .into_iter()
             .map(std::os::fd::IntoRawFd::into_raw_fd)
             .collect();
-        let memfd = std::os::fd::IntoRawFd::into_raw_fd(memfd);
+        // A number no other test's files get: it is taken again below when
+        // it is closed, and take() closes what it finds.
+        // SAFETY: fcntl on our own fd; returns a new fd or -1.
+        let memfd = unsafe { libc::fcntl(memfd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 900) };
+        assert!(memfd >= 900);
         for fd in numbers.iter().chain([&memfd]) {
             close_on_exec(*fd, false).unwrap();
         }
