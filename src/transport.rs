@@ -57,6 +57,15 @@ impl Paths {
         }
     }
 
+    /// The same paths from the root, good in any working directory.
+    pub fn absolute(self) -> std::io::Result<Self> {
+        Ok(Self {
+            socket: std::path::absolute(self.socket)?,
+            cert: std::path::absolute(self.cert)?,
+            token: std::path::absolute(self.token)?,
+        })
+    }
+
     /// The lock a daemon holds from before it binds the socket until it
     /// exits.
     pub fn lock(&self) -> PathBuf {

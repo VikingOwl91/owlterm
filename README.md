@@ -81,6 +81,12 @@ daemon runs. Typing `exit` in a session's last pane ends the session and
 closes its windows, no others. Two windows on one session (`attach` to one
 that is shown) show the same panes; the last to resize sets the size.
 
+A window's shell starts in the home directory, wherever the window or the
+daemon was started: the daemon serves every window and keeps no directory
+of its own (`owlterm daemon --cwd DIR` sets another for all its panes).
+`-e` and `--cwd` windows, below, start where they were opened or in the
+directory named.
+
 `owlterm attach` typed at the prompt of an owlterm window opens no new
 window: that window switches to the session, and the command returns. The
 session it was typed in is ended if it was a lone shell running nothing

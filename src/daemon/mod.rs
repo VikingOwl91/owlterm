@@ -12,6 +12,7 @@ mod xtversion;
 
 use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -66,7 +67,7 @@ pub struct DaemonOpts {
     /// Runs in the first pane instead of the shell, if not empty.
     pub command: Vec<String>,
     /// Where panes start.
-    pub cwd: Option<std::path::PathBuf>,
+    pub cwd: Option<PathBuf>,
     /// Exit when the last pane closes or the last window detaches.
     pub standalone: bool,
 }
@@ -194,7 +195,8 @@ pub struct Server {
     /// OSC 52 copies from any pane, for attached windows.
     clipboard: broadcast::Sender<String>,
     shell: String,
-    cwd: Option<std::path::PathBuf>,
+    /// Where panes start.
+    cwd: PathBuf,
     standalone: bool,
     token: String,
     /// Tells this daemon's panes from another's: panes get it as
@@ -235,7 +237,7 @@ impl Server {
             .unwrap_or_else(|| vec![self.shell.clone()]);
         let opts = SpawnOpts {
             argv: &argv,
-            cwd: self.cwd.as_deref(),
+            cwd: Some(&self.cwd),
             cols,
             rows,
             clipboard: &self.clipboard,
@@ -804,6 +806,32 @@ impl Server {
     }
 }
 
+/// Where panes start: the directory asked for, else the one a window's own
+/// daemon was started in, as its command may name files there, else the
+/// home directory. A shared daemon serves windows opened from anywhere,
+/// long after the one that happened to start it: where that was is no
+/// place for their shells.
+fn pane_dir(
+    asked: Option<PathBuf>,
+    standalone: bool,
+    launched_in: Option<&Path>,
+    home: Option<PathBuf>,
+) -> PathBuf {
+    asked
+        .or_else(|| launched_in.filter(|_| standalone).map(Path::to_path_buf))
+        .or(home.filter(|home| home.is_dir()))
+        .unwrap_or_else(|| "/".into())
+}
+
+/// `program` as named from `dir`: a path there, a bare name left for PATH.
+fn named_from(program: &str, dir: &Path) -> String {
+    let path = dir.join(program);
+    match path.to_str() {
+        Some(path) if program.contains('/') => path.to_owned(),
+        _ => program.to_owned(),
+    }
+}
+
 /// How long a daemon waits for the holder of the lock to listen or to go.
 const CLAIM_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -850,8 +878,25 @@ async fn claim(paths: &Paths, patience: Duration) -> Result<std::fs::File> {
 pub async fn run(opts: DaemonOpts) -> Result<()> {
     // Claim the readiness fd first so no shell inherits it.
     let ready = crate::ready::take_from_env();
-    let paths = opts.paths;
+    // Everything named from the directory this was started in, made good
+    // for any, before that directory is left.
+    let launched_in = std::env::current_dir().ok();
+    let paths = opts.paths.absolute()?;
     let opts_standalone = opts.standalone;
+    let asked = opts.cwd.map(std::path::absolute).transpose()?;
+    // `./script` and a shell named that way are looked up where panes
+    // started before: in the directory asked for, else in this one.
+    let (mut command, mut shell) = (opts.command, opts.shell);
+    if let Some(from) = asked.as_deref().or(launched_in.as_deref()) {
+        for program in command.first_mut().into_iter().chain([&mut shell]) {
+            *program = named_from(program, from);
+        }
+    }
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let cwd = pane_dir(asked, opts.standalone, launched_in.as_deref(), home);
+    // Holding on to the directory would keep it busy for as long as the
+    // daemon runs, and it may be gone long before.
+    std::env::set_current_dir("/")?;
     paths.ensure_dir()?;
     let _lock = claim(&paths, CLAIM_TIMEOUT).await?;
     // A daemon from before the lock holds none.
@@ -897,13 +942,13 @@ pub async fn run(opts: DaemonOpts) -> Result<()> {
     let (exited_tx, mut exited_rx) = mpsc::unbounded_channel();
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
     let server = Arc::new(Server {
-        inner: Mutex::new(Inner::new(opts.command)),
+        inner: Mutex::new(Inner::new(command)),
         changed: Arc::new(watch::channel(0).0),
         clipboard: broadcast::channel(8).0,
         exited: exited_tx,
         shutdown: shutdown_tx,
-        shell: opts.shell,
-        cwd: opts.cwd,
+        shell,
+        cwd,
         standalone: opts.standalone,
         token,
         instance: random_hex(),
@@ -1355,7 +1400,7 @@ mod tests {
             shutdown: watch::channel(false).0,
             clipboard: broadcast::channel(8).0,
             shell: "/bin/cat".into(),
-            cwd: None,
+            cwd: "/".into(),
             standalone: false,
             token: String::new(),
             instance: "test".into(),
@@ -1546,6 +1591,33 @@ mod tests {
         pane.select(SelectionType::Semantic, 1, 0, false);
         assert_eq!(srv.selection_text(Some(a)).as_deref(), Some("secret"));
         assert_eq!(srv.selection_text(Some(b)), None, "another window's copy");
+    }
+
+    #[test]
+    fn panes_start_where_asked_or_at_home() {
+        let (here, home) = (Path::new("/usr"), Some(PathBuf::from("/tmp")));
+        let dir = |asked: Option<&str>, standalone| {
+            pane_dir(
+                asked.map(PathBuf::from),
+                standalone,
+                Some(here),
+                home.clone(),
+            )
+        };
+        assert_eq!(dir(Some("/var"), false), Path::new("/var"));
+        assert_eq!(dir(Some("/var"), true), Path::new("/var"));
+        // A window's own daemon stays where the window was opened.
+        assert_eq!(dir(None, true), here);
+        // A shared one does not.
+        assert_eq!(dir(None, false), Path::new("/tmp"));
+        // What the command line named from there is still found.
+        assert_eq!(named_from("./run", here), "/usr/./run");
+        assert_eq!(named_from("bin/sh", here), "/usr/bin/sh");
+        assert_eq!(named_from("/bin/sh", here), "/bin/sh");
+        assert_eq!(named_from("fish", here), "fish");
+        let gone = Some(PathBuf::from("/nonexistent/home"));
+        assert_eq!(pane_dir(None, false, Some(here), gone), Path::new("/"));
+        assert_eq!(pane_dir(None, true, None, None), Path::new("/"));
     }
 
     #[tokio::test]
