@@ -3,7 +3,7 @@
 
 use std::fs::File;
 use std::io::{Read, Write};
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::MetadataExt;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -28,7 +28,7 @@ use tokio::sync::{broadcast, mpsc, watch};
 
 use super::bindings::{self, Action, Jump};
 use super::search::Search;
-use super::{keys, xtversion};
+use super::{keys, state, xtversion};
 use crate::palette::{Palette, dim};
 use crate::proto::{self, PaneId, Screen, Underline};
 
@@ -141,6 +141,82 @@ pub struct Pane {
     history: Mutex<usize>,
     /// The programs of the foreground job as last looked up.
     foreground: Mutex<Vec<proto::Program>>,
+    /// Input and answers queued and not written yet.
+    queued: Arc<AtomicUsize>,
+    /// Read by the tasks that read and write the PTY, around each read
+    /// and write; written to keep both still.
+    quiet: Arc<tokio::sync::RwLock<()>>,
+}
+
+/// What a pane is built from, whether its shell was started or taken
+/// over.
+struct Parts {
+    id: PaneId,
+    master: OwnedFd,
+    pid: u32,
+    tty: u64,
+    title: String,
+    palette: Palette,
+    history: usize,
+    clipboard: broadcast::Sender<Copy>,
+    exit: Exit,
+}
+
+/// How a pane learns that its shell is gone.
+enum Exit {
+    /// Started here.
+    Child(Box<tokio::process::Child>),
+    /// Started by the image this one replaced: still a child, known by
+    /// its pid only.
+    Adopted,
+}
+
+impl Exit {
+    /// Returns once the shell `pid` is gone, and reaps it.
+    async fn wait(self, pid: u32) {
+        match self {
+            Exit::Child(mut child) => {
+                let _ = child.wait().await;
+            }
+            Exit::Adopted => {
+                // Readable once the process ends. Without one (gone and
+                // reaped, or a kernel before 5.3) there is nothing to
+                // wait for.
+                // SAFETY: pidfd_open returns a new fd or -1.
+                let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, libc::PIDFD_NONBLOCK) };
+                if fd >= 0 {
+                    // SAFETY: a fresh fd nothing else owns.
+                    let fd = unsafe { OwnedFd::from_raw_fd(fd as i32) };
+                    // SAFETY: the fd is owned by the AsyncFd until drop.
+                    if let Ok(fd) = unsafe { AsyncFd::register(fd) } {
+                        let _ = fd.readable().await;
+                    }
+                }
+                // SAFETY: waitpid on a child of this process.
+                unsafe { libc::waitpid(pid as i32, std::ptr::null_mut(), libc::WNOHANG) };
+            }
+        }
+    }
+}
+
+/// A pane as a daemon that replaces itself hands it on. The shell and
+/// its PTY stay; this is what the next image needs to take them over.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct Saved {
+    pub id: PaneId,
+    pub pid: u32,
+    /// The PTY master, by its number in this process.
+    pub fd: i32,
+    tty: u64,
+    cols: u16,
+    rows: u16,
+    title: String,
+    history: usize,
+    palette: (u32, u32, [u32; 16]),
+    /// The terminal as `state::save` wrote it, in the form `format`. An
+    /// image that reads another form starts the pane with a blank screen.
+    format: u32,
+    term: Vec<u8>,
 }
 
 /// How long a requested size must hold before the grid is reflowed and the
@@ -228,32 +304,71 @@ impl Pane {
                 Ok(())
             });
         }
-        let mut child = cmd
+        let child = cmd
             .spawn()
             .with_context(|| format!("spawning {}", opts.argv[0]))?;
         let pid = child.id().unwrap_or(0);
 
+        let config = term_options(opts.config);
+        let size = Size {
+            cols: opts.cols,
+            rows: opts.rows,
+        };
+        let parts = Parts {
+            id,
+            master: pty.master,
+            pid,
+            tty,
+            title: String::new(),
+            palette: Palette::new(opts.config),
+            history: config.scrolling_history,
+            clipboard: opts.clipboard.clone(),
+            exit: Exit::Child(Box::new(child)),
+        };
+        Pane::start(
+            parts,
+            |listener| Term::new(config, &size, listener),
+            changed,
+            exited,
+        )
+    }
+
+    /// A pane around a shell that runs: its terminal from `term`, its
+    /// tasks started.
+    fn start(
+        parts: Parts,
+        term: impl FnOnce(Listener) -> Term<Listener>,
+        changed: Arc<watch::Sender<u64>>,
+        exited: mpsc::UnboundedSender<PaneId>,
+    ) -> Result<Arc<Pane>> {
+        let Parts {
+            id,
+            master,
+            pid,
+            tty,
+            title,
+            palette,
+            history,
+            clipboard,
+            exit,
+        } = parts;
         let (input_tx, mut input_rx) = mpsc::unbounded_channel::<Input>();
         let replies_queued = Arc::new(AtomicUsize::new(0));
-        let title = Arc::new(Mutex::new(String::new()));
+        let title = Arc::new(Mutex::new(title));
+        let queued = Arc::new(AtomicUsize::new(0));
+        let quiet = Arc::new(tokio::sync::RwLock::new(()));
         let replies = Arc::new(Mutex::new(Vec::new()));
         let listener = Listener {
             pane: id,
             replies: replies.clone(),
             title: title.clone(),
-            clipboard: opts.clipboard.clone(),
+            clipboard,
         };
-        let term = Term::new(
-            term_options(opts.config),
-            &Size {
-                cols: opts.cols,
-                rows: opts.rows,
-            },
-            listener,
-        );
+        let term = term(listener);
+        let size = (term.columns() as u16, term.screen_lines() as u16);
         // SAFETY: the File is moved into the AsyncFd and owned by it until drop.
         let master = Arc::new(
-            unsafe { AsyncFd::register(File::from(pty.master)) }.map_err(|e| e.into_parts().1)?,
+            unsafe { AsyncFd::register(File::from(master)) }.map_err(|e| e.into_parts().1)?,
         );
 
         let pane = Arc::new(Pane {
@@ -266,11 +381,13 @@ impl Pane {
             master: master.clone(),
             pid,
             tty,
-            resize_req: watch::channel((opts.cols, opts.rows)).0,
+            resize_req: watch::channel(size).0,
             search: Mutex::new(None),
-            palette: Mutex::new(Palette::new(opts.config)),
-            history: Mutex::new(term_options(opts.config).scrolling_history),
+            palette: Mutex::new(palette),
+            history: Mutex::new(history),
             foreground: Mutex::default(),
+            queued: queued.clone(),
+            quiet: quiet.clone(),
         });
 
         let resizer = Arc::downgrade(&pane);
@@ -299,6 +416,8 @@ impl Pane {
         // starts or ends prints, or the shell does on its behalf. One cue
         // waits while a look runs; the reader's end closes the channel.
         let (cue_tx, mut cue_rx) = mpsc::channel::<()>(1);
+        // A shell taken over may print nothing for a while.
+        let _ = cue_tx.try_send(());
         let prober = Arc::downgrade(&pane);
         let probe_changed = changed.clone();
         tokio::spawn(async move {
@@ -332,6 +451,7 @@ impl Pane {
         // PTY -> terminal state.
         let reader = Arc::downgrade(&pane);
         let rd_fd = master.clone();
+        let rd_quiet = quiet.clone();
         tokio::spawn(async move {
             let mut parser: Processor = Processor::new();
             let mut xtversion = xtversion::Scanner::default();
@@ -340,6 +460,9 @@ impl Pane {
                 let Ok(mut guard) = rd_fd.readable().await else {
                     break;
                 };
+                // Not while the pane is saved: what is not read waits in
+                // the kernel for whoever reads next.
+                let _reading = rd_quiet.read().await;
                 match guard.try_io(|f| f.get_ref().read(&mut buf)) {
                     Ok(Ok(0)) | Ok(Err(_)) => break, // EOF or EIO once the shell is gone
                     Ok(Ok(n)) => {
@@ -380,6 +503,7 @@ impl Pane {
                     let Ok(mut guard) = wr_fd.writable().await else {
                         return;
                     };
+                    let _writing = quiet.read().await;
                     // Read before the write: a write that would block
                     // empties the guard.
                     let hung_up = guard.ready().is_write_closed();
@@ -396,19 +520,122 @@ impl Pane {
                 if let Input::Reply(data) = &input {
                     replies_queued.fetch_sub(data.len(), Ordering::Relaxed);
                 }
+                queued.fetch_sub(1, Ordering::Relaxed);
             }
         });
 
         tokio::spawn(async move {
-            let _ = child.wait().await;
+            exit.wait(pid).await;
             let _ = exited.send(id);
         });
 
         Ok(pane)
     }
 
+    /// Takes over a shell the image before this one started, with its
+    /// PTY `master` and the screen it had. A screen saved in a form this
+    /// image does not read comes back blank; the shell goes on.
+    pub fn adopt(
+        saved: Saved,
+        master: OwnedFd,
+        clipboard: &broadcast::Sender<Copy>,
+        changed: Arc<watch::Sender<u64>>,
+        exited: mpsc::UnboundedSender<PaneId>,
+    ) -> Result<Arc<Pane>> {
+        let (fg, bg, ansi) = saved.palette;
+        let parts = Parts {
+            id: saved.id,
+            master,
+            pid: saved.pid,
+            tty: saved.tty,
+            title: saved.title,
+            palette: Palette { fg, bg, ansi },
+            history: saved.history,
+            clipboard: clipboard.clone(),
+            exit: Exit::Adopted,
+        };
+        let (id, format, history) = (saved.id, saved.format, saved.history);
+        let blank = Size {
+            cols: saved.cols,
+            rows: saved.rows,
+        };
+        let term = move |listener: Listener| {
+            // The listener goes into whichever terminal is made.
+            let spare = Listener {
+                pane: listener.pane,
+                replies: listener.replies.clone(),
+                title: listener.title.clone(),
+                clipboard: listener.clipboard.clone(),
+            };
+            let restored = if format == state::FORMAT {
+                state::restore(&saved.term, history, listener)
+            } else {
+                Err(anyhow::anyhow!("saved in form {format}"))
+            };
+            restored.unwrap_or_else(|e| {
+                eprintln!("pane {id}: its screen is lost ({e:#}), its shell goes on");
+                let config = Config {
+                    scrolling_history: history,
+                    ..term_options(&Default::default())
+                };
+                Term::new(config, &blank, spare)
+            })
+        };
+        Pane::start(parts, term, changed, exited)
+    }
+
+    /// Keeps the pane still: nothing is read from its PTY or written to
+    /// it until the returned guard is dropped. Waits for a read or write
+    /// under way.
+    pub async fn freeze(&self) -> tokio::sync::OwnedRwLockWriteGuard<()> {
+        self.quiet.clone().write_owned().await
+    }
+
+    /// Whether everything typed and answered has gone to the PTY.
+    pub fn flushed(&self) -> bool {
+        self.queued.load(Ordering::Relaxed) == 0
+    }
+
+    /// What the next image needs to take the pane over. For a frozen
+    /// pane, or what it reads meanwhile is lost.
+    pub fn save(&self) -> Result<Saved> {
+        let mut term = self.term.lock().unwrap();
+        let palette = self.palette();
+        Ok(Saved {
+            id: self.id,
+            pid: self.pid,
+            fd: self.master.get_ref().as_raw_fd(),
+            tty: self.tty,
+            cols: term.columns() as u16,
+            rows: term.screen_lines() as u16,
+            title: self.title(),
+            history: *self.history.lock().unwrap(),
+            palette: (palette.fg, palette.bg, palette.ansi),
+            format: state::FORMAT,
+            term: state::save(&mut term)?,
+        })
+    }
+
+    /// Tells a full-screen program to draw again, as after a resize: the
+    /// scroll region and tab stops it set did not come along.
+    pub fn redraw_full_screen(&self) {
+        let full_screen = self
+            .term
+            .lock()
+            .unwrap()
+            .mode()
+            .contains(TermMode::ALT_SCREEN);
+        if let Some(group) = self.foreground_group().filter(|_| full_screen) {
+            // SAFETY: a signal to the job on our own terminal.
+            unsafe { libc::kill(-(group as i32), libc::SIGWINCH) };
+        }
+    }
+
     pub fn write(&self, data: Vec<u8>) {
-        let _ = self.input.send(Input::Typed(data));
+        self.queued.fetch_add(1, Ordering::Relaxed);
+        if self.input.send(Input::Typed(data)).is_err() {
+            self.queued.fetch_sub(1, Ordering::Relaxed);
+        }
     }
 
     /// Queues the answer to a query, unless `MAX_REPLIES` already wait.
@@ -418,7 +645,10 @@ impl Pane {
             self.replies_queued.fetch_sub(data.len(), Ordering::Relaxed);
             return;
         }
-        let _ = self.input.send(Input::Reply(data));
+        self.queued.fetch_add(1, Ordering::Relaxed);
+        if self.input.send(Input::Reply(data)).is_err() {
+            self.queued.fetch_sub(1, Ordering::Relaxed);
+        }
     }
 
     /// Pastes into the search query while one is typed, otherwise to the
@@ -1034,7 +1264,7 @@ fn add_span(spans: &mut Vec<proto::Span>, row: u16, col: u16, kind: proto::SpanK
 
 /// No style a program set: the window's own applies. alacritty knows no
 /// "unset", so this one, which no escape sequence sets, stands for it.
-const UNSET_CURSOR: CursorStyle = CursorStyle {
+pub(super) const UNSET_CURSOR: CursorStyle = CursorStyle {
     shape: CursorShape::Hidden,
     blinking: false,
 };
@@ -1332,7 +1562,7 @@ impl Probe {
 }
 
 /// The kitty keyboard flags in effect.
-fn kitty_flags(mode: TermMode) -> u8 {
+pub(super) fn kitty_flags(mode: TermMode) -> u8 {
     [
         (TermMode::DISAMBIGUATE_ESC_CODES, keys::DISAMBIGUATE),
         (TermMode::REPORT_EVENT_TYPES, keys::EVENT_TYPES),
@@ -1951,6 +2181,77 @@ mod tests {
         }
         assert_eq!(job(&pane), [format!("sh -c {script}"), "sleep 30".into()]);
         pane.hangup();
+    }
+
+    #[tokio::test]
+    async fn a_running_shell_is_taken_over_with_its_screen() {
+        let before = spawn_argv(&["/bin/cat".to_string()]);
+        before.write(b"typed before\n".to_vec());
+        shows(&before, "typed before\ntyped before").await;
+        for _ in 0..100 {
+            if before.flushed() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(before.flushed());
+        // Still from here on: what cat prints now waits in the kernel.
+        let still = before.freeze().await;
+        let saved = before.save().unwrap();
+        let screen = before.text();
+        assert_eq!((saved.id, saved.pid), (before.id, before.pid));
+        // The next image has the same fd; this test, a copy of it.
+        let master = before.master.get_ref().try_clone().unwrap();
+        let (exited, mut gone) = mpsc::unbounded_channel();
+        let clipboard = broadcast::channel(1).0;
+        let changed = Arc::new(watch::channel(0).0);
+        let after = Pane::adopt(saved, master.into(), &clipboard, changed, exited).unwrap();
+        assert_eq!(after.text(), screen);
+        assert_eq!(after.size(), before.size());
+        // The same cat answers, and the pane knows its job by name.
+        after.write(b"typed after\n".to_vec());
+        shows(&after, "typed after").await;
+        assert!(after.text().starts_with("typed before"));
+        for _ in 0..300 {
+            if !after.foreground().is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(job(&after), ["cat"]);
+        assert!(gone.try_recv().is_err(), "the shell runs");
+        // Its end is noticed without the handle that started it.
+        after.hangup();
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(5), gone.recv()).await;
+        assert_eq!(ended.expect("in time"), Some(after.id));
+        drop(still);
+    }
+
+    #[tokio::test]
+    async fn a_screen_in_another_form_comes_back_blank() {
+        let before = spawn_argv(&["/bin/cat".to_string()]);
+        before.write(b"secret\n".to_vec());
+        shows(&before, "secret").await;
+        let _still = before.freeze().await;
+        let master = || before.master.get_ref().try_clone().unwrap().into();
+        let adopt = |saved: Saved| {
+            let (exited, _) = mpsc::unbounded_channel();
+            let clipboard = broadcast::channel(1).0;
+            let changed = Arc::new(watch::channel(0).0);
+            Pane::adopt(saved, master(), &clipboard, changed, exited).unwrap()
+        };
+        let mut other_form = before.save().unwrap();
+        other_form.format += 1;
+        let mut damaged = before.save().unwrap();
+        damaged.term.truncate(damaged.term.len() / 2);
+        for saved in [other_form, damaged] {
+            let after = adopt(saved);
+            assert_eq!(after.text().trim(), "");
+            assert_eq!(after.size(), before.size());
+            after.write(b"still here\n".to_vec());
+            shows(&after, "still here").await;
+        }
+        before.hangup();
     }
 
     #[tokio::test]

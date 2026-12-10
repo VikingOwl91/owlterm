@@ -8,6 +8,7 @@ mod layout;
 mod mouse;
 mod pane;
 mod search;
+mod state;
 mod xtversion;
 
 use std::collections::{BTreeMap, HashMap};
