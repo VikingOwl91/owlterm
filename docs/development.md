@@ -1,0 +1,77 @@
+# Development
+
+## Building
+
+```sh
+cargo build --release                        # everything
+cargo build --release --no-default-features  # daemon and ctl only, no display libraries
+cargo test
+```
+
+**Building outside this repository?** Set `AWS_LC_SYS_NO_JITTER_ENTROPY=1`, for
+example for `cargo install --git`. It saves about 30 ms at the start of every
+process that needs random numbers, because aws-lc then seeds from `getrandom(2)`
+instead of CPU jitter. Inside the repository `.cargo/config.toml` does it for you,
+but Cargo only reads that file for builds started here.
+
+## How the parts fit
+
+```text
+ shell ── PTY ── daemon ──┬── Unix socket ──┬── window
+                          └── QUIC ─────────┴── ctl
+```
+
+- **The daemon** owns every PTY, parses the output with `alacritty_terminal` and
+  keeps the screens and the tiling layout.
+- **The window** is a Wayland client (smithay-client-toolkit) that draws on the CPU
+  into shared memory, with glyphs from `swash`. It shows the screens the daemon
+  sends and forwards keys. It holds no terminal state of its own.
+- **`ctl`** speaks the same protocol from the command line. That makes it handy for
+  testing without a display.
+
+| Where | What |
+|---|---|
+| `src/main.rs` | command line |
+| `src/proto.rs` | protocol: messages, frames, versions |
+| `src/transport.rs` | Unix socket, QUIC, file paths |
+| `src/client.rs` | connecting and starting a daemon, for `ctl` and the window |
+| `src/ctl.rs` | `owlterm ctl` |
+| `src/daemon/mod.rs` | sessions, windows, requests |
+| `src/daemon/pane.rs` | one pane: its PTY and terminal state |
+| `src/daemon/layout.rs` | the split tree |
+| `src/daemon/keys.rs`, `mouse.rs` | keys and mouse as bytes for programs |
+| `src/daemon/bindings.rs`, `search.rs` | scrolling, vi mode, search |
+| `src/daemon/reload.rs`, `state.rs` | `daemon reload`: replacing the process, saving the screens |
+| `src/ui/mod.rs` | the window and its event loop |
+| `src/ui/net.rs` | the window's connection |
+| `src/ui/render.rs` | drawing |
+| `src/ui/config.rs`, `watch.rs` | the config file and watching it |
+
+Nearly every file starts with a comment that says more.
+
+## Protocol
+
+Every connection starts with a fixed 16-byte header in both directions: `OWLT`, the
+oldest and newest protocol that side speaks, and a capability bitmask. The client
+adds a byte for what it wants: a session, or a request such as status or reload.
+Sessions then exchange length-prefixed [postcard](https://docs.rs/postcard) frames,
+the same over both transports. A QUIC connection carries one stream, and its first
+message must present the token.
+
+When you change the protocol in `src/proto.rs`:
+
+- **Something new that older builds can do without:** raise `PROTOCOL`, and check the
+  agreed version before using it.
+- **Something older builds can't read:** raise `MIN_PROTOCOL` as well. That changes
+  the socket name, so old daemons keep running beside the new ones. Any change to an
+  existing message's fields counts.
+
+## Debugging
+
+| | |
+|---|---|
+| `OWLTERM_DEBUG_KEYS=1` | log key events, including what you type, to stderr |
+| `--screenshot FILE.ppm` | write the first complete frame to a file |
+| `--exit-after-screenshot` | and then exit |
+| `owlterm ctl watch` | print what a window would receive |
+| `--socket PATH` | run a test daemon beside your real one; add `--no-quic` to leave the port alone |

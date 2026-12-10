@@ -1,6 +1,7 @@
 # owlterm reads $XDG_CONFIG_HOME/owlterm/config.toml (~/.config/owlterm/
-# config.toml). Every key is optional; these are the defaults. Unknown keys
-# are errors. Colours are "#rrggbb".
+# config.toml). Every key is optional; these are the defaults, except as
+# noted at colors.background. Unknown keys are errors. Colours are "#rrggbb".
+# docs/configuration.md explains the keys.
 
 [font]
 # A family name as `fc-list :spacing=mono family` prints it, like

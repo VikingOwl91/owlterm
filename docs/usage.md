@@ -1,0 +1,112 @@
+# Usage
+
+- [Windows](#windows)
+- [Sessions](#sessions)
+- [Attaching](#attaching)
+- [Windows of their own: `-e` and `--cwd`](#windows-of-their-own--e-and---cwd)
+- [Scripting with `owlterm ctl`](#scripting-with-owlterm-ctl)
+
+## Windows
+
+```sh
+owlterm                                # a new window with a new session
+owlterm attach                         # the session whose window closed last
+owlterm attach 3                       # session 3
+owlterm -e btop                        # run a command (also: owlterm -- btop)
+owlterm --cwd ~/src                    # a shell in ~/src
+owlterm --app-id float --title notes   # for compositor window rules
+```
+
+| Option | Effect |
+|---|---|
+| `-e CMD...`, `-- CMD...` | run `CMD` instead of the shell; everything after it belongs to the command |
+| `--cwd DIR`, `--working-directory DIR` | start in `DIR` |
+| `--title TITLE` | fixed window title; programs can't change it |
+| `--app-id ID` | Wayland app id, `dev.owlterm.Owlterm` by default |
+| `--font-size N` | overrides `font.size` from the config |
+| `--no-spawn` | don't start a daemon if none is running |
+| `--socket PATH` | use the daemon on this socket (or set `OWLTERM_SOCKET`) |
+| `--quic ADDR` | use a daemon elsewhere, see [Remote windows](remote.md) |
+
+`owlterm --help` has the complete list.
+
+## Sessions
+
+Every window has a session in the daemon. The session holds its panes, splits,
+focus and size.
+
+- **Close the window** and the session is *detached*. The shells keep running.
+- **Type `exit` in the last pane** and the session ends. Its windows close, no
+  others do.
+- **Open a new window** and you get a new session. The one exception is the
+  first window after the daemon starts, which takes the shell the daemon
+  already runs.
+
+Two windows can show the same session: attach to one that is already open.
+Both show the same panes, and the window resized last sets the size.
+
+New shells start in your home directory, wherever you ran `owlterm`. One
+daemon serves every window, so it has no directory of its own. To change that
+for all panes, start it with `owlterm daemon start --cwd DIR`.
+
+## Attaching
+
+`owlterm attach` opens the session detached last. `owlterm attach ID` opens a
+specific one; `owlterm ctl sessions` lists them. The daemon has to be running
+already, as `attach` doesn't start one.
+
+**Inside an owlterm window** no second window opens. The current window switches
+to the other session and the command returns. What happens to the session you
+left depends on what was in it:
+
+- a lone shell running nothing but the attach: it ends
+- anything else, such as a split or a background job: it stays, detached
+
+`attach` opens a new window as usual when you run it in the background, outside
+owlterm, or in a pane that belongs to another daemon or one older than
+protocol 11.
+
+## Windows of their own: `-e` and `--cwd`
+
+App launchers and file managers expect a terminal to end when its command does.
+Windows opened with `-e` or `--cwd` therefore get a private daemon, which exits
+with the command or when the window closes. You can't attach to them later.
+
+They start where you opened them, or in the directory you named. Splits in such
+a window run your shell.
+
+## Scripting with `owlterm ctl`
+
+`ctl` talks to the daemon without opening a window.
+
+```sh
+owlterm ctl split right
+owlterm ctl send 'ls -la\n'
+owlterm ctl key up --ctrl
+owlterm ctl dump --pane 2
+```
+
+| Command | What it does |
+|---|---|
+| `sessions` | list sessions; `*` marks the one a window used last |
+| `list` | list panes with id, size and title; `*` marks the focused one |
+| `split [right\|down]` | split the focused pane, to the right by default |
+| `focus left\|right\|up\|down` | move the focus |
+| `close` | close the focused pane |
+| `resize COLS ROWS` | set the session's size in cells |
+| `send TEXT [--pane ID]` | type text; knows `\n`, `\r`, `\t`, `\e` and `\\` |
+| `key NAME [--ctrl] [--alt] [--shift]` | press a named key |
+| `dump [--pane ID]` | print a pane's visible text |
+| `watch [--frames N] [--timeout SECS]` | print layout, screens and foreground programs as a window gets them |
+
+**Which pane?** Commands without `--pane` go to the session a window used last,
+the one marked `*` in `ctl sessions`.
+
+**Key names** for `ctl key`: `enter`, `backspace`, `tab`, `esc`, `up`, `down`,
+`left`, `right`, `home`, `end`, `pageup`, `pagedown`, `insert`, `delete` and
+`f1` to `f12`. Use `ctl send` for letters.
+
+**`ctl watch`** stops after one screen update, or gives up after 5 seconds,
+unless told otherwise. It doesn't count as a window: the session keeps its size
+and stays detached if it was. Only a daemon older than protocol 12 can't do
+that. There, `watch` resizes the session to 80x24 and says so.
