@@ -67,6 +67,8 @@ The private daemons of `-e` and `--cwd` windows don't reload.
 - The kitty keyboard stack, except for its top entry.
 - Tab stops and scroll regions set by a program. Full-screen programs set theirs
   again when they redraw.
+- The rest of a synchronized update that is under way: what there is of it shows
+  right away, the remainder as it comes.
 - Input a program hasn't read within a second. The log says for which pane.
 - Possibly keys on their way to the daemon at the moment it lets its windows go.
 - The order in which sessions were last used. Those that had windows count as

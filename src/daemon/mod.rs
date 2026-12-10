@@ -12,6 +12,7 @@ mod pane;
 mod reload;
 mod search;
 mod state;
+mod tail;
 mod xtversion;
 
 use std::collections::{BTreeMap, HashMap};

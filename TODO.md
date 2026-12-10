@@ -15,8 +15,6 @@ missing things is in [docs/limits.md](docs/limits.md).
 
 ### Small
 
-- [ ] A `daemon reload` in the middle of a synchronized update or an escape sequence
-  loses what the parser holds of it.
 - [ ] Drop the `catch_unwind` around the parser once an `alacritty_terminal` release
   fixes the panic after 4096 pushed keyboard modes.
 

@@ -143,7 +143,9 @@ fn style_number(style: CursorStyle) -> Option<u8> {
 
 /// The terminal as bytes. It is left as it was, but for the selection,
 /// which is dropped while a program shows the alternate screen.
-pub fn save<T: EventListener>(term: &mut Term<T>) -> Result<Vec<u8>> {
+/// `unfinished` output goes behind it, where images that do not know it
+/// do not look: that keeps the form as it is.
+pub fn save<T: EventListener>(term: &mut Term<T>, unfinished: &[u8]) -> Result<Vec<u8>> {
     let mode = *term.mode();
     let style = Some(term.cursor_style())
         .filter(|style| *style != UNSET_CURSOR)
@@ -177,7 +179,9 @@ pub fn save<T: EventListener>(term: &mut Term<T>) -> Result<Vec<u8>> {
         term.swap_alt();
         *term.grid_mut() = grid;
     }
-    Ok(bytes?)
+    let mut bytes = bytes?;
+    bytes.extend_from_slice(unfinished);
+    Ok(bytes)
 }
 
 /// Puts a saved screen into the one the terminal shows.
@@ -192,9 +196,13 @@ fn show<T: EventListener>(term: &mut Term<T>, parser: &mut Processor, screen: Sc
 }
 
 /// A terminal from `bytes` of `save`, keeping `history` lines at least as
-/// the saved one did.
-pub fn restore<T: EventListener>(bytes: &[u8], history: usize, listener: T) -> Result<Term<T>> {
-    let saved: In = postcard::from_bytes(bytes)?;
+/// the saved one did, and the unfinished output.
+pub fn restore<T: EventListener>(
+    bytes: &[u8],
+    history: usize,
+    listener: T,
+) -> Result<(Term<T>, Vec<u8>)> {
+    let (saved, unfinished): (In, _) = postcard::take_from_bytes(bytes)?;
     let grid = &saved.primary.grid;
     let (cols, rows) = (grid.columns(), grid.screen_lines());
     ensure!(
@@ -249,7 +257,7 @@ pub fn restore<T: EventListener>(bytes: &[u8], history: usize, listener: T) -> R
         term.swap_alt();
         show(&mut term, &mut parser, alt);
     }
-    Ok(term)
+    Ok((term, unfinished.to_vec()))
 }
 
 #[cfg(test)]
@@ -304,8 +312,8 @@ mod tests {
         feed(&mut before, &text);
         before.scroll_display(Scroll::Delta(3));
 
-        let bytes = save(&mut before).unwrap();
-        let mut after = restore(&bytes, 100, Quiet).unwrap();
+        let bytes = save(&mut before, b"").unwrap();
+        let (mut after, _) = restore(&bytes, 100, Quiet).unwrap();
         assert!(content(&after) == content(&before), "the content differs");
         assert_eq!(after.mode(), before.mode());
         assert_eq!(after.cursor_style(), before.cursor_style());
@@ -314,7 +322,7 @@ mod tests {
         assert_eq!(after.colors()[background], before.colors()[background]);
         assert_eq!(after.colors()[2], None);
         // Saving left the terminal alone.
-        assert_eq!(save(&mut before).unwrap(), bytes);
+        assert_eq!(save(&mut before, b"").unwrap(), bytes);
 
         // And it goes on from there: in the same colours, into the same
         // history, at any size.
@@ -334,11 +342,11 @@ mod tests {
             "\x1b[>1u\x1b[?1049h\x1b[>13u\x1b[2;3Hfull screen",
         );
         let alt = content(&before);
-        let bytes = save(&mut before).unwrap();
+        let bytes = save(&mut before, b"").unwrap();
         assert!(content(&before) == alt, "saving changed the screen");
-        assert_eq!(save(&mut before).unwrap(), bytes);
+        assert_eq!(save(&mut before, b"").unwrap(), bytes);
 
-        let mut after = restore(&bytes, 100, Quiet).unwrap();
+        let (mut after, _) = restore(&bytes, 100, Quiet).unwrap();
         assert!(content(&after) == alt);
         assert_eq!(after.mode(), before.mode());
         assert_eq!(kitty_flags(*after.mode()), 13);
@@ -360,8 +368,8 @@ mod tests {
             for sequence in [on, off] {
                 let mut before = term(10, 3, 0);
                 feed(&mut before, sequence);
-                let bytes = save(&mut before).unwrap();
-                let after = restore(&bytes, 0, Quiet).unwrap();
+                let bytes = save(&mut before, b"").unwrap();
+                let (after, _) = restore(&bytes, 0, Quiet).unwrap();
                 assert_eq!(after.mode(), before.mode(), "{flag:?} after {sequence:?}");
             }
         }
@@ -379,7 +387,7 @@ mod tests {
         // change here is a change of the form: raise `FORMAT`.
         let mut tiny = term(2, 1, 0);
         feed(&mut tiny, "a");
-        let bytes = save(&mut tiny).unwrap();
+        let bytes = save(&mut tiny, b"").unwrap();
         assert_eq!(FORMAT, 1, "new form, new bytes below");
         assert_eq!(bytes, GOLDEN, "{bytes:?}");
     }
@@ -390,11 +398,22 @@ mod tests {
     ];
 
     #[test]
+    fn unfinished_output_goes_behind_the_terminal() {
+        let mut tiny = term(2, 1, 0);
+        feed(&mut tiny, "a");
+        let bytes = save(&mut tiny, b"\x1b[3").unwrap();
+        assert_eq!(bytes, [GOLDEN, b"\x1b[3"].concat());
+        // As an image from before reads it.
+        postcard::from_bytes::<In>(&bytes).unwrap();
+        assert_eq!(restore(&bytes, 0, Quiet).unwrap().1, b"\x1b[3");
+    }
+
+    #[test]
     fn what_is_no_saved_terminal_is_refused() {
         assert!(restore(b"", 0, Quiet).is_err());
         assert!(restore(&[0xff; 64], 0, Quiet).is_err());
         let mut tiny = term(2, 1, 0);
-        let bytes = save(&mut tiny).unwrap();
+        let bytes = save(&mut tiny, b"").unwrap();
         assert!(restore(&bytes[..bytes.len() - 1], 0, Quiet).is_err());
     }
 }

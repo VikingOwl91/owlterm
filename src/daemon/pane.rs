@@ -31,7 +31,7 @@ use tokio::sync::{broadcast, mpsc, watch};
 
 use super::bindings::{self, Action, Jump};
 use super::search::Search;
-use super::{keys, osc, state, xtversion};
+use super::{keys, osc, state, tail, xtversion};
 use crate::palette::{Palette, dim};
 use crate::proto::{self, PaneId, Screen, Underline};
 
@@ -109,6 +109,76 @@ impl EventListener for Listener {
     }
 }
 
+/// What a program prints, on its way to the terminal.
+struct Stream {
+    parser: Processor,
+    xtversion: xtversion::Scanner,
+    limit: osc::Limit,
+    tail: tail::Tail,
+    /// Where the terminal puts its answers.
+    replies: Arc<Mutex<Vec<Reply>>>,
+}
+
+impl Stream {
+    fn new(replies: Arc<Mutex<Vec<Reply>>>) -> Stream {
+        Stream {
+            parser: Processor::new(),
+            xtversion: Default::default(),
+            limit: osc::Limit::new(MAX_OSC),
+            tail: Default::default(),
+            replies,
+        }
+    }
+
+    fn feed(&mut self, term: &mut Term<Listener>, bytes: &[u8]) {
+        // Split the parse at each XTVERSION query so its reply queues in
+        // order with the replies vte produces.
+        let mut rest = bytes;
+        while let Some(len) = self.xtversion.find(rest) {
+            let (query, after) = rest.split_at(len);
+            self.parse(term, query);
+            let reply = Reply::Text(xtversion::REPLY.to_owned());
+            self.replies.lock().push(reply);
+            rest = after;
+        }
+        self.parse(term, rest);
+    }
+
+    fn parse(&mut self, term: &mut Term<Listener>, bytes: &[u8]) {
+        self.limit.pass(bytes, |bytes| {
+            self.tail.follow(bytes);
+            advance(&mut self.parser, term, bytes);
+        });
+    }
+
+    /// Until when vte holds back a synchronized update the program has not
+    /// ended. One that does not, or crashed, gets no longer than the time
+    /// vte sets: then what there is shows.
+    fn held_until(&self) -> Option<Instant> {
+        self.parser.sync_timeout().sync_timeout()
+    }
+
+    fn end_update(&mut self, term: &mut Term<Listener>) {
+        end_update(&mut self.parser, term);
+    }
+
+    /// The answers since the last call, as bytes for the program.
+    fn answers(&self, term: &Term<Listener>, palette: &Palette) -> Vec<Vec<u8>> {
+        let replies = std::mem::take(&mut *self.replies.lock());
+        let text = |reply| reply_text(reply, term, palette).into_bytes();
+        replies.into_iter().map(text).collect()
+    }
+
+    /// What a fresh stream has to be fed first to go on from here.
+    fn unfinished(&self) -> &[u8] {
+        if self.limit.skipping() {
+            // As much of a sequence as it takes to ignore the rest of it.
+            return b"\x1b]x";
+        }
+        self.tail.held()
+    }
+}
+
 /// Bytes on their way to the PTY.
 enum Input {
     /// Typed, pasted or reported: what the user did.
@@ -120,6 +190,8 @@ enum Input {
 pub struct Pane {
     pub id: PaneId,
     term: Mutex<Term<Listener>>,
+    /// Locked after `term`, never before.
+    stream: Arc<Mutex<Stream>>,
     title: Arc<Mutex<String>>,
     /// Bumped on every change; clients compare it with what they last sent.
     pub generation: AtomicU64,
@@ -243,7 +315,8 @@ pub struct Saved {
     title: String,
     history: usize,
     palette: (u32, u32, [u32; 16]),
-    /// The terminal as `state::save` wrote it, in the form `format`. An
+    /// The terminal and what its program has not finished sending, as
+    /// `state::save` wrote them, in the form `format`. An
     /// image that reads another form starts the pane with a blank screen.
     format: u32,
     term: Vec<u8>,
@@ -361,17 +434,17 @@ impl Pane {
         };
         Pane::start(
             parts,
-            |listener| Term::new(config, &size, listener),
+            |listener| (Term::new(config, &size, listener), Vec::new()),
             changed,
             exited,
         )
     }
 
-    /// A pane around a shell that runs: its terminal from `term`, its
-    /// tasks started.
+    /// A pane around a shell that runs: its terminal from `term`, with the
+    /// `unfinished` output of the stream before, its tasks started.
     fn start(
         parts: Parts,
-        term: impl FnOnce(Listener) -> Term<Listener>,
+        term: impl FnOnce(Listener) -> (Term<Listener>, Vec<u8>),
         changed: Arc<watch::Sender<u64>>,
         exited: mpsc::UnboundedSender<PaneId>,
     ) -> Result<Arc<Pane>> {
@@ -400,7 +473,10 @@ impl Pane {
             title: title.clone(),
             clipboard,
         };
-        let term = term(listener);
+        let (mut term, unfinished) = term(listener);
+        let mut stream = Stream::new(replies);
+        stream.feed(&mut term, &unfinished);
+        let stream = Arc::new(Mutex::new(stream));
         let size = (term.columns() as u16, term.screen_lines() as u16);
         // SAFETY: the File is moved into the AsyncFd and owned by it until drop.
         let master = Arc::new(
@@ -412,6 +488,7 @@ impl Pane {
         let pane = Arc::new(Pane {
             id,
             term: Mutex::new(term),
+            stream: stream.clone(),
             title,
             generation: AtomicU64::new(1),
             input: input_tx,
@@ -492,15 +569,9 @@ impl Pane {
         let rd_fd = master.clone();
         let rd_quiet = quiet.clone();
         tokio::spawn(async move {
-            let mut parser: Processor = Processor::new();
-            let mut xtversion = xtversion::Scanner::default();
-            let mut limit = osc::Limit::new(MAX_OSC);
             let mut buf = vec![0u8; 64 * 1024];
             loop {
-                // vte holds back a synchronized update until the program
-                // ends it. One that does not, or crashed, gets no longer
-                // than the time vte sets: then what there is shows.
-                let held_until = parser.sync_timeout().sync_timeout();
+                let held_until = stream.lock().held_until();
                 let mut ready = tokio::select! {
                     biased;
                     _ = reading.changed() => break,
@@ -524,27 +595,15 @@ impl Pane {
                 {
                     let Some(pane) = reader.upgrade() else { break };
                     let mut term = pane.term.lock();
-                    if let Some(n) = read {
-                        // Split the parse at each XTVERSION query so its reply
-                        // queues in order with the replies vte produces.
-                        let mut start = 0;
-                        while let Some(len) = xtversion.find(&buf[start..n]) {
-                            limit.pass(&buf[start..start + len], |bytes| {
-                                advance(&mut parser, &mut term, bytes)
-                            });
-                            let reply = Reply::Text(xtversion::REPLY.to_owned());
-                            replies.lock().push(reply);
-                            start += len;
-                        }
-                        limit.pass(&buf[start..n], |bytes| {
-                            advance(&mut parser, &mut term, bytes)
-                        });
-                    } else {
-                        end_update(&mut parser, &mut term);
+                    let mut stream = stream.lock();
+                    match read {
+                        Some(n) => stream.feed(&mut term, &buf[..n]),
+                        None => stream.end_update(&mut term),
                     }
-                    for reply in replies.lock().drain(..) {
-                        pane.reply(reply_text(reply, &term, &pane.palette()).into_bytes());
+                    for answer in stream.answers(&term, &pane.palette()) {
+                        pane.reply(answer);
                     }
+                    drop(stream);
                     drop(term);
                     pane.generation.fetch_add(1, Ordering::Relaxed);
                     changed.send_modify(|g| *g += 1);
@@ -641,7 +700,7 @@ impl Pane {
                     scrolling_history: history,
                     ..term_options(&Default::default())
                 };
-                Term::new(config, &blank, spare)
+                (Term::new(config, &blank, spare), Vec::new())
             })
         };
         Pane::start(parts, term, changed, exited)
@@ -663,7 +722,18 @@ impl Pane {
     /// pane, or what it reads meanwhile is lost.
     pub fn save(&self) -> Result<Saved> {
         let mut term = self.term.lock();
+        let mut stream = self.stream.lock();
         let palette = self.palette();
+        if stream.held_until().is_some() {
+            // The next image shows the rest of the update as it comes.
+            stream.end_update(&mut term);
+            let answers = stream.answers(&term, &palette).concat();
+            // Straight to the program, as the writer is still; but not past
+            // input that waits there, which is not handed on.
+            if self.flushed() {
+                let _ = self.master.get_ref().write(&answers);
+            }
+        }
         Ok(Saved {
             id: self.id,
             pid: self.pid,
@@ -675,7 +745,7 @@ impl Pane {
             history: *self.history.lock(),
             palette: (palette.fg, palette.bg, palette.ansi),
             format: state::FORMAT,
-            term: state::save(&mut term)?,
+            term: state::save(&mut term, stream.unfinished())?,
         })
     }
 
@@ -2495,6 +2565,51 @@ mod tests {
         let ended = tokio::time::timeout(std::time::Duration::from_secs(5), gone.recv()).await;
         assert_eq!(ended.expect("in time"), Some(after.id));
         drop(still);
+    }
+
+    #[tokio::test]
+    async fn output_cut_in_two_by_a_reload_is_whole_again() {
+        // In a synchronized update, with a question in it and half a colour
+        // at its end. The rest comes once the question is answered (DA1,
+        // five bytes), and half a title and half an owl by themselves.
+        let script = "stty raw -echo; printf '\\033[?2026hone\\033[c\\033[3'; \
+                      head -c 5 >/dev/null; printf '1mtwo\\033[?2026l\\033]0;ti'; \
+                      read -r _; printf 'tle\\007\\360\\237'; \
+                      read -r _; printf '\\246\\211.'; sleep 30";
+        let mut pane = pane_running(script);
+        let until = async |pane: &Pane, what: &str, done: &dyn Fn(&Pane) -> bool| {
+            for _ in 0..500 {
+                if done(pane) {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            panic!("not {what}: {:?} {:?}", pane.text(), pane.title());
+        };
+        let holds = |pane: &Pane, end: &[u8]| pane.stream.lock().unfinished() == end;
+        let mut before = Vec::new();
+        let ends: [&[u8]; 3] = [b"\x1b[3", b"\x1b]0;ti", b"\xf0\x9f"];
+        for (i, end) in ends.into_iter().enumerate() {
+            // The answer lets the program go on to the second.
+            if i == 2 {
+                pane.write(b"\n".to_vec());
+            }
+            until(&pane, "cut", &|pane| holds(pane, end)).await;
+            let still = pane.freeze().await;
+            let saved = pane.save().unwrap();
+            let master = pane.master.get_ref().try_clone().unwrap();
+            let (exited, _) = mpsc::unbounded_channel();
+            let clipboard = broadcast::channel(1).0;
+            let changed = Arc::new(watch::channel(0).0);
+            let after = Pane::adopt(saved, master.into(), &clipboard, changed, exited).unwrap();
+            // Still for good, and kept: dropped, it would end the shell.
+            before.push((std::mem::replace(&mut pane, after), still));
+        }
+        pane.write(b"\n".to_vec());
+        until(&pane, "whole", &|pane| pane.text() == "onetwo\u{1f989} .\n").await;
+        assert_eq!(pane.title(), "title");
+        let red = pane.snapshot().cells[3].fg;
+        assert_eq!(red, proto::Color::Ansi(1));
     }
 
     #[tokio::test]

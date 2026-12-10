@@ -33,6 +33,11 @@ impl Limit {
         }
     }
 
+    /// Whether what comes next is the rest of a sequence that was cut.
+    pub fn skipping(&self) -> bool {
+        matches!(self.state, State::Skipping)
+    }
+
     /// Hands `bytes` on to `feed`, without what a sequence has past the
     /// limit. It ends there for vte, cut short.
     pub fn pass(&mut self, bytes: &[u8], mut feed: impl FnMut(&[u8])) {
@@ -81,22 +86,23 @@ impl Limit {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use alacritty_terminal::vte::{Params, Parser, Perform};
 
     #[derive(Debug, Clone, PartialEq)]
-    enum Event {
+    pub enum Event {
         Print(char),
         Execute(u8),
         Osc(Vec<u8>),
-        Esc(u8),
-        Csi(char),
+        Esc(Vec<u8>, u8),
+        Csi(Vec<Vec<u16>>, Vec<u8>, char),
         Dcs(u8),
     }
 
+    /// What a parser makes of its input.
     #[derive(Default)]
-    struct Log(Vec<Event>);
+    pub struct Log(pub Vec<Event>);
 
     impl Perform for Log {
         fn print(&mut self, c: char) {
@@ -112,11 +118,12 @@ mod tests {
         fn osc_dispatch(&mut self, params: &[&[u8]], _bell: bool) {
             self.0.push(Event::Osc(params.join(&b';')));
         }
-        fn esc_dispatch(&mut self, _: &[u8], _: bool, byte: u8) {
-            self.0.push(Event::Esc(byte));
+        fn esc_dispatch(&mut self, intermediates: &[u8], _: bool, byte: u8) {
+            self.0.push(Event::Esc(intermediates.into(), byte));
         }
-        fn csi_dispatch(&mut self, _: &Params, _: &[u8], _: bool, action: char) {
-            self.0.push(Event::Csi(action));
+        fn csi_dispatch(&mut self, params: &Params, intermediates: &[u8], _: bool, last: char) {
+            let params = params.iter().map(<[u16]>::to_vec).collect();
+            self.0.push(Event::Csi(params, intermediates.into(), last));
         }
         fn put(&mut self, byte: u8) {
             self.0.push(Event::Dcs(byte));
@@ -182,6 +189,9 @@ mod tests {
         let (events, _) = parsed(5000, &chunks);
         let after: Vec<Event> = "after".chars().map(Event::Print).collect();
         assert_eq!(events[1..6], after);
-        assert_eq!(events[6..], [Event::Osc(b"0;b".into()), Event::Esc(b'\\')]);
+        assert_eq!(
+            events[6..],
+            [Event::Osc(b"0;b".into()), Event::Esc(vec![], b'\\')]
+        );
     }
 }
