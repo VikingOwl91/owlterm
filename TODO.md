@@ -20,8 +20,9 @@ missing things is in [docs/limits.md](docs/limits.md).
   still has it; the fix is on their main branch.
 - [ ] Take the `vte` release after 0.15.0. Until then a character can get lost after
   one that two reads split.
-- [ ] `the_foreground_job_goes_to_clients_that_know_it` fails about once in 1500 runs
-  under load: what `cat` prints can bring a second screen before the pong.
+- [ ] `search_keeps_focus_out_of_view_and_on_overlaps` failed once in about 700 runs
+  of all tests under load: after 2 seconds the pane showed 4 of 30 lines. The
+  cause is unknown.
 
 ## To test
 

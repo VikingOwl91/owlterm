@@ -2411,7 +2411,15 @@ mod tests {
         assert!(matches!(next(&mut rd).await, ServerMsg::Layout(_)));
         assert!(matches!(next(&mut rd).await, ServerMsg::Screen(_)));
         tx.try_send(Out::Msg(ServerMsg::Pong)).unwrap();
-        assert!(matches!(next(&mut rd).await, ServerMsg::Pong));
+        // The terminal has echoed the line; what cat prints may come only
+        // now, and bring another screen.
+        loop {
+            match next(&mut rd).await {
+                ServerMsg::Screen(_) => {}
+                ServerMsg::Pong => break,
+                other => panic!("{other:?}"),
+            }
+        }
     }
 
     #[tokio::test]
