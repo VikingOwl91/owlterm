@@ -21,8 +21,6 @@ missing things is in [docs/limits.md](docs/limits.md).
 - [ ] The queue of messages to a window has no limit.
 - [ ] `add_span` looks through all spans of a screen for every styled cell. Slow for
   screens full of links or coloured underlines.
-- [ ] A background job that keeps the PTY open after its shell exits also keeps the
-  reader task and its file descriptor.
 
 These come from reading the code and haven't been reproduced.
 

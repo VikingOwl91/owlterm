@@ -148,6 +148,9 @@ pub struct Pane {
     /// Read by the tasks that read and write the PTY, around each read
     /// and write; written to keep both still.
     quiet: Arc<tokio::sync::RwLock<()>>,
+    /// Goes with the pane, which ends the tasks that read and write the
+    /// PTY: a job the shell left behind may keep that open.
+    _open: watch::Sender<()>,
 }
 
 /// What a pane is built from, whether its shell was started or taken
@@ -402,6 +405,8 @@ impl Pane {
             unsafe { AsyncFd::register(File::from(master)) }.map_err(|e| e.into_parts().1)?,
         );
 
+        let (open, mut reading) = watch::channel(());
+        let mut writing = open.subscribe();
         let pane = Arc::new(Pane {
             id,
             term: Mutex::new(term),
@@ -420,6 +425,7 @@ impl Pane {
             foreground: Mutex::default(),
             queued: queued.clone(),
             quiet: quiet.clone(),
+            _open: open,
         });
 
         let resizer = Arc::downgrade(&pane);
@@ -495,6 +501,7 @@ impl Pane {
                 let held_until = parser.sync_timeout().sync_timeout();
                 let mut ready = tokio::select! {
                     biased;
+                    _ = reading.changed() => break,
                     () = until(held_until) => None,
                     ready = rd_fd.readable() => match ready {
                         Ok(guard) => Some(guard),
@@ -548,9 +555,11 @@ impl Pane {
                 let (Input::Typed(data) | Input::Reply(data)) = &input;
                 let mut rest = &data[..];
                 while !rest.is_empty() {
-                    let Ok(mut guard) = wr_fd.writable().await else {
-                        return;
+                    let ready = tokio::select! {
+                        _ = writing.changed() => return,
+                        ready = wr_fd.writable() => ready,
                     };
+                    let Ok(mut guard) = ready else { return };
                     let _writing = quiet.read().await;
                     // Read before the write: a write that would block
                     // empties the guard.
@@ -2308,6 +2317,30 @@ mod tests {
         // Reaped: its pid may be another process by now.
         let error = shell.signal(0).unwrap_err();
         assert_eq!(error.raw_os_error(), Some(libc::ESRCH));
+    }
+
+    #[tokio::test]
+    async fn a_job_left_behind_does_not_keep_a_closed_pane() {
+        // Nothing to write, and more than the terminal holds: then the
+        // writer waits as well.
+        for input in [0, 1 << 19] {
+            // The shell ends at once. As under nohup, sleep lives on and
+            // keeps the terminal open.
+            let pane = pane_running("stty -echo; trap '' HUP; sleep 10 & echo left");
+            shows(&pane, "left").await;
+            pane.write(b"x\n".repeat(input));
+            let master = Arc::downgrade(&pane.master);
+            drop(pane);
+            let deadline = Instant::now() + std::time::Duration::from_secs(5);
+            while master.strong_count() > 0 {
+                let held = master.strong_count();
+                assert!(
+                    Instant::now() < deadline,
+                    "held {held} times, {input} lines"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }
     }
 
     #[tokio::test]
