@@ -12,14 +12,16 @@ pub type SessionId = u32;
 /// The newest protocol this build speaks. An additive change (a message
 /// appended) raises only this; senders check `Agreed::version` before using
 /// what the peer may not know. 10: sessions (`Join`, `Sessions`); 11:
-/// `Switch`.
-pub const PROTOCOL: u16 = 11;
+/// `Switch`; 12: `Watch`.
+pub const PROTOCOL: u16 = 12;
 /// The first protocol with sessions; older daemons show every window the
 /// same panes.
 pub const SESSIONS: u16 = 10;
 /// The first protocol with `Switch`.
 #[cfg_attr(not(feature = "wayland"), allow(dead_code))]
 pub const SWITCH: u16 = 11;
+/// The first protocol with `Watch`.
+pub const WATCH: u16 = 12;
 /// The oldest protocol this build speaks. A change older peers cannot read
 /// raises it to `PROTOCOL`; the local socket is named after it, so daemons
 /// of different epochs run side by side. postcard is positional: changing
@@ -412,6 +414,12 @@ pub enum ClientMsg {
         session: Option<SessionId>,
         pgid: u32,
         pid: u32,
+    },
+    /// Sends the layout and screens of `session`, or of the one ctl
+    /// commands go to, as to a window of it, without being one: the
+    /// session keeps its size, and stays detached if it was (`WATCH`).
+    Watch {
+        session: Option<SessionId>,
     },
 }
 

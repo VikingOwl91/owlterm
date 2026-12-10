@@ -170,22 +170,31 @@ async fn command(conn: &mut Conn, cmd: CtlCmd) -> Result<()> {
 }
 
 async fn watch(conn: &mut Conn, frames: usize) -> Result<()> {
-    // Watch the session ctl commands go to; a plain Attach would start one.
-    let (cols, rows) = (80, 24);
-    let attach = if conn.agreed.is_some_and(|a| a.version >= proto::SESSIONS) {
-        let sessions = client::sessions(conn).await?;
-        let session = sessions
-            .iter()
-            .find(|s| s.active)
-            .or(sessions.first())
-            .context("no session")?;
-        ClientMsg::Join {
-            session: session.id,
-            cols,
-            rows,
-        }
+    let version = conn.agreed.map_or(0, |a| a.version);
+    let attach = if version >= proto::WATCH {
+        ClientMsg::Watch { session: None }
     } else {
-        ClientMsg::Attach { cols, rows }
+        // An older daemon shows a session to windows only, and a window
+        // sets the size.
+        let (cols, rows) = (80, 24);
+        eprintln!("owlterm: the daemon is older and resizes the session to {cols}x{rows}");
+        if version >= proto::SESSIONS {
+            // The session ctl commands go to; a plain Attach would start
+            // one.
+            let sessions = client::sessions(conn).await?;
+            let session = sessions
+                .iter()
+                .find(|s| s.active)
+                .or(sessions.first())
+                .context("no session")?;
+            ClientMsg::Join {
+                session: session.id,
+                cols,
+                rows,
+            }
+        } else {
+            ClientMsg::Attach { cols, rows }
+        }
     };
     send(conn, attach).await?;
     let mut seen = 0;

@@ -49,7 +49,7 @@ owlterm ctl focus left
 owlterm ctl send 'ls -la\n'
 owlterm ctl key up --ctrl
 owlterm ctl dump --pane 2
-owlterm ctl watch --frames 3     # show a session like a UI and print updates
+owlterm ctl watch --frames 3     # print a session's layout and screens as a window gets them
 ```
 
 Keys in the window:
@@ -96,7 +96,10 @@ Run in the background, from a pane of another daemon (or one from before
 protocol 11) or outside owlterm, `attach` opens a window as before.
 
 `owlterm ctl` commands without `--pane` go to the session a window last
-used (marked `*` in `ctl sessions`).
+used (marked `*` in `ctl sessions`). `ctl watch` shows that session
+without being a window of it: the session keeps its size and stays
+detached if it was. A daemon from before protocol 12 knows windows only,
+and there `ctl watch` sets the session to 80x24 and says so.
 
 `-e` and `--cwd` windows are different: they get a private daemon (socket
 in `$XDG_RUNTIME_DIR/owlterm/window-PID/`) that exits with the command or

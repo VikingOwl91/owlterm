@@ -453,9 +453,23 @@ impl Server {
     }
 
     /// The layout a window shows; without panes once its session ended.
-    fn layout(&self, window: WindowId) -> Layout {
+    /// The session a connection watches: the one it names, else the one
+    /// ctl commands go to.
+    fn watched(&self, session: Option<SessionId>) -> Result<SessionId> {
         let inner = self.inner.lock().unwrap();
-        let session = inner.windows.get(&window).map(|w| w.session);
+        match session {
+            Some(id) if inner.sessions.contains_key(&id) => Ok(id),
+            Some(id) => bail!("no session {id}"),
+            None => inner.resolve(None),
+        }
+    }
+
+    fn layout(&self, view: View) -> Layout {
+        let inner = self.inner.lock().unwrap();
+        let session = match view {
+            View::Window(window) => inner.windows.get(&window).map(|w| w.session),
+            View::Session(session) => Some(session),
+        };
         match session.and_then(|id| inner.sessions.get(&id)) {
             Some(s) => Layout {
                 cols: s.cols,
@@ -1041,11 +1055,20 @@ pub async fn run(opts: DaemonOpts) -> Result<()> {
     Ok(())
 }
 
+/// What a connection is sent the layout and screens of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum View {
+    /// Its window, and whichever session that shows.
+    Window(WindowId),
+    /// A session it only watches.
+    Session(SessionId),
+}
+
 #[derive(Debug)]
 enum Out {
     Msg(ServerMsg),
-    /// The connection shows this window from now on.
-    Attach(WindowId),
+    /// The connection is sent this from now on.
+    Show(View),
 }
 
 async fn handle(
@@ -1099,6 +1122,8 @@ async fn handle(
     let mut window: Option<WindowGuard> = None;
     // The window this connection shows, once it attached.
     let mut shown: Option<WindowId> = None;
+    // Or it watches a session, and is no window.
+    let mut watching = false;
     // A session `owlterm attach` left, ended once that command is gone.
     let mut left: Option<PaneId> = None;
     let mut grab: Option<Grab> = None;
@@ -1129,6 +1154,7 @@ async fn handle(
                 ClientMsg::Attach { cols, rows } => match shown {
                     // Attached already: only the size is news.
                     Some(_) => srv.resize(shown, cols, rows)?,
+                    None if watching => bail!("this connection watches a session"),
                     None => {
                         let id = srv.attach_new(cols, rows)?;
                         window = Some(WindowGuard {
@@ -1136,7 +1162,7 @@ async fn handle(
                             window: id,
                         });
                         shown = Some(id);
-                        tx.send(Out::Attach(id))?;
+                        tx.send(Out::Show(View::Window(id)))?;
                     }
                 },
                 ClientMsg::Join {
@@ -1144,7 +1170,7 @@ async fn handle(
                     cols,
                     rows,
                 } => {
-                    if shown.is_some() {
+                    if shown.is_some() || watching {
                         bail!("this connection shows a session already");
                     }
                     let id = srv.join(id, cols, rows)?;
@@ -1153,7 +1179,15 @@ async fn handle(
                         window: id,
                     });
                     shown = Some(id);
-                    tx.send(Out::Attach(id))?;
+                    tx.send(Out::Show(View::Window(id)))?;
+                }
+                ClientMsg::Watch { session } => {
+                    if shown.is_some() || watching {
+                        bail!("this connection shows a session already");
+                    }
+                    let id = srv.watched(session)?;
+                    watching = true;
+                    tx.send(Out::Show(View::Session(id)))?;
                 }
                 ClientMsg::Switch {
                     instance,
@@ -1317,7 +1351,7 @@ async fn writer(
 ) -> Result<()> {
     let mut changed = srv.changed.subscribe();
     let mut clipboard = srv.clipboard.subscribe();
-    let mut attached: Option<WindowId> = None;
+    let mut view: Option<View> = None;
     let mut sent_layout: Option<Layout> = None;
     let mut sent_gen: HashMap<PaneId, u64> = HashMap::new();
     let mut last_sent: Option<tokio::time::Instant> = None;
@@ -1334,10 +1368,10 @@ async fn writer(
                     }
                     continue;
                 }
-                Some(Out::Attach(window)) => attached = Some(window),
+                Some(Out::Show(shown)) => view = Some(shown),
                 None => return Ok(()),
             },
-            copy = clipboard.recv(), if attached.is_some() => {
+            copy = clipboard.recv(), if view.is_some() => {
                 match copy {
                     Ok(text) => {
                         send(&mut wr, &ServerMsg::Clipboard(text)).await?;
@@ -1348,7 +1382,7 @@ async fn writer(
                 }
                 continue;
             }
-            res = changed.changed(), if attached.is_some() => {
+            res = changed.changed(), if view.is_some() => {
                 res?;
                 // A change after a quiet spell, like a key or a click, goes
                 // out at once; a burst of output is coalesced into one
@@ -1361,10 +1395,10 @@ async fn writer(
             }
         }
 
-        let Some(window) = attached else {
+        let Some(view) = view else {
             continue;
         };
-        let layout = srv.layout(window);
+        let layout = srv.layout(view);
         if sent_layout.as_ref() != Some(&layout) {
             proto::write_msg(&mut wr, &ServerMsg::Layout(layout.clone())).await?;
             sent_gen.retain(|id, _| layout.panes.iter().any(|r| r.id == *id));
@@ -1412,7 +1446,7 @@ mod tests {
 
     /// What a window shows: pane, columns, rows.
     fn panes(srv: &Server, window: WindowId) -> Vec<(PaneId, u16, u16)> {
-        let layout = srv.layout(window);
+        let layout = srv.layout(View::Window(window));
         layout
             .panes
             .iter()
@@ -1449,8 +1483,8 @@ mod tests {
         srv.split(Some(b), SplitDir::Horizontal).unwrap();
         assert_eq!(panes(&srv, a), [(1, 80, 24)], "the other window's layout");
         assert_eq!(panes(&srv, b).len(), 2);
-        assert_eq!(srv.layout(b).focused, Some(3));
-        assert_eq!(srv.layout(a).focused, Some(1));
+        assert_eq!(srv.layout(View::Window(b)).focused, Some(3));
+        assert_eq!(srv.layout(View::Window(a)).focused, Some(1));
         let ids = |w| -> Vec<_> {
             let inner = srv.inner.lock().unwrap();
             let session = inner.resolve(Some(w)).unwrap();
@@ -1466,7 +1500,10 @@ mod tests {
         let a = srv.attach_new(80, 24).unwrap();
         let b = srv.attach_new(80, 24).unwrap();
         srv.remove_pane(srv.pane(Some(a), None).unwrap().id);
-        assert!(srv.layout(a).panes.is_empty(), "its windows close");
+        assert!(
+            srv.layout(View::Window(a)).panes.is_empty(),
+            "its windows close"
+        );
         assert_eq!(panes(&srv, b).len(), 1);
         // Input still on its way from the closed window goes nowhere.
         assert!(srv.pane(Some(a), None).is_err());
@@ -1667,7 +1704,12 @@ mod tests {
     #[tokio::test]
     async fn window_sizes_are_kept_in_bounds() {
         let srv = server();
-        let size = |w| (srv.layout(w).cols, srv.layout(w).rows);
+        let size = |w| {
+            (
+                srv.layout(View::Window(w)).cols,
+                srv.layout(View::Window(w)).rows,
+            )
+        };
         let a = srv.attach_new(u16::MAX, u16::MAX).unwrap();
         assert_eq!(size(a), (proto::MAX_COLS, proto::MAX_ROWS));
         srv.resize(Some(a), 0, 0).unwrap();
@@ -1691,6 +1733,33 @@ mod tests {
         let read = proto::read_msg(rd);
         let msg = tokio::time::timeout(Duration::from_secs(5), read).await;
         msg.expect("a frame in time").unwrap().expect("a frame")
+    }
+
+    #[tokio::test]
+    async fn watching_a_session_leaves_it_as_it_is() {
+        let srv = server();
+        let a = srv.attach_new(100, 30).unwrap();
+        let session = session(&srv, a);
+        drop(guard(&srv, a));
+        let before = srv.sessions();
+        assert!(before[0].detached.is_some(), "to see that it stays so");
+
+        assert_eq!(srv.watched(None).unwrap(), session);
+        assert_eq!(srv.watched(Some(session)).unwrap(), session);
+        assert!(srv.watched(Some(session + 1)).is_err());
+        let (tx, mut rd) = writing(&srv);
+        tx.send(Out::Show(View::Session(session))).unwrap();
+        let ServerMsg::Layout(layout) = next(&mut rd).await else {
+            panic!("a layout first");
+        };
+        assert_eq!((layout.cols, layout.rows), (100, 30));
+        let ServerMsg::Screen(screen) = next(&mut rd).await else {
+            panic!("then the screen");
+        };
+        assert_eq!((screen.cols, screen.rows), (100, 30));
+        // Nothing of the session changed: no size, no window, no order.
+        assert_eq!(srv.sessions(), before);
+        assert_eq!(srv.status().windows, 0);
     }
 
     #[tokio::test]
