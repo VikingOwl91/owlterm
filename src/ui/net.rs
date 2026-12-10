@@ -38,35 +38,45 @@ struct Said {
 }
 
 impl Said {
-    fn note(&mut self, msg: &ClientMsg) {
+    /// Keeps `msg` if it is of that kind, and says whether it is.
+    fn note(&mut self, msg: &ClientMsg) -> bool {
         match msg {
             ClientMsg::Config(config) => self.config = Some(config.clone()),
             ClientMsg::Attach { cols, rows }
             | ClientMsg::Join { cols, rows, .. }
             | ClientMsg::Resize { cols, rows } => self.size = Some((*cols, *rows)),
-            _ => {}
+            _ => return false,
         }
+        true
     }
 }
 
 /// What the window wants sent, and what it has said so far.
-type Outbox = (mpsc::UnboundedReceiver<ClientMsg>, Said);
+struct Outbox {
+    out: mpsc::UnboundedReceiver<ClientMsg>,
+    said: Said,
+    /// What the last connection failed on: it goes first on the next.
+    unsent: Option<ClientMsg>,
+}
 
 /// Sends what the window says until told to stop or the connection
 /// fails, and gives the outbox back for the next connection. None once
 /// the window is gone.
 async fn send(
     mut wr: BoxWrite,
-    (mut out, mut said): Outbox,
+    mut outbox: Outbox,
     notices: Sender<NetEvent>,
     mut stop: oneshot::Receiver<()>,
 ) -> Option<Outbox> {
     loop {
-        let msg = tokio::select! {
-            msg = out.recv() => msg?,
-            _ = &mut stop => break,
+        let msg = match outbox.unsent.take() {
+            Some(msg) => msg,
+            None => tokio::select! {
+                msg = outbox.out.recv() => msg?,
+                _ = &mut stop => break,
+            },
         };
-        said.note(&msg);
+        let noted = outbox.said.note(&msg);
         match proto::write_msg(&mut wr, &msg).await {
             Ok(()) => {}
             // Not sent, and said so: dropping it quietly, or ending
@@ -78,10 +88,14 @@ async fn send(
                 };
                 let _ = notices.send(NetEvent::Notice(what.to_owned()));
             }
-            Err(_) => break,
+            Err(_) => {
+                // The next daemon hears what was noted anyway.
+                outbox.unsent = (!noted).then_some(msg);
+                break;
+            }
         }
     }
-    Some((out, said))
+    Some(outbox)
 }
 
 /// Connects to the daemon that took over and asks it for `session`, as
@@ -117,7 +131,11 @@ pub async fn network(
     ui: Sender<NetEvent>,
     out: mpsc::UnboundedReceiver<ClientMsg>,
 ) {
-    let mut outbox = (out, Said::default());
+    let mut outbox = Outbox {
+        out,
+        said: Said::default(),
+        unsent: None,
+    };
     let mut session = None;
     loop {
         let (stop, stopped) = oneshot::channel();
@@ -147,7 +165,7 @@ pub async fn network(
         outbox = back;
         // Keeps the QUIC endpoint of the old connection until the new
         // one stands.
-        conn = match rejoin(&target, session, &outbox.1).await {
+        conn = match rejoin(&target, session, &outbox.said).await {
             Ok(conn) => conn,
             Err(e) => {
                 let reason = format!("the daemon did not come back from its reload: {e:#}");
@@ -182,6 +200,13 @@ mod tests {
             .await
             .unwrap();
         stream
+    }
+
+    /// Ends the daemon's side for good. Dropped alone it lives on for a
+    /// moment in any child another test is just starting.
+    fn close(daemon: UnixStream) {
+        let daemon = daemon.into_std().unwrap();
+        daemon.shutdown(std::net::Shutdown::Both).unwrap();
     }
 
     fn bytes(msg: &ClientMsg) -> Vec<u8> {
@@ -255,7 +280,7 @@ mod tests {
         for msg in [ServerMsg::Session(7), ServerMsg::Pong, ServerMsg::Reloading] {
             proto::write_msg(&mut w.daemon, &msg).await.unwrap();
         }
-        drop(w.daemon);
+        close(w.daemon);
         // What the window is not shown: its session and the reload.
         assert!(matches!(
             heard(&w.events).await,
@@ -289,12 +314,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn what_a_closed_connection_did_not_take_goes_to_the_next() {
+        let (say, out) = mpsc::unbounded_channel();
+        let (ui, _events) = channel::channel();
+        let outbox = Outbox {
+            out,
+            said: Said::default(),
+            unsent: None,
+        };
+        let paste = |text: &str| ClientMsg::Paste(text.into());
+        // The daemon has closed, and the window does not know yet.
+        let (gone, daemon) = UnixStream::pair().unwrap();
+        close(daemon);
+        say.send(paste("typed")).unwrap();
+        let (_stop, stopped) = oneshot::channel();
+        let outbox = send(Box::new(gone), outbox, ui.clone(), stopped).await;
+
+        let (next, mut daemon) = UnixStream::pair().unwrap();
+        say.send(paste("later")).unwrap();
+        let (_stop, stopped) = oneshot::channel();
+        tokio::spawn(send(Box::new(next), outbox.unwrap(), ui, stopped));
+        assert_eq!(said(&mut daemon).await, bytes(&paste("typed")));
+        assert_eq!(said(&mut daemon).await, bytes(&paste("later")));
+    }
+
+    #[tokio::test]
     async fn a_daemon_that_just_ends_closes_the_window() {
         let mut w = window("ends").await;
         proto::write_msg(&mut w.daemon, &ServerMsg::Session(7))
             .await
             .unwrap();
-        drop(w.daemon);
+        close(w.daemon);
         let NetEvent::Closed(reason) = heard(&w.events).await else {
             panic!("not closed");
         };
@@ -308,7 +358,7 @@ mod tests {
         for msg in [ServerMsg::Session(7), ServerMsg::Reloading] {
             proto::write_msg(&mut w.daemon, &msg).await.unwrap();
         }
-        drop(w.daemon);
+        close(w.daemon);
         drop(w.listener);
         let closed = async {
             loop {
