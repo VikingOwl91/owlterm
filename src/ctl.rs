@@ -226,6 +226,9 @@ async fn watch(conn: &mut Conn, frames: usize) -> Result<()> {
                     text
                 );
             }
+            ServerMsg::Foreground { pane, programs } => {
+                outln!("foreground pane={pane} programs={programs:?}")
+            }
             _ => {}
         }
     }

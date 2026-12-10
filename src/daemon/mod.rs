@@ -1110,10 +1110,10 @@ async fn handle(
         Some(Request::Session) => {}
         None => bail!("unknown request"),
     }
-    if Bootstrap::OURS.agree(&peer).is_none() {
+    let Some(agreed) = Bootstrap::OURS.agree(&peer) else {
         wr.flush().await?;
         bail!("client speaks protocol {}", peer.range());
-    }
+    };
     match proto::read_msg::<_, ClientMsg>(&mut rd).await? {
         Some(ClientMsg::Hello { token }) => {
             if need_token && token.as_deref() != Some(srv.token.as_str()) {
@@ -1137,7 +1137,7 @@ async fn handle(
     // Keys whose press owlterm took, so their releases are dropped too.
     let mut consumed: Vec<Key> = Vec::new();
     let (tx, rx) = mpsc::unbounded_channel::<Out>();
-    let writer = tokio::spawn(writer(srv.clone(), wr, rx));
+    let writer = tokio::spawn(writer(srv.clone(), wr, rx, agreed.version));
 
     while let Some(msg) = proto::read_msg::<_, ClientMsg>(&mut rd).await? {
         let reply = |m: ServerMsg| {
@@ -1350,17 +1350,20 @@ async fn send(wr: &mut BoxWrite, msg: &ServerMsg) -> Result<Option<usize>> {
 
 /// Sends replies in order and, once attached, the latest layout and screens.
 /// Updates are latest-wins: a slow client skips frames instead of queueing
-/// them, so `yes` in a pane cannot flood it.
+/// them, so `yes` in a pane cannot flood it. `version` is the protocol the
+/// client speaks.
 async fn writer(
     srv: Arc<Server>,
     mut wr: BoxWrite,
     mut rx: mpsc::UnboundedReceiver<Out>,
+    version: u16,
 ) -> Result<()> {
     let mut changed = srv.changed.subscribe();
     let mut clipboard = srv.clipboard.subscribe();
     let mut view: Option<View> = None;
     let mut sent_layout: Option<Layout> = None;
     let mut sent_gen: HashMap<PaneId, u64> = HashMap::new();
+    let mut sent_programs: HashMap<PaneId, Vec<String>> = HashMap::new();
     let mut last_sent: Option<tokio::time::Instant> = None;
     // A screen too large for a frame was reported once.
     let mut reported = false;
@@ -1416,6 +1419,7 @@ async fn writer(
         if sent_layout.as_ref() != Some(&layout) {
             proto::write_msg(&mut wr, &ServerMsg::Layout(layout.clone())).await?;
             sent_gen.retain(|id, _| layout.panes.iter().any(|r| r.id == *id));
+            sent_programs.retain(|id, _| layout.panes.iter().any(|r| r.id == *id));
             sent_layout = Some(layout.clone());
         }
         for r in &layout.panes {
@@ -1432,6 +1436,15 @@ async fn writer(
                 {
                     eprintln!("pane {}: a screen of {size} bytes is not sent", r.id);
                 }
+            }
+            let programs = pane.foreground();
+            if version >= proto::FOREGROUND && sent_programs.get(&r.id) != Some(&programs) {
+                sent_programs.insert(r.id, programs.clone());
+                let foreground = ServerMsg::Foreground {
+                    pane: r.id,
+                    programs,
+                };
+                proto::write_msg(&mut wr, &foreground).await?;
             }
         }
     }
@@ -1734,12 +1747,20 @@ mod tests {
         assert_eq!(size(joined), (40, proto::MAX_ROWS));
     }
 
+    type Pipe = (mpsc::UnboundedSender<Out>, tokio::io::DuplexStream);
+
     /// A connection's writer on one end of a pipe: where to queue what it
-    /// sends, and where that arrives.
-    fn writing(srv: &Arc<Server>) -> (mpsc::UnboundedSender<Out>, tokio::io::DuplexStream) {
+    /// sends, and where that arrives. The client is one from before
+    /// `Foreground`, sent layouts and screens only.
+    fn writing(srv: &Arc<Server>) -> Pipe {
+        writing_to(srv, proto::WATCH)
+    }
+
+    /// Like `writing`, for a client that speaks protocol `version`.
+    fn writing_to(srv: &Arc<Server>, version: u16) -> Pipe {
         let (ours, theirs) = tokio::io::duplex(1 << 16);
         let (tx, rx) = mpsc::unbounded_channel();
-        tokio::spawn(writer(srv.clone(), Box::new(theirs), rx));
+        tokio::spawn(writer(srv.clone(), Box::new(theirs), rx, version));
         (tx, ours)
     }
 
@@ -1774,6 +1795,39 @@ mod tests {
         // Nothing of the session changed: no size, no window, no order.
         assert_eq!(srv.sessions(), before);
         assert_eq!(srv.status().windows, 0);
+    }
+
+    #[tokio::test]
+    async fn the_foreground_job_goes_to_clients_that_know_it() {
+        let srv = server();
+        let a = srv.attach_new(80, 24).unwrap();
+        let pane = panes(&srv, a)[0].0;
+        // Until the pane has looked, which takes output, it names none.
+        let (tx, mut rd) = writing_to(&srv, proto::FOREGROUND);
+        tx.send(Out::Show(View::Window(a))).unwrap();
+        assert!(matches!(next(&mut rd).await, ServerMsg::Layout(_)));
+        assert!(matches!(next(&mut rd).await, ServerMsg::Screen(_)));
+        let ServerMsg::Foreground { pane: of, programs } = next(&mut rd).await else {
+            panic!("the job after the first screen");
+        };
+        assert_eq!((of, programs), (pane, Vec::new()));
+        // cat echoes, which is output: the pane looks, and the change is
+        // sent though the job is the same.
+        srv.pane(None, Some(pane)).unwrap().write(b"x\n".to_vec());
+        let programs = loop {
+            if let ServerMsg::Foreground { programs, .. } = next(&mut rd).await {
+                break programs;
+            }
+        };
+        assert_eq!(programs, ["cat"]);
+
+        // An older client is sent none: it could not read the frame.
+        let (tx, mut rd) = writing(&srv);
+        tx.send(Out::Show(View::Window(a))).unwrap();
+        assert!(matches!(next(&mut rd).await, ServerMsg::Layout(_)));
+        assert!(matches!(next(&mut rd).await, ServerMsg::Screen(_)));
+        tx.send(Out::Msg(ServerMsg::Pong)).unwrap();
+        assert!(matches!(next(&mut rd).await, ServerMsg::Pong));
     }
 
     #[tokio::test]

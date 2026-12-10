@@ -12,8 +12,8 @@ pub type SessionId = u32;
 /// The newest protocol this build speaks. An additive change (a message
 /// appended) raises only this; senders check `Agreed::version` before using
 /// what the peer may not know. 10: sessions (`Join`, `Sessions`); 11:
-/// `Switch`; 12: `Watch`.
-pub const PROTOCOL: u16 = 12;
+/// `Switch`; 12: `Watch`; 13: `Foreground`.
+pub const PROTOCOL: u16 = 13;
 /// The first protocol with sessions; older daemons show every window the
 /// same panes.
 pub const SESSIONS: u16 = 10;
@@ -22,6 +22,8 @@ pub const SESSIONS: u16 = 10;
 pub const SWITCH: u16 = 11;
 /// The first protocol with `Watch`.
 pub const WATCH: u16 = 12;
+/// The first protocol with `Foreground`.
+pub const FOREGROUND: u16 = 13;
 /// The oldest protocol this build speaks. A change older peers cannot read
 /// raises it to `PROTOCOL`; the local socket is named after it, so daemons
 /// of different epochs run side by side. postcard is positional: changing
@@ -514,6 +516,14 @@ pub enum ServerMsg {
     /// The session the windows show now; None if no window of this daemon
     /// shows the pane, so the attach needs a window of its own.
     Switched(Option<SessionId>),
+    /// The programs of a pane's foreground job that read its terminal,
+    /// by process name, the job's leader first: what a window knows a
+    /// pane on `ssh` by. Sent with a pane's first screen and when they
+    /// change (`FOREGROUND`).
+    Foreground {
+        pane: PaneId,
+        programs: Vec<String>,
+    },
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -947,6 +957,14 @@ mod tests {
             ]
         );
         assert_eq!(msg, [17, 7, 1, 2, 1]);
+        let foreground = ServerMsg::Foreground {
+            pane: 7,
+            programs: vec!["ssh".into()],
+        };
+        assert_eq!(
+            postcard::to_stdvec(&foreground).unwrap(),
+            [11, 7, 1, 3, 115, 115, 104]
+        );
     }
 
     #[test]

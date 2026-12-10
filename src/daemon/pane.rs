@@ -4,6 +4,7 @@
 use std::fs::File;
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::unix::fs::MetadataExt;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -128,6 +129,8 @@ pub struct Pane {
     replies_queued: Arc<AtomicUsize>,
     master: Arc<AsyncFd<File>>,
     pid: u32,
+    /// The terminal's device number, as a program's standard input has it.
+    tty: u64,
     /// Requested size; applied once it has been stable for `RESIZE_SETTLE`.
     resize_req: watch::Sender<(u16, u16)>,
     /// Locked after `term`, never before.
@@ -136,6 +139,8 @@ pub struct Pane {
     palette: Mutex<Palette>,
     /// Lines of history the terminal keeps. Locked after `term`.
     history: Mutex<usize>,
+    /// The programs of the foreground job as last looked up.
+    foreground: Mutex<Vec<String>>,
 }
 
 /// How long a requested size must hold before the grid is reflowed and the
@@ -149,6 +154,17 @@ const RESIZE_SETTLE: std::time::Duration = std::time::Duration::from_millis(25);
 /// sent to the terminal), would queue them until the daemon ran out of
 /// memory, and it is not waiting for them.
 const MAX_REPLIES: usize = 64 << 10;
+
+/// The least time between two looks at the foreground job while a pane
+/// prints.
+const PROBE_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
+/// How long a job counts as new: it may still be about to exec, or to
+/// start what it wraps, so its processes are read on every look.
+const JOB_NEW: std::time::Duration = std::time::Duration::from_secs(1);
+/// How often the processes of a job that is not new are read again.
+const JOB_RESCAN: std::time::Duration = std::time::Duration::from_secs(2);
+/// The most programs of a job a pane names.
+const MAX_PROGRAMS: usize = 16;
 
 /// OSC 52 copies larger than this are dropped.
 const MAX_COPY: usize = 1 << 20;
@@ -186,6 +202,7 @@ impl Pane {
         set_cloexec(&pty.master)?;
         set_cloexec(&pty.slave)?;
         set_nonblocking(&pty.master)?;
+        let tty = File::from(pty.slave.try_clone()?).metadata()?.rdev();
 
         let mut cmd = tokio::process::Command::new(&opts.argv[0]);
         cmd.args(&opts.argv[1..]);
@@ -248,10 +265,12 @@ impl Pane {
             replies_queued: replies_queued.clone(),
             master: master.clone(),
             pid,
+            tty,
             resize_req: watch::channel((opts.cols, opts.rows)).0,
             search: Mutex::new(None),
             palette: Mutex::new(Palette::new(opts.config)),
             history: Mutex::new(term_options(opts.config).scrolling_history),
+            foreground: Mutex::default(),
         });
 
         let resizer = Arc::downgrade(&pane);
@@ -273,6 +292,40 @@ impl Pane {
                 if pane.apply_resize(cols, rows) {
                     resize_changed.send_modify(|g| *g += 1);
                 }
+            }
+        });
+
+        // Output is the cue to look at the foreground job: a program that
+        // starts or ends prints, or the shell does on its behalf. One cue
+        // waits while a look runs; the reader's end closes the channel.
+        let (cue_tx, mut cue_rx) = mpsc::channel::<()>(1);
+        let prober = Arc::downgrade(&pane);
+        let probe_changed = changed.clone();
+        tokio::spawn(async move {
+            let mut probe = Probe::default();
+            let mut again = false;
+            loop {
+                let cued = !std::mem::take(&mut again);
+                if cued && cue_rx.recv().await.is_none() {
+                    return;
+                }
+                let Some(pane) = prober.upgrade() else {
+                    return;
+                };
+                let group = pane.foreground_group();
+                // One more look without a cue: after output, as the echo
+                // of a command line comes before its job and the job may
+                // print nothing; at a job just started, as it may exec
+                // without printing.
+                again = cued || probe.group != group;
+                if let Some(programs) = probe.look(group, pane.pid, pane.tty).await
+                    && std::mem::replace(&mut *pane.foreground.lock().unwrap(), programs.clone())
+                        != programs
+                {
+                    probe_changed.send_modify(|g| *g += 1);
+                }
+                drop(pane);
+                tokio::time::sleep(PROBE_INTERVAL).await;
             }
         });
 
@@ -308,6 +361,7 @@ impl Pane {
                         drop(term);
                         pane.generation.fetch_add(1, Ordering::Relaxed);
                         changed.send_modify(|g| *g += 1);
+                        let _ = cue_tx.try_send(());
                     }
                     Err(_would_block) => continue,
                 }
@@ -590,48 +644,36 @@ impl Pane {
         true
     }
 
-    /// Whether process group `pgid` runs in the foreground: the command
-    /// typed last.
-    pub fn foreground_is(&self, pgid: u32) -> bool {
+    /// The process group in the foreground: the command typed last, or
+    /// the shell at its prompt.
+    fn foreground_group(&self) -> Option<u32> {
         // SAFETY: tcgetpgrp only reads the terminal's foreground group.
         let foreground = unsafe { libc::tcgetpgrp(self.master.get_ref().as_raw_fd()) };
-        u32::try_from(foreground) == Ok(pgid)
+        u32::try_from(foreground).ok()
+    }
+
+    /// Whether process group `pgid` runs in the foreground.
+    pub fn foreground_is(&self, pgid: u32) -> bool {
+        self.foreground_group() == Some(pgid)
+    }
+
+    /// The programs of the foreground job that read the terminal, by
+    /// process name, its leader first: `ssh`, or a script and what it
+    /// runs. As of the last look, which output prompts; empty before the
+    /// first.
+    pub fn foreground(&self) -> Vec<String> {
+        self.foreground.lock().unwrap().clone()
     }
 
     /// Whether the shell runs nothing but process `pid` and what that runs
     /// under: no other job, foreground or background, and nothing a job
     /// left behind.
     pub fn idle_but(&self, pid: u32) -> bool {
-        let Ok(procs) = std::fs::read_dir("/proc") else {
+        let Some(procs) = session_procs(self.pid) else {
             return false;
         };
-        // The processes of the shell's terminal session, by parent.
-        let mut parents = std::collections::HashMap::new();
-        for entry in procs.flatten() {
-            let Some(id) = entry
-                .file_name()
-                .to_str()
-                .and_then(|n| n.parse::<u32>().ok())
-            else {
-                continue;
-            };
-            // Gone meanwhile, or not ours to read.
-            let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
-                continue;
-            };
-            // After the command name in parentheses: state, ppid, pgrp, session.
-            let Some((_, rest)) = stat.rsplit_once(')') else {
-                continue;
-            };
-            let fields: Vec<&str> = rest.split_whitespace().collect();
-            let number = |i: usize| fields.get(i).and_then(|f| f.parse::<u32>().ok());
-            // The shell leads the session: its pid is the session's id.
-            if let (Some(ppid), Some(session)) = (number(1), number(3))
-                && session == self.pid
-            {
-                parents.insert(id, ppid);
-            }
-        }
+        let mut parents: std::collections::HashMap<u32, u32> =
+            procs.into_iter().map(|p| (p.pid, p.parent)).collect();
         // From `pid` up through the shell; whatever is left runs beside
         // it, and the shell itself is left unless `pid` runs under it.
         let mut at = pid;
@@ -1147,6 +1189,119 @@ fn advance(parser: &mut Processor, term: &mut Term<impl EventListener>, bytes: &
     let run = AssertUnwindSafe(|| parser.advance(&mut *term, bytes));
     if panic::catch_unwind(run).is_err() {
         *parser = Processor::new();
+    }
+}
+
+/// A process of a terminal session, as `/proc/PID/stat` has it.
+struct Proc {
+    pid: u32,
+    /// Its name as the kernel keeps it: the program's, cut to 15 bytes.
+    name: String,
+    parent: u32,
+    group: u32,
+}
+
+/// The processes of the terminal session `session`, whose leader's pid
+/// that is. None if `/proc` cannot be read.
+fn session_procs(session: u32) -> Option<Vec<Proc>> {
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir("/proc").ok()?.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|n| n.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        // Gone meanwhile, or not ours to read.
+        let Ok(stat) = std::fs::read(entry.path().join("stat")) else {
+            continue;
+        };
+        let stat = String::from_utf8_lossy(&stat);
+        // The name in parentheses, which may hold any character, then:
+        // state, ppid, pgrp, session.
+        let Some((head, rest)) = stat.rsplit_once(')') else {
+            continue;
+        };
+        let fields: Vec<&str> = rest.split_whitespace().collect();
+        let number = |i: usize| fields.get(i).and_then(|f| f.parse::<u32>().ok());
+        if let (Some(parent), Some(group), Some(of)) = (number(1), number(2), number(3))
+            && of == session
+        {
+            let name = head.split_once('(').map_or("", |(_, name)| name);
+            out.push(Proc {
+                pid,
+                name: name.to_owned(),
+                parent,
+                group,
+            });
+        }
+    }
+    Some(out)
+}
+
+/// Whether process `pid` has the terminal `tty` as its standard input, as
+/// far as can be told: another user's process, like one under sudo, does
+/// not show its files and counts as reading it.
+fn reads(pid: u32, tty: u64) -> bool {
+    match std::fs::metadata(format!("/proc/{pid}/fd/0")) {
+        Ok(input) => input.rdev() == tty,
+        Err(e) => e.kind() == std::io::ErrorKind::PermissionDenied,
+    }
+}
+
+/// The programs of process group `group` in `session` that read the
+/// terminal `tty`: the leader's name first, the others by pid, each once.
+/// Not the ssh under `git fetch`, which talks to git through pipes.
+fn job_programs(session: u32, group: u32, tty: u64) -> Option<Vec<String>> {
+    let mut procs = session_procs(session)?;
+    procs.retain(|p| p.group == group && reads(p.pid, tty));
+    procs.sort_by_key(|p| (p.pid != group, p.pid));
+    let mut names: Vec<String> = Vec::new();
+    for p in procs {
+        if names.len() < MAX_PROGRAMS && !names.contains(&p.name) {
+            names.push(p.name);
+        }
+    }
+    Some(names)
+}
+
+/// When a pane's foreground job was last looked up.
+#[derive(Default)]
+struct Probe {
+    group: Option<u32>,
+    /// When `group` came to the foreground.
+    since: Option<std::time::Instant>,
+    scanned: Option<std::time::Instant>,
+}
+
+impl Probe {
+    /// The programs of `group` in `session` on the terminal `tty`, read
+    /// from `/proc` if the job is another than at the last look, new, or
+    /// due again. None if they were not read.
+    async fn look(&mut self, group: Option<u32>, session: u32, tty: u64) -> Option<Vec<String>> {
+        let now = std::time::Instant::now();
+        if self.group != group {
+            (self.group, self.since) = (group, Some(now));
+        } else if let (Some(since), Some(scanned)) = (self.since, self.scanned) {
+            let every = if now - since < JOB_NEW {
+                PROBE_INTERVAL
+            } else {
+                JOB_RESCAN
+            };
+            if now - scanned < every {
+                return None;
+            }
+        }
+        self.scanned = Some(now);
+        let Some(group) = group else {
+            return Some(Vec::new());
+        };
+        // A few hundred small files: off the runtime's threads.
+        tokio::task::spawn_blocking(move || job_programs(session, group, tty))
+            .await
+            .ok()
+            .flatten()
     }
 }
 
@@ -1746,6 +1901,23 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         assert!(!pane.idle_but(pane.pid), "sleep runs beside it");
+        pane.hangup();
+    }
+
+    #[tokio::test]
+    async fn the_foreground_job_is_named_leader_first() {
+        // No job control in sh -c: the pipeline stays in sh's group, the
+        // one in the foreground. sleep reads the terminal; cat reads
+        // sleep and is not named.
+        let script = "echo a; sleep 30 | cat; :";
+        let pane = spawn_argv(&["/bin/sh", "-c", script].map(String::from));
+        for _ in 0..300 {
+            if pane.foreground().len() == 2 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(pane.foreground(), ["sh", "sleep"]);
         pane.hangup();
     }
 
