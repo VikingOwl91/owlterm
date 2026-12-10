@@ -31,7 +31,7 @@ use tokio::sync::{broadcast, mpsc, watch};
 
 use super::bindings::{self, Action, Jump};
 use super::search::Search;
-use super::{keys, state, xtversion};
+use super::{keys, osc, state, xtversion};
 use crate::palette::{Palette, dim};
 use crate::proto::{self, PaneId, Screen, Underline};
 
@@ -274,6 +274,10 @@ const MAX_PROGRAMS: usize = 16;
 
 /// OSC 52 copies larger than this are dropped.
 const MAX_COPY: usize = 1 << 20;
+/// The longest OSC sequence: such a copy in base64, which is a third
+/// longer, and room to spare. A longer copy that is cut short here is
+/// still too large, and not taken in part.
+const MAX_OSC: usize = 2 * MAX_COPY;
 
 /// An OSC 8 link with a longer target, or one past this many on a screen,
 /// is shown as plain text: a `Screen` has to fit a frame, and a target cut
@@ -490,6 +494,7 @@ impl Pane {
         tokio::spawn(async move {
             let mut parser: Processor = Processor::new();
             let mut xtversion = xtversion::Scanner::default();
+            let mut limit = osc::Limit::new(MAX_OSC);
             let mut buf = vec![0u8; 64 * 1024];
             loop {
                 // vte holds back a synchronized update until the program
@@ -524,12 +529,16 @@ impl Pane {
                         // queues in order with the replies vte produces.
                         let mut start = 0;
                         while let Some(len) = xtversion.find(&buf[start..n]) {
-                            advance(&mut parser, &mut term, &buf[start..start + len]);
+                            limit.pass(&buf[start..start + len], |bytes| {
+                                advance(&mut parser, &mut term, bytes)
+                            });
                             let reply = Reply::Text(xtversion::REPLY.to_owned());
                             replies.lock().push(reply);
                             start += len;
                         }
-                        advance(&mut parser, &mut term, &buf[start..n]);
+                        limit.pass(&buf[start..n], |bytes| {
+                            advance(&mut parser, &mut term, bytes)
+                        });
                     } else {
                         end_update(&mut parser, &mut term);
                     }
@@ -2359,6 +2368,42 @@ mod tests {
         }
         assert!(spans.iter().any(|s| s.end - s.start > 2));
         assert_eq!(spans, searched);
+    }
+
+    #[tokio::test]
+    async fn the_largest_copy_arrives_and_a_larger_one_not_in_part() {
+        // In base64, four letters for three bytes: just what is taken, and
+        // more than a sequence may hold.
+        let fits = MAX_COPY / 3;
+        let (clipboard, mut copies) = broadcast::channel(4);
+        for (groups, sync) in [(fits, ""), (fits, "\\033[?2026h"), (MAX_OSC, "")] {
+            let script = format!(
+                "printf '{sync}\\033]52;c;'; head -c {} /dev/zero | tr '\\0' Q; \
+                 printf '\\007\\033[?2026lafter'; sleep 30",
+                4 * groups
+            );
+            let argv = ["sh".to_string(), "-c".to_string(), script];
+            let (exited, _gone) = mpsc::unbounded_channel();
+            let opts = SpawnOpts {
+                argv: &argv,
+                cwd: None,
+                cols: 20,
+                rows: 4,
+                clipboard: &clipboard,
+                config: &Default::default(),
+                instance: "test",
+            };
+            let pane = Pane::spawn(1, opts, Arc::new(watch::channel(0).0), exited).unwrap();
+            for _ in 0..2000 {
+                if pane.text().contains("after") {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            assert_eq!(pane.text(), "after\n");
+            let copied = copies.try_recv().map(|(_, text)| text.len());
+            assert_eq!(copied.ok(), (groups == fits).then_some(3 * fits));
+        }
     }
 
     #[tokio::test]

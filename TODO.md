@@ -13,12 +13,6 @@ missing things is in [docs/limits.md](docs/limits.md).
 
 ## Fixes
 
-### Robustness
-
-- [ ] vte keeps an OSC sequence that never ends in memory, without a limit.
-
-This comes from reading the code and hasn't been reproduced.
-
 ### Small
 
 - [ ] `ctl key` knows F1 to F12, the protocol F1 to F35.

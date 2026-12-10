@@ -7,6 +7,7 @@ mod guesses;
 mod keys;
 mod layout;
 mod mouse;
+mod osc;
 mod pane;
 mod reload;
 mod search;
