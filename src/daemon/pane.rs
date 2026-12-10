@@ -5,7 +5,7 @@ use std::fs::File;
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::panic::{self, AssertUnwindSafe};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use alacritty_terminal::event::{Event, EventListener};
@@ -105,13 +105,23 @@ impl EventListener for Listener {
     }
 }
 
+/// Bytes on their way to the PTY.
+enum Input {
+    /// Typed, pasted or reported: what the user did.
+    Typed(Vec<u8>),
+    /// The terminal's answer to a query.
+    Reply(Vec<u8>),
+}
+
 pub struct Pane {
     pub id: PaneId,
     term: Mutex<Term<Listener>>,
     title: Arc<Mutex<String>>,
     /// Bumped on every change; clients compare it with what they last sent.
     pub generation: AtomicU64,
-    input: mpsc::UnboundedSender<Vec<u8>>,
+    input: mpsc::UnboundedSender<Input>,
+    /// Bytes of answers queued and not written yet.
+    replies_queued: Arc<AtomicUsize>,
     master: Arc<AsyncFd<File>>,
     pid: u32,
     /// Requested size; applied once it has been stable for `RESIZE_SETTLE`.
@@ -129,6 +139,12 @@ pub struct Pane {
 /// pixels; shells like fish redraw their prompt on every SIGWINCH while the
 /// grid re-wraps underneath them, which leaves stale prompt fragments.
 const RESIZE_SETTLE: std::time::Duration = std::time::Duration::from_millis(25);
+
+/// Answers queued for a program beyond this many bytes are dropped. One
+/// that asks and never reads, in raw mode (a query in a loop, a binary
+/// sent to the terminal), would queue them until the daemon ran out of
+/// memory, and it is not waiting for them.
+const MAX_REPLIES: usize = 64 << 10;
 
 /// OSC 52 copies larger than this are dropped.
 const MAX_COPY: usize = 1 << 20;
@@ -196,7 +212,8 @@ impl Pane {
             .with_context(|| format!("spawning {}", opts.argv[0]))?;
         let pid = child.id().unwrap_or(0);
 
-        let (input_tx, mut input_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (input_tx, mut input_rx) = mpsc::unbounded_channel::<Input>();
+        let replies_queued = Arc::new(AtomicUsize::new(0));
         let title = Arc::new(Mutex::new(String::new()));
         let replies = Arc::new(Mutex::new(Vec::new()));
         let listener = Listener {
@@ -223,6 +240,7 @@ impl Pane {
             title,
             generation: AtomicU64::new(1),
             input: input_tx,
+            replies_queued: replies_queued.clone(),
             master: master.clone(),
             pid,
             resize_req: watch::channel((opts.cols, opts.rows)).0,
@@ -280,7 +298,7 @@ impl Pane {
                         }
                         advance(&mut parser, &mut term, &buf[start..n]);
                         for reply in replies.lock().unwrap().drain(..) {
-                            pane.write(reply_text(reply, &term, &pane.palette()).into_bytes());
+                            pane.reply(reply_text(reply, &term, &pane.palette()).into_bytes());
                         }
                         drop(term);
                         pane.generation.fetch_add(1, Ordering::Relaxed);
@@ -296,7 +314,8 @@ impl Pane {
         // Input -> PTY.
         let wr_fd = master;
         tokio::spawn(async move {
-            while let Some(data) = input_rx.recv().await {
+            while let Some(input) = input_rx.recv().await {
+                let (Input::Typed(data) | Input::Reply(data)) = &input;
                 let mut rest = &data[..];
                 while !rest.is_empty() {
                     let Ok(mut guard) = wr_fd.writable().await else {
@@ -315,6 +334,9 @@ impl Pane {
                         Err(_would_block) => continue,
                     }
                 }
+                if let Input::Reply(data) = &input {
+                    replies_queued.fetch_sub(data.len(), Ordering::Relaxed);
+                }
             }
         });
 
@@ -327,7 +349,17 @@ impl Pane {
     }
 
     pub fn write(&self, data: Vec<u8>) {
-        let _ = self.input.send(data);
+        let _ = self.input.send(Input::Typed(data));
+    }
+
+    /// Queues the answer to a query, unless `MAX_REPLIES` already wait.
+    fn reply(&self, data: Vec<u8>) {
+        let queued = self.replies_queued.fetch_add(data.len(), Ordering::Relaxed);
+        if queued > MAX_REPLIES {
+            self.replies_queued.fetch_sub(data.len(), Ordering::Relaxed);
+            return;
+        }
+        let _ = self.input.send(Input::Reply(data));
     }
 
     /// Pastes into the search query while one is typed, otherwise to the
@@ -1237,6 +1269,28 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         panic!("no {text:?} on screen: {:?}", pane.text());
+    }
+
+    #[tokio::test]
+    async fn answers_nobody_reads_do_not_pile_up() {
+        // Raw mode again: the terminal stops taking them, and they queue.
+        let pane = pane_running("stty raw -echo; printf ready; sleep 30");
+        shows(&pane, "ready").await;
+        for _ in 0..100 {
+            for _ in 0..1000 {
+                pane.reply(b"\x1b[?62;c".to_vec());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        let queued = pane.replies_queued.load(Ordering::Relaxed);
+        assert!(queued > 0, "the terminal took it all: nothing was tested");
+        assert!(queued <= MAX_REPLIES + 16, "{queued} bytes queued");
+        pane.hangup();
+        // A program that reads gets its answers, and the count goes back.
+        let pane = pane_running("cat");
+        pane.reply(b"answer\n".to_vec());
+        shows(&pane, "answer").await;
+        assert_eq!(pane.replies_queued.load(Ordering::Relaxed), 0);
     }
 
     #[tokio::test]
