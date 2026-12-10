@@ -7,6 +7,7 @@ use std::path::PathBuf;
 
 use serde::Deserialize;
 
+use super::render::Mark;
 use crate::proto::{CursorShape, TermConfig};
 
 #[derive(Deserialize, Debug, Default)]
@@ -17,6 +18,7 @@ pub struct Config {
     pub colors: Colors,
     pub scrollback: Scrollback,
     pub cursor: Cursor,
+    pub remote: Remote,
 }
 
 #[derive(Deserialize, Debug, Default)]
@@ -100,6 +102,42 @@ pub enum CursorStyle {
     Beam,
     Underline,
 }
+
+/// How a pane that runs on another machine is marked.
+#[derive(Deserialize, Debug, Default)]
+#[serde(deny_unknown_fields, default)]
+pub struct Remote {
+    pub indicator: Option<Indicator>,
+    pub color: Option<Rgb>,
+    /// The programs that put a pane on another machine, by process name.
+    pub programs: Option<Vec<String>>,
+}
+
+#[derive(Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Indicator {
+    None,
+    /// What it runs through, in the pane's top right corner.
+    Badge,
+    /// A line around the pane.
+    Frame,
+    Both,
+}
+
+/// `remote.programs` unless configured.
+const REMOTE_PROGRAMS: [&str; 7] = [
+    "ssh",
+    "slogin",
+    "mosh-client",
+    "et",
+    "telnet",
+    "rlogin",
+    "rsh",
+];
+/// `remote.color` unless configured: 7:1 on the default background.
+const REMOTE_COLOR: u32 = 0xff8700;
+/// The kernel keeps this much of a process name, in bytes.
+const PROCESS_NAME: usize = 15;
 
 /// A colour written `"#rrggbb"`.
 #[derive(Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
@@ -185,6 +223,10 @@ impl Config {
         if let Some(lines) = config.scrollback.lines {
             check(lines <= 100_000, "scrollback.lines", "0 to 100000")?;
         }
+        if let Some(programs) = &config.remote.programs {
+            let named = programs.iter().all(|p| !p.is_empty() && !p.contains('/'));
+            check(named, "remote.programs", "program names, not paths")?;
+        }
         Ok(config)
     }
 
@@ -194,6 +236,31 @@ impl Config {
             Some(CursorStyle::Block) | None => CursorShape::Block,
             Some(CursorStyle::Beam) => CursorShape::Beam,
             Some(CursorStyle::Underline) => CursorShape::Underline,
+        }
+    }
+
+    /// How panes on another machine are marked, None for not at all.
+    pub fn mark(&self) -> Option<Mark> {
+        let (badge, frame) = match self.remote.indicator {
+            Some(Indicator::None) => return None,
+            Some(Indicator::Badge) | None => (true, false),
+            Some(Indicator::Frame) => (false, true),
+            Some(Indicator::Both) => (true, true),
+        };
+        Some(Mark {
+            badge,
+            frame,
+            color: self.remote.color.map_or(REMOTE_COLOR, |Rgb(v)| v),
+        })
+    }
+
+    /// The programs that put a pane on another machine, as the daemon
+    /// names them: the kernel cuts process names short.
+    pub fn remote_programs(&self) -> Vec<String> {
+        let cut = |name: &String| name[..name.floor_char_boundary(PROCESS_NAME)].to_owned();
+        match &self.remote.programs {
+            Some(names) => names.iter().map(cut).collect(),
+            None => REMOTE_PROGRAMS.map(String::from).to_vec(),
         }
     }
 
@@ -271,6 +338,33 @@ mod tests {
         assert_eq!(term.ansi[1], Some(0xdd6666));
         assert_eq!(term.ansi[15], Some(0xffffff));
         assert_eq!(term.scrollback, Some(10_000));
+    }
+
+    #[test]
+    fn remote_panes_are_known_by_their_programs() {
+        let config = Config::parse("").unwrap();
+        let mark = config.mark().expect("a badge unless turned off");
+        assert!(mark.badge && !mark.frame);
+        let programs = config.remote_programs();
+        assert!(
+            programs.contains(&"ssh".to_owned()) && programs.contains(&"mosh-client".to_owned())
+        );
+        let config = Config::parse(
+            "[remote]\nindicator = \"both\"\ncolor = \"#00ff00\"\n\
+             programs = [\"kubectl\", \"a-name-of-more-than-15-bytes\"]\n",
+        )
+        .unwrap();
+        let mark = config.mark().unwrap();
+        assert!(mark.badge && mark.frame);
+        assert_eq!(mark.color, 0x00ff00);
+        assert_eq!(config.remote_programs(), ["kubectl", "a-name-of-more-"]);
+        let off = Config::parse("[remote]\nindicator = \"none\"\n").unwrap();
+        assert_eq!(off.mark(), None);
+        let err = Config::parse("[remote]\nprograms = [\"/usr/bin/ssh\"]\n").unwrap_err();
+        assert_eq!(
+            err.line,
+            "config.toml: remote.programs must be program names, not paths"
+        );
     }
 
     #[test]

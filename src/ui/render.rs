@@ -14,8 +14,8 @@ use swash::{CacheKey, FontRef};
 use super::links::Cells;
 use crate::palette::Palette;
 use crate::proto::{
-    CursorShape, FLAG_BOLD, FLAG_ITALIC, FLAG_WIDE, Layout, PaneId, PaneRect, Screen, SpanKind,
-    Underline,
+    CursorShape, FLAG_BOLD, FLAG_ITALIC, FLAG_WIDE, Layout, MODE_VI, PaneId, PaneRect, Screen,
+    SpanKind, Underline,
 };
 
 /// Space around the grid, in logical pixels, unless configured.
@@ -428,6 +428,44 @@ pub struct Look {
     pub alpha: u8,
     /// Unless the program chose one.
     pub cursor: CursorShape,
+    /// How panes on another machine are marked, if at all.
+    pub mark: Option<Mark>,
+}
+
+/// The mark of a pane that runs on another machine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Mark {
+    /// A label in the pane's top right corner: what it runs through.
+    pub badge: bool,
+    /// A line around the pane.
+    pub frame: bool,
+    pub color: u32,
+}
+
+/// Black or white, whichever reads better on `color`: at least 4.5:1.
+fn text_on(color: u32) -> u32 {
+    let linear = |shift: u32| {
+        let c = f64::from((color >> shift) & 0xff) / 255.0;
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let luminance = 0.2126 * linear(16) + 0.7152 * linear(8) + 0.0722 * linear(0);
+    // Where black and white contrast alike.
+    if luminance > 0.179 {
+        0x000000
+    } else {
+        0xffffff
+    }
+}
+
+/// The row a pane's badge is on: the first, or the second while the
+/// daemon's scroll marker has that corner.
+fn badge_row(screen: &Screen) -> u32 {
+    let marker = screen.offset > 0 || screen.modes & MODE_VI != 0;
+    u32::from(marker && screen.rows > 1)
 }
 
 /// What changes without a new screen.
@@ -439,9 +477,19 @@ pub struct Overlay {
     pub focused: bool,
     /// The link under the pointer: its pane, rows and columns.
     pub hover: Option<(PaneId, Cells)>,
+    /// The panes that run on another machine, and through what.
+    pub remote: Vec<(PaneId, String)>,
 }
 
 impl Overlay {
+    /// What `pane` runs through, if on another machine.
+    fn remote(&self, pane: PaneId) -> Option<&str> {
+        self.remote
+            .iter()
+            .find(|(p, _)| *p == pane)
+            .map(|(_, through)| through.as_str())
+    }
+
     /// The columns of `row` in `pane` the pointer's link covers.
     fn hovered(&self, pane: PaneId, row: u16) -> impl Iterator<Item = &Range<u16>> {
         self.hover
@@ -585,7 +633,14 @@ impl Canvas {
                 cursor_visible: overlay.visible,
                 shape: look.cursor,
                 overlay,
+                mark: look.mark.zip(overlay.remote(rect.id)),
             };
+            // The mark lies over every row, and the badge moves with the
+            // scroll marker.
+            let remote_changed = previous
+                .as_ref()
+                .is_some_and(|d| d.overlay.remote(rect.id) != overlay.remote(rect.id));
+            let badge_moved = old.is_some_and(|o| badge_row(o) != badge_row(screen));
             let cursor_row = |r: u32| screen.cursor.is_some_and(|k| u32::from(k.row) == r);
             let hover_changed = |r: u16| {
                 previous.as_ref().is_some_and(|d| {
@@ -599,6 +654,8 @@ impl Canvas {
             let changed: Vec<bool> = (0..pane.rows)
                 .map(|r| {
                     row_changed(old, screen, r as u16)
+                        || remote_changed
+                        || (badge_moved && r < 2)
                         || (cursor_changed && cursor_row(r))
                         || hover_changed(r as u16)
                 })
@@ -857,6 +914,8 @@ struct Pane<'a> {
     /// Unless the program chose one.
     shape: CursorShape,
     overlay: &'a Overlay,
+    /// It runs on another machine: how to mark that, and through what.
+    mark: Option<(Mark, &'a str)>,
 }
 
 impl Pane<'_> {
@@ -897,6 +956,28 @@ impl Pane<'_> {
                 line,
                 0x808080,
             );
+        }
+        self.draw_mark(frame, glyphs, r, line);
+    }
+
+    /// The part of the pane's mark in row `r`'s band, over the text.
+    fn draw_mark(&self, frame: &mut Frame, glyphs: &mut Glyphs, r: u32, line: u32) {
+        let Some((mark, through)) = self.mark else {
+            return;
+        };
+        let (cw, ch) = (glyphs.cell_w, glyphs.cell_h);
+        // A cell of margin on each side of the label.
+        let room = (self.cols as usize).saturating_sub(2);
+        if mark.badge && r == badge_row(self.screen) && room > 0 {
+            let label = fit(through, room);
+            let cells = label.chars().count() as u32 + 2;
+            let (x, y) = (self.x0 + (self.cols - cells) * cw, self.y0 + r * ch);
+            frame.fill(x, y, cells * cw, ch, mark.color);
+            draw_line(frame, glyphs, x + cw, y, &label, text_on(mark.color));
+        }
+        if mark.frame {
+            let (w, h) = (self.cols * cw, self.rows * ch);
+            frame.outline(self.x0, self.y0, w, h, 2 * line, mark.color);
         }
     }
 
@@ -1107,6 +1188,7 @@ mod tests {
         visible: true,
         focused: true,
         hover: None,
+        remote: Vec::new(),
     };
 
     fn screen(pane: PaneId, lines: &[&str], cursor: (u16, u16)) -> Screen {
@@ -1204,6 +1286,7 @@ mod tests {
             palette: Palette::default(),
             alpha: 255,
             cursor: CursorShape::Block,
+            mark: None,
         };
         let mut partial = Canvas::default();
         partial.resize(w, h);
@@ -1236,6 +1319,107 @@ mod tests {
     }
 
     #[test]
+    fn a_remote_pane_is_marked_and_the_mark_goes_with_it() {
+        let Ok(mut glyphs) = Glyphs::load(16.0, None) else {
+            return eprintln!("no font, skipped");
+        };
+        let layout = Layout {
+            cols: 12,
+            rows: 4,
+            focused: Some(1),
+            panes: vec![PaneRect {
+                id: 1,
+                x: 0,
+                y: 0,
+                cols: 12,
+                rows: 4,
+            }],
+        };
+        let screens = HashMap::from([(1, screen(1, &["one", "two", "three", "four"], (0, 3)))]);
+        let (cw, ch) = (glyphs.cell_w, glyphs.cell_h);
+        let color = 0xff8700;
+        let look = |badge, frame| Look {
+            pad: 0,
+            window_bg: WINDOW_BG,
+            palette: Palette::default(),
+            alpha: 255,
+            cursor: CursorShape::Block,
+            mark: Some(Mark {
+                badge,
+                frame,
+                color,
+            }),
+        };
+        let remote = Overlay {
+            remote: vec![(1, "ssh".into())],
+            ..ON
+        };
+        let at = |canvas: &Canvas, x: u32, y: u32| canvas.px[(y * canvas.width + x) as usize];
+        let mark = OPAQUE | color;
+        let mut canvas = Canvas::default();
+        canvas.resize(12 * cw, 4 * ch);
+        // A local pane has none, whatever the config says.
+        canvas.draw(
+            &mut glyphs,
+            &look(true, true),
+            Some(&layout),
+            &screens,
+            None,
+            &ON,
+        );
+        let local = canvas.px.clone();
+        assert!(!local.contains(&mark));
+
+        // The badge: "ssh" and a cell on each side, at the end of row 0,
+        // in black on the colour.
+        let both = look(true, true);
+        let damage = canvas.draw(&mut glyphs, &both, Some(&layout), &screens, None, &remote);
+        assert_eq!(damage.len(), 4, "every row, for the frame");
+        assert_eq!(at(&canvas, 7 * cw, ch / 2), mark);
+        assert_ne!(at(&canvas, 7 * cw - 1, ch / 2), mark);
+        let label = (0..ch).flat_map(|y| (8 * cw..11 * cw).map(move |x| (x, y)));
+        assert!(label.clone().any(|(x, y)| at(&canvas, x, y) == OPAQUE));
+        // The frame: two pixels on every edge.
+        for (x, y) in [
+            (0, 2 * ch),
+            (1, 2 * ch),
+            (5 * cw, 4 * ch - 1),
+            (12 * cw - 2, 3 * ch),
+        ] {
+            assert_eq!(at(&canvas, x, y), mark, "{x},{y}");
+        }
+        assert_ne!(at(&canvas, 2, 2 * ch), mark);
+        // Drawn row by row as it is in one go.
+        let mut full = Canvas::default();
+        full.resize(12 * cw, 4 * ch);
+        full.draw(&mut glyphs, &both, Some(&layout), &screens, None, &remote);
+        assert!(canvas.px == full.px, "partial redraw differs");
+
+        // Scrolled back, the daemon's marker has the corner: the badge
+        // is a row down, and the first row shows its text again.
+        let mut scrolled = screens.clone();
+        scrolled.get_mut(&1).unwrap().offset = 1;
+        let badge = look(true, false);
+        canvas.draw(&mut glyphs, &badge, Some(&layout), &screens, None, &remote);
+        let damage = canvas.draw(&mut glyphs, &badge, Some(&layout), &scrolled, None, &remote);
+        assert_eq!(
+            damage.len(),
+            3,
+            "the rows it left and went to, and the next"
+        );
+        assert_ne!(at(&canvas, 7 * cw, ch / 2), mark);
+        assert_eq!(at(&canvas, 7 * cw, ch + ch / 2), mark);
+
+        // Back on this machine, nothing of the mark is left.
+        canvas.draw(&mut glyphs, &both, Some(&layout), &screens, None, &remote);
+        canvas.draw(&mut glyphs, &both, Some(&layout), &screens, None, &ON);
+        assert!(canvas.px == local, "the mark left a trace");
+        // Light text on a dark colour.
+        assert_eq!(text_on(0x202060), 0xffffff);
+        assert_eq!(text_on(color), 0x000000);
+    }
+
+    #[test]
     fn opacity_leaves_text_and_coloured_backgrounds_opaque() {
         let Ok(mut glyphs) = Glyphs::load(16.0, None) else {
             return eprintln!("no font, skipped");
@@ -1260,6 +1444,7 @@ mod tests {
             palette: Palette::default(),
             alpha: 0x80,
             cursor: CursorShape::Block,
+            mark: None,
         };
         let mut canvas = Canvas::default();
         canvas.resize(200, 40);
@@ -1303,6 +1488,7 @@ mod tests {
             palette: Palette::default(),
             alpha: 255,
             cursor,
+            mark: None,
         };
         let (cw, ch) = (glyphs.cell_w, glyphs.cell_h);
         let draw = |glyphs: &mut Glyphs, shape, state: Overlay| {
@@ -1344,6 +1530,7 @@ mod tests {
             visible: false,
             focused: false,
             hover: None,
+            remote: Vec::new(),
         };
         let hollow = draw(&mut glyphs, CursorShape::Beam, unfocused);
         let edge = hollow.px[((ch + ch / 2) * hollow.width + 2 * cw) as usize];
@@ -1390,6 +1577,7 @@ mod tests {
             palette: Palette::default(),
             alpha: 255,
             cursor: CursorShape::Block,
+            mark: None,
         };
         let (cw, ch) = (glyphs.cell_w, glyphs.cell_h);
         let mut canvas = Canvas::default();
@@ -1467,6 +1655,7 @@ mod tests {
             palette: Palette::default(),
             alpha: 255,
             cursor: CursorShape::Block,
+            mark: None,
         };
         let (cw, ch) = (glyphs.cell_w, glyphs.cell_h);
         let mut canvas = Canvas::default();
@@ -1570,6 +1759,7 @@ mod tests {
             palette: Palette::default(),
             alpha: 255,
             cursor: CursorShape::Block,
+            mark: None,
         };
         let (cw, ch) = (glyphs.cell_w, glyphs.cell_h);
         let screens = HashMap::from([(1, screen)]);

@@ -53,3 +53,15 @@ lines = 10000
 style = "block"  # "block", "beam" or "underline"
 # Blinking stops 5 seconds after the last key or output.
 blink = false
+
+[remote]
+# How a pane that runs on another machine is marked: "badge" names what it
+# runs through (like ssh) in the pane's top right corner, "frame" draws a
+# line around the pane, "both" does both, "none" neither.
+indicator = "badge"
+# Of the badge and the frame. The badge's text is black or white,
+# whichever reads better on it.
+color = "#ff8700"
+# A pane runs on another machine while one of these reads its terminal.
+# Process names as `ps -o comm` prints them, not paths.
+programs = ["ssh", "slogin", "mosh-client", "et", "telnet", "rlogin", "rsh"]

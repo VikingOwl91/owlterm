@@ -98,7 +98,7 @@ protocol 11) or outside owlterm, `attach` opens a window as before.
 `owlterm ctl` commands without `--pane` go to the session a window last
 used (marked `*` in `ctl sessions`). `ctl watch` shows that session
 without being a window of it: the session keeps its size and stays
-detached if it was. A daemon from before protocol 12 knows windows only,
+detached if it was. It also prints each pane's foreground programs. A daemon from before protocol 12 knows windows only,
 and there `ctl watch` sets the session to 80x24 and says so.
 
 `-e` and `--cwd` windows are different: they get a private daemon (socket
@@ -241,9 +241,25 @@ defaults. What works:
 | `scrollback.lines` | history per pane, up to 100000 |
 | `cursor.style` | `"block"`, `"beam"` or `"underline"`, unless a program asks for another (DECSCUSR, `CSI Ps SP q`) |
 | `cursor.blink` | blink, unless a program says otherwise; it stops 5 seconds after the last key or output |
+| `remote.indicator` | how a pane on another machine is marked: `"badge"` (the default), `"frame"`, `"both"` or `"none"` |
+| `remote.color` | of the badge and the frame, `#ff8700` by default |
+| `remote.programs` | the programs that put a pane on another machine, by process name |
 
 A pane without the focus, or a window without the keyboard, shows the
 cursor as a hollow block.
+
+A pane that runs on another machine is marked, so a shell on a server is
+not taken for a local one. It counts as remote while one of
+`remote.programs` (`ssh`, `mosh-client`, `telnet` and a few more) is in
+its foreground job and reads the terminal: `ssh host`, also under `sudo`
+or a wrapper script, but not the `ssh` that `git fetch` runs. The badge
+names the program in the pane's top right corner, a row lower while the
+scroll marker is there; the frame is a line around the pane. In a window
+on a daemon elsewhere (`--quic` to an address other than loopback) every
+pane is marked, with that address. The daemon looks at the foreground job
+when the pane prints and a quarter of a second later, so the mark comes
+as the program starts and goes with the local prompt. It needs a daemon of
+protocol 13.
 
 An unknown key or a wrong type
 prints the error with its line, a value out of range names the key; either
@@ -267,6 +283,11 @@ settings when it attaches, so a remote daemon follows the local file.
 Programs asking for the colours (OSC 4, 10, 11) get the configured ones.
 
 ## PoC limits
+
+- A remote shell is known by the program in the pane's foreground, not by
+  where the shell runs: `ssh` inside a local tmux or screen is not marked,
+  nor is a daemon reached through a forwarded loopback port, and the
+  badge names the program, not the host.
 
 - A detached session ends only with its last shell: attach and `exit`, as
   there is no command to end one. A daemon from before sessions (protocol

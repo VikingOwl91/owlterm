@@ -102,6 +102,17 @@ fn alpha(config: &config::Config) -> u8 {
     (config.window.opacity.unwrap_or(1.0) * 255.0).round() as u8
 }
 
+/// What a pane runs through if it is on another machine: the first
+/// program of its foreground `job` that is one of `remote`, or else the
+/// daemon's `host`, set when that is another machine.
+fn runs_through<'a>(
+    job: &'a [String],
+    remote: &[String],
+    host: Option<&'a String>,
+) -> Option<&'a String> {
+    job.iter().find(|p| remote.contains(p)).or(host)
+}
+
 /// The window background from the config.
 fn window_bg(config: &config::Config) -> u32 {
     config
@@ -187,6 +198,11 @@ pub fn run(paths: Paths, args: UiArgs) -> Result<()> {
         .map(|n| n.replacen("older", "Older", 1))
         .collect();
     let target = args.conn.target(&paths);
+    // A daemon on another machine: everything it runs is there.
+    let daemon_host = match &target {
+        Target::Quic { addr, .. } if !addr.ip().is_loopback() => Some(addr.ip().to_string()),
+        _ => None,
+    };
     let mut conn = rt.block_on(client::connect(&target))?;
     // Which session, before a window shows up for one that is not there.
     let join = match args.attach {
@@ -303,6 +319,10 @@ pub fn run(paths: Paths, args: UiArgs) -> Result<()> {
         blur,
         cursor_shape: config.cursor_shape(),
         cursor_blink: config.cursor.blink.unwrap_or(false),
+        mark: config.mark(),
+        remote_programs: config.remote_programs(),
+        daemon_host,
+        foreground: HashMap::new(),
         focused: false,
         blink: Blink::default(),
         opaque: None,
@@ -473,6 +493,14 @@ struct App {
     /// The cursor unless a program chooses (DECSCUSR).
     cursor_shape: CursorShape,
     cursor_blink: bool,
+    /// How panes on another machine are marked, if at all.
+    mark: Option<render::Mark>,
+    /// The programs that put a pane on another machine.
+    remote_programs: Vec<String>,
+    /// The daemon's address, if it runs on another machine.
+    daemon_host: Option<String>,
+    /// The programs of each pane's foreground job.
+    foreground: HashMap<PaneId, Vec<String>>,
     /// The window has the keyboard.
     focused: bool,
     blink: Blink,
@@ -531,6 +559,8 @@ impl App {
                 }
                 self.screens
                     .retain(|id, _| layout.panes.iter().any(|r| r.id == *id));
+                self.foreground
+                    .retain(|id, _| layout.panes.iter().any(|r| r.id == *id));
                 self.layout = Some(layout);
                 self.update_hover();
             }
@@ -547,6 +577,9 @@ impl App {
                 }
                 // The text under the pointer may have changed.
                 self.update_hover();
+            }
+            ServerMsg::Foreground { pane, programs } => {
+                self.foreground.insert(pane, programs);
             }
             ServerMsg::Error(e) => {
                 eprintln!("owlterm: daemon: {e}");
@@ -596,6 +629,19 @@ impl App {
         }
     }
 
+    /// The panes shown that run on another machine, each with what it
+    /// runs through.
+    fn remote_panes(&self) -> Vec<(PaneId, String)> {
+        let panes = self.layout.iter().flat_map(|l| &l.panes);
+        panes
+            .filter_map(|rect| {
+                let job = self.foreground.get(&rect.id).map_or(&[][..], Vec::as_slice);
+                let through = runs_through(job, &self.remote_programs, self.daemon_host.as_ref())?;
+                Some((rect.id, through.clone()))
+            })
+            .collect()
+    }
+
     fn request_redraw(&mut self) {
         self.dirty = true;
         if self.configured && !self.frame_pending {
@@ -614,11 +660,13 @@ impl App {
             palette: self.palette,
             alpha: self.alpha,
             cursor: self.cursor_shape,
+            mark: self.mark,
         };
         let overlay = render::Overlay {
             visible: self.blink.on,
             focused: self.focused,
             hover: self.pointer.hover(),
+            remote: self.remote_panes(),
         };
         let damage = self.canvas.draw(
             &mut self.glyphs,
@@ -1043,6 +1091,8 @@ impl App {
         self.blur_wanted = config.window.blur.unwrap_or(false);
         self.cursor_shape = config.cursor_shape();
         self.cursor_blink = config.cursor.blink.unwrap_or(false);
+        self.mark = config.mark();
+        self.remote_programs = config.remote_programs();
         self.restart_blink();
         self.send(ClientMsg::Config(config.term()));
         self.canvas.invalidate();
@@ -1278,3 +1328,26 @@ impl Dispatch<wl_callback::WlCallback, KeyboardReleased> for App {
     }
 }
 smithay_client_toolkit::delegate_dispatch2!(App);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pane_runs_through_its_remote_program_or_the_daemons_host() {
+        let names = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let remote = names(&["ssh", "mosh-client"]);
+        let host = "192.0.2.7".to_owned();
+        let through =
+            |job: &[&str], host: Option<&String>| runs_through(&names(job), &remote, host).cloned();
+        // A local daemon: only a remote program in the job counts,
+        // also behind what started it.
+        assert_eq!(through(&["fish"], None), None);
+        assert_eq!(through(&[], None), None);
+        assert_eq!(through(&["sudo", "ssh"], None).as_deref(), Some("ssh"));
+        // A daemon elsewhere: every pane, and ssh from there by name.
+        assert_eq!(through(&["fish"], Some(&host)), Some(host.clone()));
+        assert_eq!(through(&[], Some(&host)), Some(host.clone()));
+        assert_eq!(through(&["ssh"], Some(&host)).as_deref(), Some("ssh"));
+    }
+}
