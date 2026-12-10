@@ -728,12 +728,31 @@ pub struct PaneInfo {
     pub focused: bool,
 }
 
+/// A frame over the limit, with its size. Neither side reads one, so
+/// neither sends one: nothing of it has gone out and the stream is whole.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameTooLarge(pub usize);
+
+impl std::fmt::Display for FrameTooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let FrameTooLarge(len) = self;
+        write!(f, "frame of {len} bytes exceeds the {MAX_FRAME} byte limit")
+    }
+}
+
+impl std::error::Error for FrameTooLarge {}
+
+/// Writes one frame. A message too large for one fails with
+/// `FrameTooLarge` before anything is written.
 pub async fn write_msg<W, T>(w: &mut W, msg: &T) -> Result<()>
 where
     W: AsyncWrite + Unpin + ?Sized,
     T: Serialize,
 {
     let buf = postcard::to_stdvec(msg)?;
+    if buf.len() > MAX_FRAME {
+        return Err(FrameTooLarge(buf.len()).into());
+    }
     w.write_u32(buf.len() as u32).await?;
     w.write_all(&buf).await?;
     w.flush().await?;
@@ -753,7 +772,7 @@ where
         Err(e) => return Err(e.into()),
     };
     if len > MAX_FRAME {
-        bail!("frame of {len} bytes exceeds the {MAX_FRAME} byte limit");
+        return Err(FrameTooLarge(len).into());
     }
     let mut buf = vec![0; len];
     r.read_exact(&mut buf).await?;
@@ -915,6 +934,23 @@ mod tests {
             ]
         );
         assert_eq!(msg, [17, 7, 1, 2, 1]);
+    }
+
+    #[tokio::test]
+    async fn a_frame_too_large_is_not_sent() {
+        let (mut a, mut b) = tokio::io::duplex(1024);
+        let paste = ClientMsg::Paste("x".repeat(MAX_FRAME));
+        let refused = write_msg(&mut a, &paste).await.unwrap_err();
+        let size = refused.downcast_ref::<FrameTooLarge>().expect("too large");
+        assert!(size.0 > MAX_FRAME);
+        // Nothing of it went out: the next frame is read as one.
+        write_msg(&mut a, &ClientMsg::Ping).await.unwrap();
+        let next: ClientMsg = read_msg(&mut b).await.unwrap().unwrap();
+        assert!(matches!(next, ClientMsg::Ping));
+        // And a peer that sends one anyway is not read.
+        a.write_u32(MAX_FRAME as u32 + 1).await.unwrap();
+        let read = read_msg::<_, ClientMsg>(&mut b).await.unwrap_err();
+        assert!(read.is::<FrameTooLarge>());
     }
 
     #[tokio::test]

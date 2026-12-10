@@ -129,6 +129,8 @@ async fn pick_session(conn: &mut Conn, wanted: Option<SessionId>) -> Result<Sess
 
 enum NetEvent {
     Msg(ServerMsg),
+    /// Something to tell in the banner.
+    Notice(String),
     Closed(String),
 }
 
@@ -233,6 +235,7 @@ pub fn run(paths: Paths, args: UiArgs) -> Result<()> {
         .handle()
         .insert_source(ui_rx, move |event, _, app: &mut App| match event {
             channel::Event::Msg(NetEvent::Msg(msg)) => app.on_server(msg),
+            channel::Event::Msg(NetEvent::Notice(message)) => app.notify(message),
             channel::Event::Msg(NetEvent::Closed(reason)) => {
                 // A standalone daemon ends with its command; nothing to report.
                 if !standalone {
@@ -390,10 +393,21 @@ async fn network(
         quic: _quic,
         ..
     } = conn;
+    let notices = ui.clone();
     tokio::spawn(async move {
         while let Some(msg) = out.recv().await {
-            if proto::write_msg(&mut wr, &msg).await.is_err() {
-                break;
+            match proto::write_msg(&mut wr, &msg).await {
+                Ok(()) => {}
+                // Not sent, and said so: dropping it quietly, or ending
+                // here, would leave a window that takes no more input.
+                Err(e) if e.is::<proto::FrameTooLarge>() => {
+                    let what = match msg {
+                        ClientMsg::Paste(_) => "Not pasted: the clipboard is too large",
+                        _ => "Not sent: too large for the daemon",
+                    };
+                    let _ = notices.send(NetEvent::Notice(what.to_owned()));
+                }
+                Err(_) => break,
             }
         }
     });

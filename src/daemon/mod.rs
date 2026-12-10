@@ -1183,6 +1183,18 @@ fn in_use(e: &anyhow::Error) -> bool {
     })
 }
 
+/// Sends `msg`, unless it is too large for a frame: then its size comes
+/// back and the stream is as it was.
+async fn send(wr: &mut BoxWrite, msg: &ServerMsg) -> Result<Option<usize>> {
+    match proto::write_msg(wr, msg).await {
+        Ok(()) => Ok(None),
+        Err(e) => match e.downcast_ref::<proto::FrameTooLarge>() {
+            Some(proto::FrameTooLarge(size)) => Ok(Some(*size)),
+            None => Err(e),
+        },
+    }
+}
+
 /// Sends replies in order and, once attached, the latest layout and screens.
 /// Updates are latest-wins: a slow client skips frames instead of queueing
 /// them, so `yes` in a pane cannot flood it.
@@ -1197,16 +1209,27 @@ async fn writer(
     let mut sent_layout: Option<Layout> = None;
     let mut sent_gen: HashMap<PaneId, u64> = HashMap::new();
     let mut last_sent: Option<tokio::time::Instant> = None;
+    // A screen too large for a frame was reported once.
+    let mut reported = false;
     loop {
         tokio::select! {
             out = rx.recv() => match out {
-                Some(Out::Msg(m)) => { proto::write_msg(&mut wr, &m).await?; continue; }
+                Some(Out::Msg(m)) => {
+                    // The client waits for an answer: it gets this one.
+                    if let Some(size) = send(&mut wr, &m).await? {
+                        let error = format!("the reply of {size} bytes is too large to send");
+                        proto::write_msg(&mut wr, &ServerMsg::Error(error)).await?;
+                    }
+                    continue;
+                }
                 Some(Out::Attach(window)) => attached = Some(window),
                 None => return Ok(()),
             },
             copy = clipboard.recv(), if attached.is_some() => {
                 match copy {
-                    Ok(text) => proto::write_msg(&mut wr, &ServerMsg::Clipboard(text)).await?,
+                    Ok(text) => {
+                        send(&mut wr, &ServerMsg::Clipboard(text)).await?;
+                    }
                     // Older copies were overwritten anyway.
                     Err(broadcast::error::RecvError::Lagged(_)) => {}
                     Err(broadcast::error::RecvError::Closed) => return Ok(()),
@@ -1242,7 +1265,13 @@ async fn writer(
             let generation = pane.generation.load(Ordering::Relaxed);
             if sent_gen.get(&r.id) != Some(&generation) {
                 sent_gen.insert(r.id, generation);
-                proto::write_msg(&mut wr, &ServerMsg::Screen(pane.snapshot())).await?;
+                // Skipped if too large: the window keeps the screen it has.
+                let sent = send(&mut wr, &ServerMsg::Screen(pane.snapshot())).await?;
+                if let Some(size) = sent
+                    && !std::mem::replace(&mut reported, true)
+                {
+                    eprintln!("pane {}: a screen of {size} bytes is not sent", r.id);
+                }
             }
         }
     }
@@ -1453,6 +1482,36 @@ mod tests {
         pane.select(SelectionType::Semantic, 1, 0, false);
         assert_eq!(srv.selection_text(Some(a)).as_deref(), Some("secret"));
         assert_eq!(srv.selection_text(Some(b)), None, "another window's copy");
+    }
+
+    /// A connection's writer on one end of a pipe: where to queue what it
+    /// sends, and where that arrives.
+    fn writing(srv: &Arc<Server>) -> (mpsc::UnboundedSender<Out>, tokio::io::DuplexStream) {
+        let (ours, theirs) = tokio::io::duplex(1 << 16);
+        let (tx, rx) = mpsc::unbounded_channel();
+        tokio::spawn(writer(srv.clone(), Box::new(theirs), rx));
+        (tx, ours)
+    }
+
+    async fn next(rd: &mut tokio::io::DuplexStream) -> ServerMsg {
+        let read = proto::read_msg(rd);
+        let msg = tokio::time::timeout(Duration::from_secs(5), read).await;
+        msg.expect("a frame in time").unwrap().expect("a frame")
+    }
+
+    #[tokio::test]
+    async fn a_reply_too_large_becomes_an_error() {
+        let srv = server();
+        let (tx, mut rd) = writing(&srv);
+        let text = "x".repeat(17 << 20);
+        tx.send(Out::Msg(ServerMsg::Text { pane: 1, text }))
+            .unwrap();
+        tx.send(Out::Msg(ServerMsg::Pong)).unwrap();
+        assert!(matches!(next(&mut rd).await, ServerMsg::Error(e) if e.contains("too large")));
+        assert!(
+            matches!(next(&mut rd).await, ServerMsg::Pong),
+            "the connection goes on"
+        );
     }
 
     #[tokio::test]
