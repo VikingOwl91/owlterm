@@ -15,9 +15,6 @@ missing things is in [docs/limits.md](docs/limits.md).
 
 ### Security
 
-- [ ] The fallback directory `/tmp/owlterm-<UID>` is used without checking who owns
-  it, so another user could create it first and pose as the daemon. Only without
-  `XDG_RUNTIME_DIR`.
 - [ ] The QUIC token isn't compared in constant time, and failed attempts aren't
   limited.
 

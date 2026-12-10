@@ -303,6 +303,8 @@ pub async fn spawn_daemon(
     if transport::connect(&target).await.is_ok() {
         return Ok(());
     }
+    // The daemon does this too, but its reasons end up in the log.
+    paths.ensure_dir()?;
     let state = std::env::var_os("XDG_STATE_HOME")
         .map(std::path::PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| Path::new(&h).join(".local/state")))

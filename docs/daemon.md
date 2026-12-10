@@ -93,7 +93,8 @@ local socket. Over QUIC on the same machine, only `ctl` has been tried.
 
 `N` is the oldest protocol the build speaks, currently 9. Without
 `XDG_RUNTIME_DIR` the directory is `/tmp/owlterm-<UID>`. The daemon creates it with
-mode 0700, and the socket has mode 0600.
+mode 0700, and the socket has mode 0600. Anyone could create the one in `/tmp`
+first, so owlterm refuses it if it isn't yours, is a link, or others can write to it.
 
 `--socket PATH` or `OWLTERM_SOCKET` picks another socket. The certificate and
 token are written next to it, so one option moves the whole instance.

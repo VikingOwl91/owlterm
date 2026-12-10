@@ -3,11 +3,11 @@
 
 use std::net::SocketAddr;
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, ensure};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{UnixListener, UnixSocket, UnixStream};
 
@@ -34,8 +34,41 @@ pub fn socket_name() -> String {
 pub fn runtime_dir() -> PathBuf {
     match std::env::var_os("XDG_RUNTIME_DIR") {
         Some(dir) => PathBuf::from(dir).join("owlterm"),
-        None => PathBuf::from(format!("/tmp/owlterm-{}", unsafe { libc::getuid() })),
+        None => fallback_dir(),
     }
+}
+
+/// Anyone can create this one first: see `vet`.
+fn fallback_dir() -> PathBuf {
+    PathBuf::from(format!("/tmp/owlterm-{}", uid()))
+}
+
+fn uid() -> u32 {
+    // SAFETY: getuid cannot fail.
+    unsafe { libc::getuid() }
+}
+
+/// Refuses a `path` in the fallback directory unless that is ours alone:
+/// what is in it could be another user's, posing as our daemon.
+fn vet(path: &Path) -> Result<()> {
+    let fallback = fallback_dir();
+    if path.starts_with(&fallback) {
+        owned_by(&fallback, uid())?;
+    }
+    Ok(())
+}
+
+/// Whether `dir` is a directory, not a link to one, that belongs to user
+/// `uid` and that nobody else can write to. One that is missing is not:
+/// the next moment it could be anyone's.
+fn owned_by(dir: &Path, uid: u32) -> Result<()> {
+    let found = std::fs::symlink_metadata(dir).with_context(|| dir.display().to_string())?;
+    ensure!(
+        found.is_dir() && found.uid() == uid && found.mode() & 0o022 == 0,
+        "{} is not a directory of yours alone; remove it or set XDG_RUNTIME_DIR",
+        dir.display()
+    );
+    Ok(())
 }
 
 #[derive(Clone, Debug)]
@@ -84,15 +117,17 @@ impl Paths {
 
     /// Creates the socket's directory as 0700 if it is missing. An existing
     /// directory is left alone: it may be shared, like /tmp, or not ours.
+    /// Only the fallback directory has to be.
     pub fn ensure_dir(&self) -> Result<()> {
         let Some(dir) = self.socket.parent().filter(|d| !d.as_os_str().is_empty()) else {
             return Ok(());
         };
-        if !dir.exists() {
-            std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
-        }
-        Ok(())
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+            .with_context(|| format!("creating {}", dir.display()))?;
+        vet(dir)
     }
 }
 
@@ -172,6 +207,7 @@ impl Conn {
 pub async fn connect(target: &Target) -> Result<Conn> {
     match target {
         Target::Unix(path) => {
+            vet(path)?;
             let stream = UnixStream::connect(path)
                 .await
                 .with_context(|| format!("connecting to {}", path.display()))?;
@@ -193,11 +229,15 @@ pub async fn connect(target: &Target) -> Result<Conn> {
             install_crypto_provider();
             let token = match token {
                 Some(t) => t.clone(),
-                None => std::fs::read_to_string(token_file)
-                    .with_context(|| format!("reading token {}", token_file.display()))?
-                    .trim()
-                    .to_owned(),
+                None => {
+                    vet(token_file)?;
+                    std::fs::read_to_string(token_file)
+                        .with_context(|| format!("reading token {}", token_file.display()))?
+                        .trim()
+                        .to_owned()
+                }
             };
+            vet(cert)?;
             let cert_der =
                 std::fs::read(cert).with_context(|| format!("reading cert {}", cert.display()))?;
             let mut roots = rustls::RootCertStore::empty();
@@ -277,6 +317,31 @@ pub fn remove_own(path: &Path, data: &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn the_fallback_directory_must_be_ours() {
+        let base = std::env::temp_dir().join(format!("owlterm-vet-{}", std::process::id()));
+        let dir = base.join("new/window");
+        Paths::new(Some(dir.join("s"))).ensure_dir().unwrap();
+        let parent = base.join("new");
+        // Made on the way, and as private.
+        for made in [&dir, &parent] {
+            assert_eq!(std::fs::metadata(made).unwrap().mode() & 0o777, 0o700);
+            owned_by(made, uid()).unwrap();
+        }
+        assert!(owned_by(&dir, uid() + 1).is_err(), "another user's");
+        assert!(owned_by(&base.join("none"), uid()).is_err(), "missing");
+        std::os::unix::fs::symlink(&dir, base.join("link")).unwrap();
+        assert!(owned_by(&base.join("link"), uid()).is_err(), "a link");
+        std::fs::write(base.join("file"), b"").unwrap();
+        assert!(owned_by(&base.join("file"), uid()).is_err(), "a file");
+        for mode in [0o720, 0o702] {
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap();
+            assert!(owned_by(&dir, uid()).is_err(), "{mode:o}");
+        }
+        std::fs::remove_dir_all(base).unwrap();
+    }
 
     #[tokio::test]
     async fn a_socket_is_never_open_to_others() {
