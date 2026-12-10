@@ -16,7 +16,12 @@ missing things is in [docs/limits.md](docs/limits.md).
 ### Small
 
 - [ ] Drop the `catch_unwind` around the parser once an `alacritty_terminal` release
-  fixes the panic after 4096 pushed keyboard modes.
+  fixes the panic after 4096 pushed keyboard modes. 0.26.0 is the newest and
+  still has it; the fix is on their main branch.
+- [ ] Take the `vte` release after 0.15.0. Until then a character can get lost after
+  one that two reads split.
+- [ ] `the_foreground_job_goes_to_clients_that_know_it` fails about once in 1500 runs
+  under load: what `cat` prints can bring a second screen before the pong.
 
 ## To test
 
