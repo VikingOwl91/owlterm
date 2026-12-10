@@ -20,8 +20,6 @@ missing things is in [docs/limits.md](docs/limits.md).
   `XDG_RUNTIME_DIR`.
 - [ ] The QUIC token isn't compared in constant time, and failed attempts aren't
   limited.
-- [ ] The socket gets mode 0600 only after it is bound. The 0700 directory covers
-  that, but `--socket` can point anywhere.
 
 ### Robustness
 

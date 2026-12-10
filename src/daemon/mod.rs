@@ -1072,12 +1072,7 @@ async fn begin(opts: DaemonOpts) -> Result<Begin> {
         );
     }
     let _ = std::fs::remove_file(&paths.socket);
-    let unix = UnixListener::bind(&paths.socket)
-        .with_context(|| format!("binding {}", paths.socket.display()))?;
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&paths.socket, std::fs::Permissions::from_mode(0o600))?;
-    }
+    let unix = transport::listen(&paths.socket)?;
     Ok(Begin {
         paths,
         unix,

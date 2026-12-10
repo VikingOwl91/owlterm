@@ -2,13 +2,14 @@
 //! the daemon and clients speak the same framed protocol over either.
 
 use std::net::SocketAddr;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::net::UnixStream;
+use tokio::net::{UnixListener, UnixSocket, UnixStream};
 
 pub type BoxRead = Box<dyn AsyncRead + Send + Unpin>;
 pub type BoxWrite = Box<dyn AsyncWrite + Send + Unpin>;
@@ -93,6 +94,21 @@ impl Paths {
         }
         Ok(())
     }
+}
+
+/// Listens on a new socket at `path` that only this user can connect to.
+pub fn listen(path: &Path) -> Result<UnixListener> {
+    let socket = UnixSocket::new_stream()?;
+    // Linux gives the file the mode its socket has. Set on the file, it
+    // would come too late for someone quick.
+    // SAFETY: fchmod on our own fd.
+    if unsafe { libc::fchmod(socket.as_raw_fd(), 0o600) } < 0 {
+        return Err(std::io::Error::last_os_error()).context("making the socket private");
+    }
+    socket
+        .bind(path)
+        .and_then(|()| socket.listen(1024))
+        .with_context(|| format!("binding {}", path.display()))
 }
 
 pub fn write_private(path: &Path, data: &[u8]) -> Result<()> {
@@ -261,6 +277,18 @@ pub fn remove_own(path: &Path, data: &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_socket_is_never_open_to_others() {
+        let dir = std::env::temp_dir().join(format!("owlterm-listen-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("s");
+        let _listener = listen(&path).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "{mode:o}");
+        UnixStream::connect(&path).await.unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[tokio::test]
     async fn a_daemon_without_an_address_leaves_the_certificate_of_the_other() {
