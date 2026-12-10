@@ -471,11 +471,12 @@ mod tests {
         assert!(error.contains("not sealed"), "{error}");
         // No memfd at all (a file in a tmpfs has seals too, but not
         // these), and no fd at all.
-        let (_dir, file) = file_with(0o600);
+        let (dir, file) = file_with(0o600);
         let plain = std::os::fd::IntoRawFd::into_raw_fd(file);
         assert!(take(plain).is_err());
         assert!(take(0).is_err());
         assert!(take(1 << 20).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
 
         assert!(decode(b"").is_err());
         assert!(decode(b"OWLS").is_err());
