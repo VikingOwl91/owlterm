@@ -3,6 +3,7 @@
 //! socket or QUIC and only send input and receive snapshots.
 
 mod bindings;
+mod guesses;
 mod keys;
 mod layout;
 mod mouse;
@@ -13,7 +14,7 @@ mod state;
 mod xtversion;
 
 use std::collections::{BTreeMap, HashMap};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
@@ -207,6 +208,7 @@ pub struct Server {
     cwd: PathBuf,
     standalone: bool,
     token: String,
+    guesses: Mutex<guesses::Guesses>,
     /// Tells this daemon's panes from another's: panes get it as
     /// OWLTERM_DAEMON, `owlterm attach` typed in one sends it back.
     instance: String,
@@ -1173,6 +1175,7 @@ pub async fn run(opts: DaemonOpts) -> Result<()> {
         cwd,
         standalone: opts_standalone,
         token,
+        guesses: Default::default(),
         instance: instance.unwrap_or_else(random_hex),
         leaving: watch::channel(false).0,
         clients: Default::default(),
@@ -1210,11 +1213,12 @@ pub async fn run(opts: DaemonOpts) -> Result<()> {
                     Ok(c) => c,
                     Err(e) => return eprintln!("quic handshake failed: {e}"),
                 };
+                let from = conn.remote_address().ip();
                 // Clients use one stream per connection.
                 let Ok((send, recv)) = conn.accept_bi().await else {
                     return;
                 };
-                match handle(srv, Box::new(recv), Box::new(send), true).await {
+                match handle(srv, Box::new(recv), Box::new(send), Some(from)).await {
                     // The client finished its side after it had every reply
                     // it waited for. Closing from here makes the client the
                     // receiving side of the close, so it can exit at once
@@ -1240,7 +1244,7 @@ pub async fn run(opts: DaemonOpts) -> Result<()> {
                 let (rd, wr) = stream.into_split();
                 let srv = server.clone();
                 tokio::spawn(async move {
-                    if let Err(e) = handle(srv, Box::new(rd), Box::new(wr), false).await {
+                    if let Err(e) = handle(srv, Box::new(rd), Box::new(wr), None).await {
                         eprintln!("unix client: {e:#}");
                     }
                 });
@@ -1378,24 +1382,26 @@ enum Out {
     Show(View),
 }
 
+/// Serves one connection: over QUIC `from` an address, which needs the
+/// token, or over the local socket.
 async fn handle(
     srv: Arc<Server>,
     mut rd: BoxRead,
     mut wr: BoxWrite,
-    need_token: bool,
+    from: Option<IpAddr>,
 ) -> Result<()> {
     // The bootstrap: the client's header and request, then ours back,
     // whatever it asked: it may not speak our framing.
     let peer = match Bootstrap::read(&mut rd).await {
         Ok(peer) => peer,
-        Err(_) if need_token => bail!("not an owlterm client"),
+        Err(_) if from.is_some() => bail!("not an owlterm client"),
         Err(_) => return Ok(()),
     };
     let request = Request::from_byte(rd.read_u8().await?);
     Bootstrap::OURS.write(&mut wr).await?;
     match request {
         // Pane counts and shutdowns are for the local user only.
-        Some(Request::Status | Request::ShutdownIfIdle) if need_token => {
+        Some(Request::Status | Request::ShutdownIfIdle) if from.is_some() => {
             bail!("control request over QUIC")
         }
         Some(Request::Status) => return srv.status().write(&mut wr).await,
@@ -1407,7 +1413,7 @@ async fn handle(
             }
             return Ok(());
         }
-        Some(Request::Reload) if need_token => bail!("control request over QUIC"),
+        Some(Request::Reload) if from.is_some() => bail!("control request over QUIC"),
         Some(Request::Reload) => {
             let force = rd.read_u8().await? == 1;
             let _ = srv.reloads.send(Ask { force, wr });
@@ -1425,9 +1431,17 @@ async fn handle(
     };
     match proto::read_msg::<_, ClientMsg>(&mut rd).await? {
         Some(ClientMsg::Hello { token }) => {
-            if need_token && token.as_deref() != Some(srv.token.as_str()) {
-                proto::write_msg(&mut wr, &ServerMsg::Error("bad token".into())).await?;
-                bail!("rejected client with a bad token");
+            if let Some(from) = from {
+                let (token, now) = (token.as_deref(), std::time::Instant::now());
+                let checked = srv
+                    .guesses
+                    .lock()
+                    .unwrap()
+                    .check(from, token, &srv.token, now);
+                if let Err(why) = checked {
+                    proto::write_msg(&mut wr, &ServerMsg::Error(why.into())).await?;
+                    bail!("rejected a client from {from}: {why}");
+                }
             }
         }
         Some(_) => bail!("expected Hello"),
@@ -1621,7 +1635,7 @@ async fn handle(
                         reply(ServerMsg::Clipboard(text))?;
                     }
                 }
-                ClientMsg::Shutdown if need_token => {
+                ClientMsg::Shutdown if from.is_some() => {
                     bail!("a daemon is stopped on its own machine, not over QUIC")
                 }
                 ClientMsg::Shutdown => {
@@ -1817,7 +1831,8 @@ mod tests {
             shell: "/bin/cat".into(),
             cwd: "/".into(),
             standalone: false,
-            token: String::new(),
+            token: "secret".into(),
+            guesses: Default::default(),
             instance: "test".into(),
             leaving: watch::channel(false).0,
             clients: Default::default(),
@@ -2246,7 +2261,8 @@ mod tests {
         let stopping = srv.shutdown.subscribe();
         let (mut client, theirs) = tokio::io::duplex(1 << 16);
         let (rd, wr) = tokio::io::split(theirs);
-        tokio::spawn(handle(srv.clone(), Box::new(rd), Box::new(wr), quic));
+        let from = quic.then_some(IpAddr::from([192, 0, 2, 1]));
+        tokio::spawn(handle(srv.clone(), Box::new(rd), Box::new(wr), from));
         Bootstrap::OURS.write(&mut client).await.unwrap();
         client.write_u8(Request::Session as u8).await.unwrap();
         let hello = ClientMsg::Hello {

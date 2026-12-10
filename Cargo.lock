@@ -793,6 +793,7 @@ dependencies = [
  "rustls",
  "serde",
  "smithay-client-toolkit",
+ "subtle",
  "swash",
  "tokio",
  "toml",

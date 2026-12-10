@@ -52,7 +52,8 @@ address, unless you turned that off.
   exactly that one, and nothing skips verification. After a restart or a
   `daemon reload` you have to copy it again.
 - Every connection must also present the token, a random value. It survives a
-  reload but not a restart.
+  reload but not a restart. After five wrong ones, an address has to wait until a
+  minute after the first, even with the right token.
 - The daemon refuses to be stopped, reloaded or asked for its status over QUIC.
   That guards against mistakes, not against someone with the token: their shell runs
   on the daemon's machine, where `owlterm daemon stop` works.

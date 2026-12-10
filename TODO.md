@@ -13,11 +13,6 @@ missing things is in [docs/limits.md](docs/limits.md).
 
 ## Fixes
 
-### Security
-
-- [ ] The QUIC token isn't compared in constant time, and failed attempts aren't
-  limited.
-
 ### Robustness
 
 - [ ] A panic while a lock is held poisons it, and every later `lock().unwrap()`
