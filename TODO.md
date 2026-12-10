@@ -19,8 +19,6 @@ missing things is in [docs/limits.md](docs/limits.md).
   panics too. The daemon is then stuck with its shells alive.
 - [ ] vte keeps an OSC sequence that never ends in memory, without a limit.
 - [ ] The queue of messages to a window has no limit.
-- [ ] `add_span` looks through all spans of a screen for every styled cell. Slow for
-  screens full of links or coloured underlines.
 
 These come from reading the code and haven't been reproduced.
 

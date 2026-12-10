@@ -1,6 +1,7 @@
 //! One pane: a shell on a PTY plus the terminal state it drives. All of it
 //! lives in the daemon; clients only ever see `Screen` snapshots.
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -15,7 +16,7 @@ use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::grid::Scroll;
 use alacritty_terminal::index::{Column, Line, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
-use alacritty_terminal::term::cell::Flags;
+use alacritty_terminal::term::cell::{Flags, Hyperlink};
 use alacritty_terminal::term::color::Colors;
 use alacritty_terminal::term::search::Match;
 use alacritty_terminal::term::{
@@ -959,8 +960,7 @@ impl Pane {
         let Some(procs) = session_procs(self.pid) else {
             return false;
         };
-        let mut parents: std::collections::HashMap<u32, u32> =
-            procs.into_iter().map(|p| (p.pid, p.parent)).collect();
+        let mut parents: HashMap<u32, u32> = procs.into_iter().map(|p| (p.pid, p.parent)).collect();
         // From `pid` up through the shell; whatever is left runs beside
         // it, and the shell itself is left unless `pid` runs under it.
         let mut at = pid;
@@ -1060,8 +1060,8 @@ impl Pane {
         let mut cells = Vec::with_capacity(cols * rows);
         let mut wrapped = Vec::with_capacity(rows);
         let mut spans: Vec<proto::Span> = Vec::new();
-        // (id, uri): cells of one link share both.
-        let mut links: Vec<(String, String)> = Vec::new();
+        let (mut underline, mut linked) = (None, None);
+        let mut links = Links::default();
         for r in 0..rows {
             let line = Line(r as i32) - offset;
             let row = &grid[line];
@@ -1089,21 +1089,13 @@ impl Pane {
                 let (r, col) = (r as u16, col as u16);
                 if let Some(color) = cell.underline_color() {
                     let kind = proto::SpanKind::UnderlineColor(wire_color(color, colors, false).0);
-                    add_span(&mut spans, r, col, kind);
+                    add_span(&mut spans, &mut underline, r, col, kind);
                 }
-                if let Some(link) = cell.hyperlink() {
-                    let key = (link.id().to_owned(), link.uri().to_owned());
-                    let known = links.iter().position(|l| *l == key);
-                    let index = known.or_else(|| {
-                        let fits = key.1.len() <= MAX_LINK && links.len() < MAX_LINKS;
-                        fits.then(|| {
-                            links.push(key);
-                            links.len() - 1
-                        })
-                    });
-                    if let Some(index) = index {
-                        add_span(&mut spans, r, col, proto::SpanKind::Link(index as u16));
-                    }
+                if let Some(link) = cell.hyperlink()
+                    && let Some(index) = links.index(link)
+                {
+                    let kind = proto::SpanKind::Link(index);
+                    add_span(&mut spans, &mut linked, r, col, kind);
                 }
                 cells.push(out);
             }
@@ -1165,7 +1157,7 @@ impl Pane {
             cursor_color: set(NamedColor::Cursor),
             selection,
             spans,
-            links: links.into_iter().map(|(_, uri)| uri).collect(),
+            links: links.uris,
         }
     }
 
@@ -1300,21 +1292,62 @@ fn wire_flags(flags: Flags) -> u16 {
 }
 
 /// Cell `col` of row `row` has `kind`: the span before it grows if it
-/// ends there with the same kind.
-fn add_span(spans: &mut Vec<proto::Span>, row: u16, col: u16, kind: proto::SpanKind) {
-    if let Some(last) = spans
-        .iter_mut()
-        .rev()
-        .find(|s| s.row == row && s.end == col && s.kind == kind)
+/// ends there with the same kind. `last` is where the last span of this
+/// sort, underline or link, is in `spans`.
+fn add_span(
+    spans: &mut Vec<proto::Span>,
+    last: &mut Option<usize>,
+    row: u16,
+    col: u16,
+    kind: proto::SpanKind,
+) {
+    if let Some(span) = last.map(|i| &mut spans[i])
+        && (span.row, span.end) == (row, col)
+        && span.kind == kind
     {
-        last.end += 1;
+        span.end += 1;
     } else {
+        *last = Some(spans.len());
         spans.push(proto::Span {
             row,
             start: col,
             end: col + 1,
             kind,
         });
+    }
+}
+
+/// The links of a screen, each once. Cells of one link share id and URI.
+#[derive(Default)]
+struct Links {
+    uris: Vec<String>,
+    known: HashMap<Hyperlink, u16>,
+    /// What the cell before had: most links are longer than a cell.
+    last: Option<(Hyperlink, Option<u16>)>,
+}
+
+impl Links {
+    /// The place of `link` among `uris`, or None if it is not sent.
+    fn index(&mut self, link: Hyperlink) -> Option<u16> {
+        if let Some((last, index)) = &self.last
+            && *last == link
+        {
+            return *index;
+        }
+        let index = if link.uri().len() > MAX_LINK {
+            None
+        } else if let Some(index) = self.known.get(&link) {
+            Some(*index)
+        } else if self.uris.len() < MAX_LINKS {
+            let index = self.uris.len() as u16;
+            self.uris.push(link.uri().to_owned());
+            self.known.insert(link.clone(), index);
+            Some(index)
+        } else {
+            None
+        };
+        self.last = Some((link, index));
+        index
     }
 }
 
@@ -2294,6 +2327,47 @@ mod tests {
         }
         assert_eq!(job(&pane), [format!("sh -c {script}"), "sleep 30".into()]);
         pane.hangup();
+    }
+
+    #[test]
+    fn spans_are_those_a_full_search_finds() {
+        use proto::SpanKind::{Link, UnderlineColor};
+        // Cells with either, both or neither, in runs and across rows.
+        let mut state = 1u32;
+        let mut random = |below: u32| {
+            state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (state >> 16) % below
+        };
+        let (mut spans, mut searched) = (Vec::new(), Vec::<proto::Span>::new());
+        let (mut underline, mut linked) = (None, None);
+        for row in 0..40 {
+            for col in 0..30 {
+                let colour = random(3);
+                let link = random(3) as u16;
+                let kinds = [
+                    (colour > 0).then_some(UnderlineColor(proto::Color::Rgb(colour))),
+                    (link > 0).then_some(Link(link)),
+                ];
+                for (last, kind) in [&mut underline, &mut linked].into_iter().zip(kinds) {
+                    let Some(kind) = kind else { continue };
+                    add_span(&mut spans, last, row, col, kind);
+                    let before = searched
+                        .iter_mut()
+                        .find(|s| s.row == row && s.end == col && s.kind == kind);
+                    match before {
+                        Some(span) => span.end += 1,
+                        None => searched.push(proto::Span {
+                            row,
+                            start: col,
+                            end: col + 1,
+                            kind,
+                        }),
+                    }
+                }
+            }
+        }
+        assert!(spans.iter().any(|s| s.end - s.start > 2));
+        assert_eq!(spans, searched);
     }
 
     #[tokio::test]
