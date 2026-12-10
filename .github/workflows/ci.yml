@@ -59,3 +59,16 @@ jobs:
           rustup default stable
           cargo install cargo-audit --locked
       - run: cargo audit
+      # The owner's rule: nothing from github.com/waycrate, direct or
+      # transitive. By the repository each locked package names, so a crate
+      # published later is caught too.
+      - name: No crates from github.com/waycrate
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          hits=$(cargo metadata --format-version 1 --locked --all-features |
+            jq -r '.packages[] | select((.repository // "") | test("github\\.com/waycrate"; "i")) | .name')
+          if [ -n "$hits" ]; then
+            echo "from github.com/waycrate: $hits"
+            exit 1
+          fi

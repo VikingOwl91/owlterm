@@ -26,6 +26,9 @@ cargo test --locked                                  # and with --no-default-fea
 cargo audit
 ```
 
+They also fail if any dependency, direct or not, comes from
+[waycrate](https://github.com/waycrate): owlterm uses nothing from there.
+
 Every Monday it runs them again, because a new Rust release or security advisory can
 break what passed before. It also tests owlterm with the newest versions of its
 dependencies and lists those that are behind.
