@@ -1821,16 +1821,16 @@ mod tests {
                     instance: "test",
                 };
                 let pane = Pane::spawn(1, opts, Arc::new(watch::channel(0).0), exited).unwrap();
+                shows(&pane, "y").await;
+                // In the middle of the flood.
                 tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-                let screen = pane.text();
                 pane.hangup();
-                done.send(screen).unwrap();
+                done.send(()).unwrap();
             });
         });
-        let screen = finished
+        finished
             .recv_timeout(std::time::Duration::from_secs(10))
             .expect("the pane's reader never let the runtime go");
-        assert!(screen.contains('y'), "{screen:?}");
     }
 
     #[tokio::test]
@@ -2304,8 +2304,9 @@ mod tests {
     #[tokio::test]
     async fn a_program_that_takes_no_input_does_not_keep_a_pane_from_freezing() {
         let pane = spawn_argv(&["/bin/sleep".to_string(), "30".to_string()]);
-        // More than a terminal holds for a program that never reads.
-        pane.write(vec![b'x'; 1 << 20]);
+        // More than a terminal holds for a program that never reads. In
+        // lines: what is too long for one, it takes and throws away.
+        pane.write(b"x\n".repeat(1 << 19));
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         assert!(!pane.flushed());
         let frozen = tokio::time::timeout(std::time::Duration::from_secs(2), pane.freeze());
