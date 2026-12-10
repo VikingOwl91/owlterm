@@ -1382,6 +1382,10 @@ enum Out {
     Show(View),
 }
 
+/// Answers that wait for a client to read them. It is not read from while
+/// there are more: one that only asks would fill the memory otherwise.
+const MAX_ANSWERS: usize = 16;
+
 /// Serves one connection: over QUIC `from` an address, which needs the
 /// token, or over the local socket.
 async fn handle(
@@ -1462,19 +1466,26 @@ async fn handle(
     let mut grab: Option<Grab> = None;
     // Keys whose press owlterm took, so their releases are dropped too.
     let mut consumed: Vec<Key> = Vec::new();
-    let (tx, rx) = mpsc::unbounded_channel::<Out>();
+    let (tx, rx) = mpsc::channel::<Out>(MAX_ANSWERS);
     let writer = tokio::spawn(writer(srv.clone(), wr, rx, agreed.version));
 
     loop {
+        let next = async {
+            // Room for what one message can be answered with, an answer and
+            // an error. It stays free, as nothing else sends here; without
+            // a writer there is nothing to wait for.
+            let _ = tx.reserve_many(2).await;
+            proto::read_msg::<_, ClientMsg>(&mut rd).await
+        };
         let msg = tokio::select! {
-            msg = proto::read_msg::<_, ClientMsg>(&mut rd) => msg?,
+            msg = next => msg?,
             // The writer tells the client; what it sends now is for the
             // next image, on a new connection.
             _ = async { let _ = leaving.wait_for(|leaving| *leaving).await; } => break,
         };
         let Some(msg) = msg else { break };
         let reply = |m: ServerMsg| {
-            tx.send(Out::Msg(m))
+            tx.try_send(Out::Msg(m))
                 .map_err(|_| anyhow::anyhow!("writer gone"))
         };
         let result: Result<()> = (|| {
@@ -1502,7 +1513,7 @@ async fn handle(
                             window: id,
                         });
                         shown = Some(id);
-                        tx.send(Out::Show(View::Window(id)))?;
+                        tx.try_send(Out::Show(View::Window(id)))?;
                     }
                 },
                 ClientMsg::Join {
@@ -1519,7 +1530,7 @@ async fn handle(
                         window: id,
                     });
                     shown = Some(id);
-                    tx.send(Out::Show(View::Window(id)))?;
+                    tx.try_send(Out::Show(View::Window(id)))?;
                 }
                 ClientMsg::Watch { session } => {
                     if shown.is_some() || watching {
@@ -1527,7 +1538,7 @@ async fn handle(
                     }
                     let id = srv.watched(session)?;
                     watching = true;
-                    tx.send(Out::Show(View::Session(id)))?;
+                    tx.try_send(Out::Show(View::Session(id)))?;
                 }
                 ClientMsg::Switch {
                     instance,
@@ -1646,7 +1657,7 @@ async fn handle(
             Ok(())
         })();
         if let Err(e) = result {
-            let _ = tx.send(Out::Msg(ServerMsg::Error(format!("{e:#}"))));
+            let _ = tx.try_send(Out::Msg(ServerMsg::Error(format!("{e:#}"))));
         }
     }
     drop(tx);
@@ -1691,7 +1702,7 @@ async fn send(wr: &mut BoxWrite, msg: &ServerMsg) -> Result<Option<usize>> {
 async fn writer(
     srv: Arc<Server>,
     mut wr: BoxWrite,
-    mut rx: mpsc::UnboundedReceiver<Out>,
+    mut rx: mpsc::Receiver<Out>,
     version: u16,
 ) -> Result<()> {
     let mut changed = srv.changed.subscribe();
@@ -2230,7 +2241,7 @@ mod tests {
         assert_eq!(size(joined), (40, proto::MAX_ROWS));
     }
 
-    type Pipe = (mpsc::UnboundedSender<Out>, tokio::io::DuplexStream);
+    type Pipe = (mpsc::Sender<Out>, tokio::io::DuplexStream);
 
     /// A connection's writer on one end of a pipe: where to queue what it
     /// sends, and where that arrives. The client is one from before
@@ -2242,7 +2253,7 @@ mod tests {
     /// Like `writing`, for a client that speaks protocol `version`.
     fn writing_to(srv: &Arc<Server>, version: u16) -> Pipe {
         let (ours, theirs) = tokio::io::duplex(1 << 16);
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = mpsc::channel(MAX_ANSWERS);
         tokio::spawn(writer(srv.clone(), Box::new(theirs), rx, version));
         (tx, ours)
     }
@@ -2253,15 +2264,10 @@ mod tests {
         msg.expect("a frame in time").unwrap().expect("a frame")
     }
 
-    /// What a client gets that asks the daemon to stop, over QUIC or the
-    /// local socket, and whether the daemon does.
-    async fn asked_to_stop(quic: bool) -> (ServerMsg, bool) {
-        let srv = server();
-        // As the daemon does: without a receiver nothing is sent.
-        let stopping = srv.shutdown.subscribe();
+    /// A client's end of a connection that is served, after the handshake.
+    async fn connected(srv: &Arc<Server>, from: Option<IpAddr>) -> tokio::io::DuplexStream {
         let (mut client, theirs) = tokio::io::duplex(1 << 16);
         let (rd, wr) = tokio::io::split(theirs);
-        let from = quic.then_some(IpAddr::from([192, 0, 2, 1]));
         tokio::spawn(handle(srv.clone(), Box::new(rd), Box::new(wr), from));
         Bootstrap::OURS.write(&mut client).await.unwrap();
         client.write_u8(Request::Session as u8).await.unwrap();
@@ -2271,6 +2277,44 @@ mod tests {
         proto::write_msg(&mut client, &hello).await.unwrap();
         Bootstrap::read(&mut client).await.unwrap();
         assert!(matches!(next(&mut client).await, ServerMsg::Welcome));
+        client
+    }
+
+    #[tokio::test]
+    async fn a_client_that_does_not_read_is_not_read_from() {
+        const MANY: usize = 100_000;
+        let srv = server();
+        let (mut rd, mut wr) = tokio::io::split(connected(&srv, None).await);
+        let asked = std::sync::atomic::AtomicUsize::new(0);
+        let ask = async {
+            while asked.load(Ordering::Relaxed) < MANY {
+                proto::write_msg(&mut wr, &ClientMsg::Ping).await.unwrap();
+                asked.fetch_add(1, Ordering::Relaxed);
+            }
+        };
+        tokio::pin!(ask);
+        let held = tokio::time::timeout(Duration::from_secs(2), &mut ask).await;
+        assert!(held.is_err(), "took {MANY} requests without an answer read");
+        // Once it reads, it gets every answer.
+        let answers = async {
+            for _ in 0..MANY {
+                let answer = proto::read_msg(&mut rd).await.unwrap();
+                assert!(matches!(answer, Some(ServerMsg::Pong)));
+            }
+        };
+        let both = async { tokio::join!(ask, answers) };
+        let done = tokio::time::timeout(Duration::from_secs(30), both).await;
+        done.expect("every answer");
+    }
+
+    /// What a client gets that asks the daemon to stop, over QUIC or the
+    /// local socket, and whether the daemon does.
+    async fn asked_to_stop(quic: bool) -> (ServerMsg, bool) {
+        let srv = server();
+        // As the daemon does: without a receiver nothing is sent.
+        let stopping = srv.shutdown.subscribe();
+        let from = quic.then_some(IpAddr::from([192, 0, 2, 1]));
+        let mut client = connected(&srv, from).await;
         let stop = ClientMsg::Shutdown;
         proto::write_msg(&mut client, &stop).await.unwrap();
         let answer = next(&mut client).await;
@@ -2305,7 +2349,7 @@ mod tests {
         assert_eq!(srv.watched(Some(session)).unwrap(), session);
         assert!(srv.watched(Some(session + 1)).is_err());
         let (tx, mut rd) = writing(&srv);
-        tx.send(Out::Show(View::Session(session))).unwrap();
+        tx.try_send(Out::Show(View::Session(session))).unwrap();
         let ServerMsg::Layout(layout) = next(&mut rd).await else {
             panic!("a layout first");
         };
@@ -2326,7 +2370,7 @@ mod tests {
         let pane = panes(&srv, a)[0].0;
         // Until the pane has looked, which takes output, it names none.
         let (tx, mut rd) = writing_to(&srv, proto::FOREGROUND);
-        tx.send(Out::Show(View::Window(a))).unwrap();
+        tx.try_send(Out::Show(View::Window(a))).unwrap();
         assert!(matches!(next(&mut rd).await, ServerMsg::Layout(_)));
         assert!(matches!(next(&mut rd).await, ServerMsg::Screen(_)));
         let ServerMsg::Foreground { pane: of, programs } = next(&mut rd).await else {
@@ -2349,10 +2393,10 @@ mod tests {
 
         // An older client is sent none: it could not read the frame.
         let (tx, mut rd) = writing(&srv);
-        tx.send(Out::Show(View::Window(a))).unwrap();
+        tx.try_send(Out::Show(View::Window(a))).unwrap();
         assert!(matches!(next(&mut rd).await, ServerMsg::Layout(_)));
         assert!(matches!(next(&mut rd).await, ServerMsg::Screen(_)));
-        tx.send(Out::Msg(ServerMsg::Pong)).unwrap();
+        tx.try_send(Out::Msg(ServerMsg::Pong)).unwrap();
         assert!(matches!(next(&mut rd).await, ServerMsg::Pong));
     }
 
@@ -2377,7 +2421,7 @@ mod tests {
             watched,
         ] {
             let (tx, mut rd) = writing(&srv);
-            tx.send(Out::Show(view)).unwrap();
+            tx.try_send(Out::Show(view)).unwrap();
             // Its layout and screen come first: it is subscribed by now.
             assert!(matches!(next(&mut rd).await, ServerMsg::Layout(_)));
             assert!(matches!(next(&mut rd).await, ServerMsg::Screen(_)));
@@ -2397,7 +2441,7 @@ mod tests {
         assert_eq!(first_copy, ["secret", "other", "secret"]);
         // And one that only watches is sent none.
         let (tx, rd) = &mut ends[3];
-        tx.send(Out::Msg(ServerMsg::Pong)).unwrap();
+        tx.try_send(Out::Msg(ServerMsg::Pong)).unwrap();
         loop {
             match next(rd).await {
                 ServerMsg::Clipboard(text) => panic!("a watcher was sent {text:?}"),
@@ -2412,9 +2456,9 @@ mod tests {
         let srv = server();
         let (tx, mut rd) = writing(&srv);
         let text = "x".repeat(17 << 20);
-        tx.send(Out::Msg(ServerMsg::Text { pane: 1, text }))
+        tx.try_send(Out::Msg(ServerMsg::Text { pane: 1, text }))
             .unwrap();
-        tx.send(Out::Msg(ServerMsg::Pong)).unwrap();
+        tx.try_send(Out::Msg(ServerMsg::Pong)).unwrap();
         assert!(matches!(next(&mut rd).await, ServerMsg::Error(e) if e.contains("too large")));
         assert!(
             matches!(next(&mut rd).await, ServerMsg::Pong),
