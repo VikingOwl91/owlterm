@@ -72,10 +72,14 @@ fn is_keyboard_mode_report(text: &str) -> bool {
 /// queued in order and flushed after each parse: programs like fish send a
 /// colour query followed by DA1 and treat the DA1 answer as "no more
 /// replies", so a colour answer must not overtake or trail it.
+/// A pane's OSC 52 copy, for the windows that show the pane.
+pub type Copy = (PaneId, String);
+
 struct Listener {
+    pane: PaneId,
     replies: Arc<Mutex<Vec<Reply>>>,
     title: Arc<Mutex<String>>,
-    clipboard: broadcast::Sender<String>,
+    clipboard: broadcast::Sender<Copy>,
 }
 
 impl EventListener for Listener {
@@ -93,7 +97,7 @@ impl EventListener for Listener {
             // OSC 52 writes. The engine refuses reads (its default policy);
             // the primary selection is left alone.
             Event::ClipboardStore(ClipboardType::Clipboard, text) if text.len() <= MAX_COPY => {
-                let _ = self.clipboard.send(text);
+                let _ = self.clipboard.send((self.pane, text));
             }
             // A program sets it: kept short enough for a frame and a window.
             Event::Title(title) => {
@@ -162,7 +166,7 @@ pub struct SpawnOpts<'a> {
     pub cols: u16,
     pub rows: u16,
     /// Where OSC 52 copies go.
-    pub clipboard: &'a broadcast::Sender<String>,
+    pub clipboard: &'a broadcast::Sender<Copy>,
     pub config: &'a proto::TermConfig,
     /// The daemon's instance, for OWLTERM_DAEMON.
     pub instance: &'a str,
@@ -217,6 +221,7 @@ impl Pane {
         let title = Arc::new(Mutex::new(String::new()));
         let replies = Arc::new(Mutex::new(Vec::new()));
         let listener = Listener {
+            pane: id,
             replies: replies.clone(),
             title: title.clone(),
             clipboard: opts.clipboard.clone(),
@@ -1192,6 +1197,7 @@ mod tests {
     fn keyboard_mode_query_reports_set_flags() {
         let replies = Arc::new(Mutex::new(Vec::new()));
         let listener = Listener {
+            pane: 1,
             replies: replies.clone(),
             title: Arc::default(),
             clipboard: broadcast::channel(1).0,

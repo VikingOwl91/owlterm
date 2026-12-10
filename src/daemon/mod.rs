@@ -193,7 +193,7 @@ pub struct Server {
     exited: mpsc::UnboundedSender<PaneId>,
     shutdown: watch::Sender<bool>,
     /// OSC 52 copies from any pane, for attached windows.
-    clipboard: broadcast::Sender<String>,
+    clipboard: broadcast::Sender<pane::Copy>,
     shell: String,
     /// Where panes start.
     cwd: PathBuf,
@@ -453,6 +453,13 @@ impl Server {
     }
 
     /// The layout a window shows; without panes once its session ended.
+    /// Whether `window` shows the session `pane` is in.
+    fn shows(&self, window: WindowId, pane: PaneId) -> bool {
+        let inner = self.inner.lock().unwrap();
+        let shown = inner.windows.get(&window).map(|w| w.session);
+        shown.is_some() && shown == inner.owner.get(&pane).copied()
+    }
+
     /// The session a connection watches: the one it names, else the one
     /// ctl commands go to.
     fn watched(&self, session: Option<SessionId>) -> Result<SessionId> {
@@ -1371,10 +1378,17 @@ async fn writer(
                 Some(Out::Show(shown)) => view = Some(shown),
                 None => return Ok(()),
             },
-            copy = clipboard.recv(), if view.is_some() => {
+            copy = clipboard.recv(), if matches!(view, Some(View::Window(_))) => {
                 match copy {
-                    Ok(text) => {
-                        send(&mut wr, &ServerMsg::Clipboard(text)).await?;
+                    // For the windows that show the pane. Another
+                    // session's window has not asked for it, and may be
+                    // on another machine.
+                    Ok((pane, text)) => {
+                        if let Some(View::Window(window)) = view
+                            && srv.shows(window, pane)
+                        {
+                            send(&mut wr, &ServerMsg::Clipboard(text)).await?;
+                        }
                     }
                     // Older copies were overwritten anyway.
                     Err(broadcast::error::RecvError::Lagged(_)) => {}
@@ -1760,6 +1774,57 @@ mod tests {
         // Nothing of the session changed: no size, no window, no order.
         assert_eq!(srv.sessions(), before);
         assert_eq!(srv.status().windows, 0);
+    }
+
+    #[tokio::test]
+    async fn a_copy_goes_to_the_windows_of_its_session() {
+        let srv = server();
+        let a = srv.attach_new(80, 24).unwrap();
+        let b = srv.attach_new(80, 24).unwrap();
+        let also_a = srv.join(session(&srv, a), 80, 24).unwrap();
+        let pane_of = |w| panes(&srv, w)[0].0;
+        assert!(srv.shows(a, pane_of(a)) && srv.shows(also_a, pane_of(a)));
+        assert!(!srv.shows(b, pane_of(a)) && !srv.shows(a, pane_of(b)));
+        assert!(!srv.shows(a, 99) && !srv.shows(99, pane_of(a)));
+
+        // One writer per window, and one that only watches a's session.
+        let mut ends = Vec::new();
+        let watched = View::Session(session(&srv, a));
+        for view in [
+            View::Window(a),
+            View::Window(b),
+            View::Window(also_a),
+            watched,
+        ] {
+            let (tx, mut rd) = writing(&srv);
+            tx.send(Out::Show(view)).unwrap();
+            // Its layout and screen come first: it is subscribed by now.
+            assert!(matches!(next(&mut rd).await, ServerMsg::Layout(_)));
+            assert!(matches!(next(&mut rd).await, ServerMsg::Screen(_)));
+            ends.push((tx, rd));
+        }
+        srv.clipboard.send((pane_of(a), "secret".into())).unwrap();
+        srv.clipboard.send((pane_of(b), "other".into())).unwrap();
+        // The first copy a window is sent is the one of its own session.
+        let mut first_copy = Vec::new();
+        for (_, rd) in &mut ends[..3] {
+            first_copy.push(loop {
+                if let ServerMsg::Clipboard(text) = next(rd).await {
+                    break text;
+                }
+            });
+        }
+        assert_eq!(first_copy, ["secret", "other", "secret"]);
+        // And one that only watches is sent none.
+        let (tx, rd) = &mut ends[3];
+        tx.send(Out::Msg(ServerMsg::Pong)).unwrap();
+        loop {
+            match next(rd).await {
+                ServerMsg::Clipboard(text) => panic!("a watcher was sent {text:?}"),
+                ServerMsg::Pong => break,
+                _ => {}
+            }
+        }
     }
 
     #[tokio::test]

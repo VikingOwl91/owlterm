@@ -208,7 +208,8 @@ to select anyway. On the alternate screen (full-screen programs like
 (mode 1007). A click focuses the pane under the pointer.
 
 Programs can copy to the clipboard with OSC 52 (also over SSH); reading it
-that way is refused. Wayland only lets the focused window set the
+that way is refused. A copy goes to the windows that show the program's
+session and to no other. Wayland only lets the focused window set the
 clipboard, so a copy made while owlterm is unfocused is lost.
 
 owlterm reflows wrapped lines on resize. fish does not know that yet and
