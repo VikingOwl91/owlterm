@@ -91,7 +91,7 @@ pub struct ConnArgs {
     #[arg(long, requires = "quic")]
     cert: Option<PathBuf>,
     /// QUIC access token (default: read from next to the socket).
-    #[arg(long, env = "OWLTERM_TOKEN", requires = "quic")]
+    #[arg(long, env = "OWLTERM_TOKEN", hide_env_values = true, requires = "quic")]
     token: Option<String>,
 }
 
@@ -394,6 +394,20 @@ mod tests {
 
     fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
         parse_cli(std::iter::once("owlterm").chain(args.iter().copied()))
+    }
+
+    /// Help and errors go to the screen, into logs and bug reports.
+    #[test]
+    fn the_token_is_not_in_the_help() {
+        fn tokens(command: &clap::Command) -> Vec<bool> {
+            let own = command.get_arguments().filter(|a| a.get_id() == "token");
+            let mut hidden: Vec<bool> = own.map(|a| a.is_hide_env_values_set()).collect();
+            hidden.extend(command.get_subcommands().flat_map(tokens));
+            hidden
+        }
+        let hidden = tokens(&<Cli as clap::CommandFactory>::command());
+        assert!(!hidden.is_empty());
+        assert!(hidden.iter().all(|&h| h), "{hidden:?}");
     }
 
     #[cfg(feature = "wayland")]

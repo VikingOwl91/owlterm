@@ -15,8 +15,6 @@ missing things is in [docs/limits.md](docs/limits.md).
 
 ### Security
 
-- [ ] `--help` prints the value of `OWLTERM_TOKEN` (reproduced). clap's
-  `hide_env_values` stops that.
 - [ ] The fallback directory `/tmp/owlterm-<UID>` is used without checking who owns
   it, so another user could create it first and pose as the daemon. Only without
   `XDG_RUNTIME_DIR`.
