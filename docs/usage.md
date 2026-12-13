@@ -107,7 +107,8 @@ the one marked `*` in `ctl sessions`.
 
 Run `expect` and `wait-for` from another pane than the one they wait on, or from
 outside owlterm. In its own pane the shell is busy with the wait and reads what
-you sent only after it, so the answer never comes. owlterm warns of that.
+you sent only after it, so the answer never comes. owlterm refuses such a wait
+with status 1; `expect` still finds what its own pane shows already.
 
 **Key names** for `ctl key`: `enter`, `backspace`, `tab`, `esc`, `up`, `down`,
 `left`, `right`, `home`, `end`, `pageup`, `pagedown`, `insert`, `delete` and
@@ -131,7 +132,7 @@ owlterm ctl expect "made-$run-[0-9]" --timeout 600
 |---|---|
 | 0 | found; the line is on stdout |
 | 124 | not found in time; what the pane shows is on stderr |
-| 1 | no such pane, the pane closed, or the daemon stopped or was reloaded |
+| 1 | no such pane, the pane closed, a wait for the pane it runs in, or the daemon stopped or was reloaded |
 | 2 | the pattern is no regex, or options that can't be together |
 
 It sees the screen, not the output:

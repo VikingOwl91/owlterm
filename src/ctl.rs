@@ -240,12 +240,14 @@ async fn expect(
                 ServerMsg::Text { pane, text } => (pane, text),
                 other => bail!("the daemon answered {other:?}"),
             };
-            if !std::mem::replace(&mut looked, true) {
-                warn_of_its_own(id, local);
-            }
             pane = Some(id);
             if let Some(lines) = pattern.lines(&text) {
                 return anyhow::Ok(lines.to_owned());
+            }
+            // What is there already is found in any pane. More does not
+            // come to this one.
+            if !std::mem::replace(&mut looked, true) {
+                not_its_own(id, local)?;
             }
             shown = Some((id, text));
             tokio::time::sleep(LOOKS_EVERY).await;
@@ -297,8 +299,8 @@ async fn wait_for(conn: &mut Conn, what: Wait, local: bool) -> Result<Ended> {
                     if output.is_none() && quiet_for.is_none() && !asked_before {
                         eprintln!("owlterm: pane {id} had ended before");
                     }
-                    if !asked_before {
-                        warn_of_its_own(id, local);
+                    if output.is_some() && !asked_before {
+                        not_its_own(id, local)?;
                     }
                     (pane, asked_before) = (Some(id), true);
                     output
@@ -343,22 +345,23 @@ async fn wait_for(conn: &mut Conn, what: Wait, local: bool) -> Result<Ended> {
     Ok(Ended::TimedOut)
 }
 
-/// Says so if a wait is for the pane it runs in. There the shell reads
-/// what was sent to the pane only when the wait has ended, so a wait for
-/// the answer to it cannot end by itself. Something else may still write
-/// there, as a job in the background: a warning, no error.
+/// Refuses a wait for the pane it runs in. There the shell reads what
+/// was sent to the pane only when the wait has ended, so a wait for the
+/// answer to it would last its whole time, or for ever. That a job in
+/// the background could still write there is given up for it.
 ///
 /// A pane knows its id and not its daemon's socket: a wait from a pane
 /// of one daemon for the pane of that id in another on this machine is
-/// warned of as well.
-fn warn_of_its_own(pane: PaneId, local: bool) {
+/// refused as well.
+fn not_its_own(pane: PaneId, local: bool) -> Result<()> {
     let own = std::env::var("OWLTERM_PANE").ok();
     if local && own.and_then(|id| id.parse().ok()) == Some(pane) {
-        eprintln!(
-            "owlterm: pane {pane} is the one this command runs in. \
-             What is sent to it is read when this command has ended."
+        bail!(
+            "pane {pane} is the one this command runs in: its shell reads what is \
+             sent to it only when this command has ended. Wait from another pane"
         );
     }
+    Ok(())
 }
 
 /// Why the daemon gives no answer.

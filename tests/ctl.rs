@@ -320,23 +320,27 @@ fn expect_waits_for_what_a_pane_comes_to_show() {
     assert_eq!(found.stdout, "READY-42\n");
     // What is there already is found at once, in the case it is asked in.
     assert_eq!(scratch.ok(&["ctl", "expect", "READY-4"]), "READY-42\n");
-    // Asked from the pane itself, as its shell would run it: the shell
-    // reads nothing meanwhile, and that is said. Not from another pane.
-    let from = |pane: &str| {
+    // Asked from the pane itself, as its shell would run it: what is
+    // there is found, but the shell reads nothing meanwhile, so a wait
+    // for more is refused at once. Not from another pane.
+    let from = |pane: &str, pattern: &str| {
         let mut cmd = scratch.owlterm();
-        cmd.args(["ctl", "expect", "READY-4", "--pane", "1"]);
+        cmd.args(["ctl", "expect", pattern, "--pane", "1", "--timeout", "1"]);
         cmd.env("OWLTERM_PANE", pane);
         common::finish(cmd, "ctl expect from a pane")
     };
-    let own = from("1");
+    let own = from("1", "READY-4");
     assert_eq!((own.code, own.stdout.as_str()), (Some(0), "READY-42\n"));
+    assert_eq!(own.stderr, "");
+    let own = from("1", "never-this");
+    assert_eq!(own.code, Some(1), "{}", own.stderr);
     assert!(
         own.stderr
             .contains("pane 1 is the one this command runs in"),
         "{}",
         own.stderr
     );
-    assert_eq!(from("2").stderr, "");
+    assert_eq!(from("2", "never-this").code, Some(124));
     let asked = std::time::Instant::now();
     let done = scratch.run(&["ctl", "expect", "Ready-4", "--timeout", "1"]);
     // In vain: a status of its own, and what the pane shows in its place.
@@ -452,18 +456,27 @@ fn wait_for_end_knows_a_pane_that_went() {
         done.stderr
     );
 
-    // Asked from pane 2 itself, whose shell would wait for the wait: said.
-    let mut own = scratch.owlterm();
-    own.args(["ctl", "wait-for", "end", "--pane", "2", "--timeout", "0.2"]);
-    own.env("OWLTERM_PANE", "2");
-    let done = common::finish(own, "ctl wait-for from a pane");
+    // Asked from pane 2 itself, whose shell would wait for the wait:
+    // refused at once, for its end and for its quiet.
+    for what in ["end", "quiet"] {
+        let mut own = scratch.owlterm();
+        own.args(["ctl", "wait-for", what, "--pane", "2", "--timeout", "15"]);
+        own.env("OWLTERM_PANE", "2");
+        let done = common::finish(own, "ctl wait-for from a pane");
+        assert_eq!(done.code, Some(1), "{what}: {}", done.stderr);
+        assert!(
+            done.stderr
+                .contains("pane 2 is the one this command runs in"),
+            "{what}: {}",
+            done.stderr
+        );
+    }
+    // From pane 1 it is a wait as any.
+    let mut other = scratch.owlterm();
+    other.args(["ctl", "wait-for", "end", "--pane", "2", "--timeout", "0.2"]);
+    other.env("OWLTERM_PANE", "1");
+    let done = common::finish(other, "ctl wait-for from a pane");
     assert_eq!(done.code, Some(124), "{}", done.stderr);
-    assert!(
-        done.stderr
-            .contains("pane 2 is the one this command runs in"),
-        "{}",
-        done.stderr
-    );
 
     // Its end ends the wait, and says nothing.
     let mut waiting = scratch.starts(&["ctl", "wait-for", "end", "--pane", "2"]);
