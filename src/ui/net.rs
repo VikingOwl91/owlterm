@@ -102,21 +102,25 @@ async fn send(
 /// this window showed it.
 async fn rejoin(target: &Target, session: SessionId, said: &Said) -> anyhow::Result<Conn> {
     let mut failure = None;
+    let (cols, rows) = said.size.unwrap_or((80, 24));
+    let join = ClientMsg::Join {
+        session,
+        cols,
+        rows,
+    };
+    // A connection that fails while it asks is one more try: over QUIC
+    // the daemon that leaves may still have answered.
+    let ask = async || {
+        let mut conn = client::connect(target).await?;
+        if let Some(config) = &said.config {
+            proto::write_msg(&mut conn.wr, &ClientMsg::Config(config.clone())).await?;
+        }
+        proto::write_msg(&mut conn.wr, &join).await?;
+        anyhow::Ok(conn)
+    };
     for _ in 0..TRIES {
-        match tokio::time::timeout(PATIENCE, client::connect(target)).await {
-            Ok(Ok(mut conn)) => {
-                if let Some(config) = &said.config {
-                    proto::write_msg(&mut conn.wr, &ClientMsg::Config(config.clone())).await?;
-                }
-                let (cols, rows) = said.size.unwrap_or((80, 24));
-                let join = ClientMsg::Join {
-                    session,
-                    cols,
-                    rows,
-                };
-                proto::write_msg(&mut conn.wr, &join).await?;
-                return Ok(conn);
-            }
+        match tokio::time::timeout(PATIENCE, ask()).await {
+            Ok(Ok(conn)) => return Ok(conn),
             Ok(Err(e)) => failure = Some(e),
             Err(_) => failure = Some(anyhow::anyhow!("it does not answer")),
         }
@@ -163,6 +167,10 @@ pub async fn network(
         let _ = stop.send(());
         let Ok(Some(back)) = sender.await else { return };
         outbox = back;
+        // Heard: the daemon waits for this before it goes.
+        if let Some((_, old)) = &conn.quic {
+            old.close(0u32.into(), b"reloading");
+        }
         // Keeps the QUIC endpoint of the old connection until the new
         // one stands.
         conn = match rejoin(&target, session, &outbox.said).await {

@@ -1212,6 +1212,13 @@ pub async fn run(opts: DaemonOpts) -> Result<()> {
     tokio::spawn(async move {
         let Some(ep) = quic_ep else { return };
         while let Some(incoming) = ep.accept().await {
+            // About to be replaced: the windows it just sent away look for
+            // the daemon that comes, and this one would take them in and
+            // drop them again. Refused, they try once more.
+            if *srv.leaving.borrow() {
+                incoming.refuse();
+                continue;
+            }
             let srv = srv.clone();
             tokio::spawn(async move {
                 let conn = match incoming.await {
@@ -1223,7 +1230,20 @@ pub async fn run(opts: DaemonOpts) -> Result<()> {
                 let Ok((send, recv)) = conn.accept_bi().await else {
                     return;
                 };
+                // Counted until the connection is gone, not only while
+                // it is served: a reload waits for the clients it sent
+                // away to close.
+                srv.clients.fetch_add(1, Ordering::Relaxed);
+                let client = ClientGuard(srv.clone());
                 match handle(srv, Box::new(recv), Box::new(send), Some(from)).await {
+                    // Sent away for a reload, and told so last: a close
+                    // from here would drop what the client has not
+                    // confirmed, and a window that never heard of the
+                    // reload gives up. It closes once it has; the reload
+                    // waits for that as for any client, and no longer.
+                    Ok(()) if *client.0.leaving.borrow() => {
+                        conn.closed().await;
+                    }
                     // The client finished its side after it had every reply
                     // it waited for. Closing from here makes the client the
                     // receiving side of the close, so it can exit at once
@@ -1236,6 +1256,7 @@ pub async fn run(opts: DaemonOpts) -> Result<()> {
                         conn.closed().await;
                     }
                 }
+                drop(client);
             });
         }
     });
