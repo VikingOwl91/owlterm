@@ -327,3 +327,42 @@ fn a_changed_config_reaches_the_window() {
     display.presses(&[], "Return");
     scratch.shows(1, "42-ok");
 }
+
+#[test]
+#[ignore = "starts a compositor: OWLTERM_E2E_COMPOSITOR=cage and --ignored"]
+fn vi_mode_copies_what_a_paste_brings_back() {
+    let scratch = Scratch::new();
+    let _daemon = scratch.daemon(&[]);
+    let display = scratch.display();
+    let _window = typing(&scratch, &display);
+    // The answer has digits where the typed line has the sum.
+    scratch.send(1, "echo zebra-$((6*7))\\n");
+    scratch.shows(1, "zebra-42");
+
+    // In vi mode the keys are owlterm's: back to the answer, to its
+    // end, copied, and out again.
+    display.presses(&["ctrl", "shift"], "space");
+    display.types("?zebra-4");
+    display.presses(&[], "Return");
+    display.types("vEyi");
+    // None of that was for the shell, and what was copied comes back.
+    display.types("echo got-");
+    scratch.shows(1, "$ echo got-");
+    // The copy comes to the window from the daemon, the paste from the
+    // keyboard: wtype is quicker than a hand, and a paste that overtook
+    // the copy brings nothing. Then once more.
+    eventually("the paste", || {
+        display.presses(&["ctrl", "shift"], "v");
+        let pasted = std::time::Instant::now();
+        while pasted.elapsed() < std::time::Duration::from_secs(1) {
+            if scratch.dump(1).contains("$ echo got-z") {
+                return Some(());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        None
+    });
+    scratch.shows(1, "$ echo got-zebra-42");
+    display.presses(&[], "Return");
+    scratch.line(1, |line| (line == "got-zebra-42").then_some(()));
+}

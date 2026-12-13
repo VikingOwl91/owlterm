@@ -42,7 +42,7 @@ the rest, also in the build without the window.
 |---|---|
 | `tests/common/mod.rs` | a daemon on a socket of its own, and waiting for what a pane shows |
 | `tests/ctl.rs` | start, stop, reload and QUIC, through `owlterm ctl` |
-| `tests/window.rs` | windows: keys, sessions, a reload under them (also over QUIC), scrolling, search, config reload |
+| `tests/window.rs` | windows: keys, sessions, a reload under them (also over QUIC), scrolling, search, vi mode, config reload |
 
 The tests in `tests/window.rs` start a compositor, so they only run when you ask:
 

@@ -36,8 +36,8 @@ missing things is in [docs/limits.md](docs/limits.md).
 ## Project
 
 - [ ] More end-to-end tests with a window. `tests/window.rs` covers keys, sessions,
-  a reload, scrolling, search and config reload. Open: vi mode, and what needs a
-  pointer (selection, links, the wheel, a click on the message), for which a
+  a reload, scrolling, search, vi mode with copy and paste, and config reload.
+  Open: what needs a pointer (selection, links, the wheel, a click on the message), for which a
   helper for the virtual pointer has to come into the repository, with a
   dependency for tests. What only shows in the picture (colours, cursor shapes,
   opacity) needs screenshots. The scripts for all of these are kept outside the
