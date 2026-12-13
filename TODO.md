@@ -35,10 +35,10 @@ missing things is in [docs/limits.md](docs/limits.md).
 
 ## Project
 
-- [ ] End-to-end tests for what only shows in the picture: colours, cursor shapes,
-  opacity, the hover on a link, HiDPI. They need screenshots. Also open: programs
-  that take the mouse themselves, and Shift to select anyway. The scripts for
-  these are kept outside the repository.
+- [ ] More end-to-end tests with a window: HiDPI, programs that take the mouse
+  themselves, and Shift to select anyway. For HiDPI the output needs a scale, and
+  the cage 0.1.5 that GitHub has ends when it is given one. The scripts for these
+  are kept outside the repository.
 - [ ] A reload into a build that keeps screens in another form, refused and forced,
   as an end-to-end test. It needs a second build, or a way to tell one build to
   claim another form.

@@ -13,29 +13,11 @@ mod common;
 use common::pointer::Pointer;
 use common::{Scratch, eventually};
 
-/// The window's padding, where no config says otherwise.
-const PADDING: u32 = 4;
-
-/// A pixel in a cell of pane 1, which fills the window: `tenths` of the
-/// cell's width from its left edge, at half its height. A selection
-/// takes a cell from its middle on, so a drag starts left of that and
-/// ends right of it. Good near the left and the top: the cells are a
-/// whole number of pixels wide, and what the window has left over is not
-/// known here.
+/// A pixel in a cell of pane 1: `tenths` of the cell's width from its
+/// left edge, at half its height. A selection takes a cell from its
+/// middle on, so a drag starts left of that and ends right of it.
 fn cell(scratch: &Scratch, pointer: &Pointer, (col, tenths): (u32, u32), row: u32) -> (u32, u32) {
-    let (width, height) = pointer.size();
-    let (cols, rows) = scratch.size(1);
-    let x = PADDING + (10 * col + tenths) * (width - 2 * PADDING) / (10 * cols);
-    let y = PADDING + (2 * row + 1) * (height - 2 * PADDING) / (2 * rows);
-    (x, y)
-}
-
-/// The row of pane 1 that shows `line`, and nothing else.
-fn row_of(scratch: &Scratch, line: &str) -> u32 {
-    eventually(&format!("a row with {line}"), || {
-        let shown = scratch.dump(1);
-        shown.lines().position(|l| l == line).map(|row| row as u32)
-    })
+    scratch.cell(pointer.size(), col, row).at(tenths)
 }
 
 /// Pastes at the prompt, after `echo got-`, and waits for what came. A
@@ -129,7 +111,7 @@ fn a_drag_selects_what_a_copy_takes() {
     let mut pointer = display.pointer();
     let _window = display.typing();
     scratch.send(1, "echo zebra-$((6*7)) and more\\n");
-    let row = row_of(&scratch, "zebra-42 and more");
+    let row = scratch.row_of("zebra-42 and more");
 
     // From the z to the 2: eight cells.
     let from = cell(&scratch, &pointer, (0, 2), row);
@@ -149,7 +131,7 @@ fn clicks_select(times: u32, expected: &str) {
     let mut pointer = display.pointer();
     let _window = display.typing();
     scratch.send(1, "echo zebra $((6*7))-times over\\n");
-    let row = row_of(&scratch, "zebra 42-times over");
+    let row = scratch.row_of("zebra 42-times over");
     let at = cell(&scratch, &pointer, (10, 5), row);
     pointer.clicks(at, times);
     display.presses(&["ctrl", "shift"], "c");
@@ -179,13 +161,11 @@ fn a_click_takes_the_message_away() {
     let (cols, rows) = scratch.size(1);
 
     // A mistake in the config puts a message on a line at the top.
-    let config = scratch.file("config/owlterm/config.toml");
-    std::fs::create_dir(config.parent().unwrap()).unwrap();
-    std::fs::write(&config, "[font]\nfamliy = \"x\"\n").unwrap();
+    scratch.config("[font]\nfamliy = \"x\"\n");
     eventually("the message", || {
         (scratch.size(1) == (cols, rows - 1)).then_some(())
     });
-    pointer.clicks((pointer.size().0 / 2, PADDING + 2), 1);
+    pointer.clicks((pointer.size().0 / 2, 6), 1);
     eventually("the message to go", || {
         (scratch.size(1) == (cols, rows)).then_some(())
     });
@@ -208,7 +188,7 @@ fn ctrl_and_a_click_open_a_link() {
     let mut pointer = display.pointer();
     let _window = display.typing();
     scratch.send(1, "echo see https://example.com/$((6*7)) there\\n");
-    let row = row_of(&scratch, "see https://example.com/42 there");
+    let row = scratch.row_of("see https://example.com/42 there");
     let link = cell(&scratch, &pointer, (10, 5), row);
     let opened = || std::fs::read_to_string(&asked).unwrap_or_default();
 

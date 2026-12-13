@@ -29,8 +29,8 @@ cargo audit
 They also fail if any dependency, direct or not, comes from
 [waycrate](https://github.com/waycrate): owlterm uses nothing from there.
 
-A job of its own runs the [tests with a window](#end-to-end-tests), with the cage
-and the wtype of Ubuntu 24.04.
+A job of its own runs the [tests with a window](#end-to-end-tests), with the cage,
+the wtype and the grim of Ubuntu 24.04.
 
 Every Monday it runs them again, because a new Rust release or security advisory can
 break what passed before. It also tests owlterm with the newest versions of its
@@ -47,17 +47,19 @@ the rest, also in the build without the window.
 | `tests/ctl.rs` | start, stop, reload and QUIC, through `owlterm ctl` |
 | `tests/window.rs` | windows: keys, sessions, a reload under them (also over QUIC), scrolling, search, vi mode, config reload |
 | `tests/pointer.rs` | windows under a pointer: focus, the wheel, selections, links, the message |
+| `tests/picture.rs` | what only the picture shows: colours, the cursor's shape, opacity, the line under a link |
 | `tests/common/pointer.rs` | the pointer: a client of the compositor that asks for a virtual one |
 
-The tests in `tests/window.rs` and `tests/pointer.rs` start a compositor, so they
-only run when you ask:
+The tests in `tests/window.rs`, `tests/pointer.rs` and `tests/picture.rs` start a
+compositor, so they only run when you ask:
 
 ```sh
-OWLTERM_E2E_COMPOSITOR=cage cargo test --test window --test pointer -- --ignored
+OWLTERM_E2E_COMPOSITOR=cage cargo test --test window --test pointer --test picture -- --ignored
 ```
 
-They need [cage](https://github.com/cage-kiosk/cage) and
-[wtype](https://github.com/atx/wtype). Each test gets a cage of its own without a
+They need [cage](https://github.com/cage-kiosk/cage),
+[wtype](https://github.com/atx/wtype) and, for the pictures,
+[grim](https://gitlab.freedesktop.org/emersion/grim). Each test gets a cage of its own without a
 screen. Its display is in the test's directory, and it knows neither your session
 bus nor your display, so it cannot reach your desktop. On GitHub they run in a job
 of their own, with cage 0.1.5: keep to what that one can do.
@@ -87,6 +89,11 @@ When you write one:
   `Scratch::send`, which gets there by a shorter road.
 - **Ask the daemon, not the picture.** A scrolled view shows in `ctl dump`, a
   message at the top of the window or another font in the size `ctl list` gives.
+- **Take a picture only of what nothing else shows**, with `Display::sees`, which
+  looks again until the picture is as it should be: the window draws after the
+  daemon knows, and the compositor shows it later still. Keep no pictures to
+  compare with, the font is another one elsewhere. Name the colours in the test's
+  config and look at cells without a letter.
 - **A run you interrupt cleans up nothing.** Its daemons stay, with their shells;
   cage and the keyboard end after ten minutes. All of them have `/tmp/owlterm-e2e-`
   in their arguments or in `XDG_RUNTIME_DIR`.

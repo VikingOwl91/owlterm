@@ -301,6 +301,37 @@ impl Scratch {
         found.unwrap_or_else(|| panic!("no pane {pane} in {list:?}"))
     }
 
+    /// The row of pane 1 that shows `line`, and nothing else.
+    pub fn row_of(&self, line: &str) -> u32 {
+        eventually(&format!("a row with {line:?}"), || {
+            let shown = self.dump(1);
+            shown.lines().position(|l| l == line).map(|row| row as u32)
+        })
+    }
+
+    /// Where a cell of pane 1 is in a window that the pane fills, on an
+    /// output of `output` pixels, which cage gives a window all of. For
+    /// the padding and the font that owlterm starts with: cells are a
+    /// whole number of pixels, and the window has less than one left over.
+    pub fn cell(&self, output: (u32, u32), col: u32, row: u32) -> Cell {
+        let (cols, rows) = self.size(1);
+        let width = (output.0 - 2 * PADDING) / cols;
+        let height = (output.1 - 2 * PADDING) / rows;
+        Cell {
+            x: PADDING + col * width,
+            y: PADDING + row * height,
+            width,
+            height,
+        }
+    }
+
+    /// Writes the config file that the windows of this test read.
+    pub fn config(&self, toml: &str) {
+        let file = self.dir.join("config/owlterm/config.toml");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, toml).unwrap();
+    }
+
     /// The pane with the focus, which `ctl list` marks.
     pub fn focused(&self) -> u32 {
         let list = self.ok(&["ctl", "list"]);
@@ -373,6 +404,71 @@ impl Drop for Daemon<'_> {
 }
 
 /// A compositor that is this test's child, and the keyboard typed on.
+/// The window's padding in pixels, where no config says otherwise.
+const PADDING: u32 = 4;
+
+/// The pixels of a cell: its top left corner and its size.
+#[derive(Clone, Copy, Debug)]
+pub struct Cell {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl Cell {
+    /// The pixel `tenths` of its width from the left, at half its height.
+    pub fn at(&self, tenths: u32) -> (u32, u32) {
+        (self.x + tenths * self.width / 10, self.y + self.height / 2)
+    }
+
+    pub fn middle(&self) -> (u32, u32) {
+        self.at(5)
+    }
+}
+
+/// What the compositor shows, as grim took it.
+pub struct Picture {
+    width: u32,
+    height: u32,
+    rgb: Vec<u8>,
+}
+
+impl Picture {
+    /// From a PPM of the kind grim writes: P6, 255 a channel.
+    fn read(ppm: &[u8]) -> Self {
+        let mut rest = ppm;
+        let mut word = || {
+            let end = rest.iter().position(u8::is_ascii_whitespace).unwrap();
+            let word = std::str::from_utf8(&rest[..end]).unwrap().to_owned();
+            rest = &rest[end + 1..];
+            word
+        };
+        assert_eq!(word(), "P6");
+        let width: u32 = word().parse().unwrap();
+        let height: u32 = word().parse().unwrap();
+        assert_eq!(word(), "255");
+        assert_eq!(rest.len(), (width * height * 3) as usize);
+        Self {
+            width,
+            height,
+            rgb: rest.to_vec(),
+        }
+    }
+
+    pub fn size(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    /// The colour of a pixel, as 0xrrggbb.
+    pub fn at(&self, (x, y): (u32, u32)) -> u32 {
+        assert!(x < self.width && y < self.height, "({x}, {y}) is outside");
+        let i = ((y * self.width + x) * 3) as usize;
+        let [r, g, b] = [self.rgb[i], self.rgb[i + 1], self.rgb[i + 2]].map(u32::from);
+        r << 16 | g << 8 | b
+    }
+}
+
 pub struct Display<'a> {
     scratch: &'a Scratch,
     cage: Child,
@@ -412,6 +508,37 @@ impl Display<'_> {
     #[cfg(feature = "wayland")]
     pub fn pointer(&self) -> pointer::Pointer {
         pointer::Pointer::on(&self.scratch.dir.join("run").join(&self.name))
+    }
+
+    /// What the display shows now.
+    pub fn shot(&self) -> Picture {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let file = self.scratch.dir.join(format!("shot-{n}.ppm"));
+        let mut cmd = self.scratch.command("grim");
+        cmd.env("WAYLAND_DISPLAY", &self.name);
+        cmd.args(["-t", "ppm"]).arg(&file);
+        let done = finish(cmd, "grim");
+        assert!(done.ok, "grim: {}", done.stderr);
+        let picture = Picture::read(&std::fs::read(&file).unwrap());
+        std::fs::remove_file(file).unwrap();
+        picture
+    }
+
+    /// Looks until the display shows what `found` looks for. That a pane
+    /// has a text says nothing of the picture: the window draws it later,
+    /// and the compositor shows it later still. `found` says what is
+    /// missing, for the test that waited in vain.
+    pub fn sees<T>(&self, mut found: impl FnMut(&Picture) -> Result<T, String>) -> T {
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            let missing = match found(&self.shot()) {
+                Ok(seen) => return seen,
+                Err(missing) => missing,
+            };
+            assert!(Instant::now() < deadline, "the picture: {missing}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 
     fn wtype(&self) -> Command {
