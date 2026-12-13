@@ -404,6 +404,17 @@ impl Drop for Daemon<'_> {
 }
 
 /// A compositor that is this test's child, and the keyboard typed on.
+/// A key held down. A keyboard that goes takes its keys along, so the
+/// end of its wtype lets go of it.
+pub struct Held(Child);
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 /// The window's padding in pixels, where no config says otherwise.
 const PADDING: u32 = 4;
 
@@ -582,6 +593,16 @@ impl Display<'_> {
         during();
         let _ = wtype.kill();
         let _ = wtype.wait();
+    }
+
+    /// Holds `held` down until what this gives is dropped, and types
+    /// `key` twice after pressing it: once the pane shows those two, the
+    /// window knows of the held key. They come as without it, wtype's
+    /// keys have one level each.
+    pub fn held(&self, held: &str, key: &str) -> Held {
+        let mut cmd = self.wtype();
+        cmd.args(["-M", held, "-k", key, "-k", key, "-s", "600000"]);
+        Held(cmd.spawn().unwrap())
     }
 
     /// Waits until keys reach `pane`, which the window with the keyboard

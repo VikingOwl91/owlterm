@@ -223,3 +223,113 @@ fn ctrl_and_a_click_open_a_link() {
     display.presses(&[], "Return");
     scratch.shows(1, "42-after");
 }
+
+/// Has the shell of pane 1 ask for the mouse, with `modes` (1000 for
+/// clicks, 1002 for drags too, 1006 for how they are written), and then
+/// show what it gets, with `^[` for an escape.
+fn takes_the_mouse(scratch: &Scratch, modes: &str) {
+    let asks =
+        format!("printf '\\\\033[?{modes}h'; stty -icanon -echo; echo rea$((1+1))dy; cat -v\\n");
+    scratch.send(1, &asks);
+    scratch.shows(1, "rea2dy");
+}
+
+/// What the program in pane 1 got since it took the mouse, on one line.
+fn got(scratch: &Scratch) -> String {
+    let shown = scratch.dump(1).replace('\n', "");
+    let (_, got) = shown.split_once("rea2dy").expect("the program runs");
+    got.to_owned()
+}
+
+#[test]
+#[ignore = "starts a compositor: OWLTERM_E2E_COMPOSITOR=cage and --ignored"]
+fn a_program_that_asks_gets_the_mouse() {
+    let scratch = Scratch::new();
+    let _daemon = scratch.daemon(&[]);
+    let display = scratch.display();
+    let mut pointer = display.pointer();
+    let _window = display.typing();
+    takes_the_mouse(&scratch, "1002;1006");
+    let gets = |expected: &str| {
+        eventually(&format!("the program to get {expected}"), || {
+            (got(&scratch) == expected).then_some(())
+        })
+    };
+
+    // A click: pressed and let go, in the cell it was in, counted from 1.
+    pointer.clicks(cell(&scratch, &pointer, (5, 5), 4), 1);
+    gets("^[[<0;6;5M^[[<0;6;5m");
+    // A drag: where it went with the button held, cell by cell.
+    let from = cell(&scratch, &pointer, (0, 5), 6);
+    let to = cell(&scratch, &pointer, (2, 5), 6);
+    pointer.drags(from, to);
+    gets("^[[<0;6;5M^[[<0;6;5m^[[<0;1;7M^[[<32;2;7M^[[<32;3;7M^[[<0;3;7m");
+}
+
+#[test]
+#[ignore = "starts a compositor: OWLTERM_E2E_COMPOSITOR=cage and --ignored"]
+fn a_program_with_the_mouse_gets_the_wheel() {
+    let scratch = Scratch::new();
+    let _daemon = scratch.daemon(&[]);
+    let display = scratch.display();
+    let mut pointer = display.pointer();
+    let _window = display.typing();
+    scratch.send(1, "seq 1 200\\n");
+    scratch.shows(1, "200");
+    takes_the_mouse(&scratch, "1000;1006");
+
+    pointer.moves(cell(&scratch, &pointer, (5, 5), 4));
+    pointer.wheel(-1);
+    pointer.wheel(1);
+    eventually("the program to get the wheel", || {
+        (got(&scratch) == "^[[<64;6;5M^[[<65;6;5M").then_some(())
+    });
+    // The view stayed at the bottom: the wheel was the program's.
+    assert!(scratch.dump(1).contains("rea2dy"));
+}
+
+#[test]
+#[ignore = "starts a compositor: OWLTERM_E2E_COMPOSITOR=cage and --ignored"]
+fn shift_selects_where_a_program_has_the_mouse() {
+    let scratch = Scratch::new();
+    let _daemon = scratch.daemon(&[]);
+    let display = scratch.display();
+    let mut pointer = display.pointer();
+    let _window = display.typing();
+    scratch.send(1, "echo zebra-$((6*7)) and more\\n");
+    let row = scratch.row_of("zebra-42 and more");
+    takes_the_mouse(&scratch, "1000;1006");
+
+    // With Shift held a drag selects, as where no program has the mouse.
+    let shift = display.held("shift", "q");
+    eventually("Shift to be held", || (got(&scratch) == "qq").then_some(()));
+    let from = cell(&scratch, &pointer, (0, 2), row);
+    let to = cell(&scratch, &pointer, (7, 8), row);
+    pointer.drags(from, to);
+    drop(shift);
+    // Copied before the next key, which ends the selection. Shift is up
+    // when that key comes without it.
+    display.presses(&["ctrl", "shift"], "c");
+    display.types("w");
+    eventually("Shift to be up", || (got(&scratch) == "qqw").then_some(()));
+
+    // The program got what was selected only now, as a paste. A paste
+    // that overtook the copy brings nothing: then once more.
+    eventually("the paste", || {
+        display.presses(&["ctrl", "shift"], "v");
+        let since = std::time::Instant::now();
+        while since.elapsed() < std::time::Duration::from_secs(1) {
+            if got(&scratch).starts_with("qqwz") {
+                return Some(());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        None
+    });
+    // And of the drag it got nothing: a click without Shift, which came
+    // after it, is the first it hears of the mouse.
+    pointer.clicks(cell(&scratch, &pointer, (5, 5), 4), 1);
+    eventually("the program to get the click", || {
+        (got(&scratch) == "qqwzebra-42^[[<0;6;5M^[[<0;6;5m").then_some(())
+    });
+}

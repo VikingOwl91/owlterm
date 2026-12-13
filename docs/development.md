@@ -46,7 +46,7 @@ the rest, also in the build without the window.
 | `tests/common/mod.rs` | a daemon on a socket of its own, and waiting for what a pane shows |
 | `tests/ctl.rs` | start, stop, reload and QUIC, through `owlterm ctl` |
 | `tests/window.rs` | windows: keys, sessions, a reload under them (also over QUIC), scrolling, search, vi mode, config reload |
-| `tests/pointer.rs` | windows under a pointer: focus, the wheel, selections, links, the message |
+| `tests/pointer.rs` | windows under a pointer: focus, the wheel, selections, links, the message, programs that take the mouse |
 | `tests/picture.rs` | what only the picture shows: colours, the cursor's shape, opacity, the line under a link |
 | `tests/common/pointer.rs` | the pointer: a client of the compositor that asks for a virtual one |
 
@@ -84,6 +84,8 @@ When you write one:
   so they never count as one more click of the press before.
 - **Aim inside a cell.** A selection takes a cell from its middle on: start a drag
   left of the middle and end it right of it.
+- **Hold a key with `Display::held`**, and wait for the two keys it types: a key
+  that wtype holds is down some time after wtype started.
 - **A typed key is on its way, not there.** It goes through the window to the
   daemon. Wait for what it does before you type into the same pane with
   `Scratch::send`, which gets there by a shorter road.

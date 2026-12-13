@@ -35,10 +35,9 @@ missing things is in [docs/limits.md](docs/limits.md).
 
 ## Project
 
-- [ ] More end-to-end tests with a window: HiDPI, programs that take the mouse
-  themselves, and Shift to select anyway. For HiDPI the output needs a scale, and
-  the cage 0.1.5 that GitHub has ends when it is given one. The scripts for these
-  are kept outside the repository.
+- [ ] An end-to-end test with a window for HiDPI. The output needs a scale, and the
+  cage 0.1.5 that GitHub has ends when it is given one. The script for it is kept
+  outside the repository.
 - [ ] A reload into a build that keeps screens in another form, refused and forced,
   as an end-to-end test. It needs a second build, or a way to tell one build to
   claim another form.
