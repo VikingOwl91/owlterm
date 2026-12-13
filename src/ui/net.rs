@@ -3,6 +3,7 @@
 //! and when the daemon replaces itself the window finds it again and
 //! asks for the session it showed.
 
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use smithay_client_toolkit::reexports::calloop::channel::Sender;
@@ -20,6 +21,37 @@ pub enum NetEvent {
     /// again: the answer is on its way.
     Rejoined,
     Closed(String),
+}
+
+/// The QUIC connection a window has now: its first, or the one to the
+/// daemon that came out of the last reload. None over a Unix socket.
+#[derive(Clone, Default)]
+pub struct Current(Arc<Mutex<Option<(quinn::Endpoint, quinn::Connection)>>>);
+
+impl Current {
+    pub fn new(conn: &Conn) -> Self {
+        let current = Self::default();
+        current.is(conn);
+        current
+    }
+
+    fn is(&self, conn: &Conn) {
+        let mut current = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        *current = conn.quic.clone();
+    }
+
+    /// Closes it and waits a moment for the close to go out: a QUIC peer
+    /// that just vanishes counts as there for quinn's idle timeout (30 s),
+    /// and its session would not show as detached until then. A daemon
+    /// that does not answer is not waited for.
+    pub async fn close(&self) {
+        let current = self.0.lock().unwrap_or_else(PoisonError::into_inner).take();
+        let Some((endpoint, conn)) = current else {
+            return;
+        };
+        conn.close(0u32.into(), b"window closed");
+        let _ = tokio::time::timeout(Duration::from_millis(500), endpoint.wait_idle()).await;
+    }
 }
 
 /// How often a daemon that reloads is looked for, and how long apart.
@@ -134,6 +166,7 @@ pub async fn network(
     target: Target,
     ui: Sender<NetEvent>,
     out: mpsc::UnboundedReceiver<ClientMsg>,
+    current: Current,
 ) {
     let mut outbox = Outbox {
         out,
@@ -181,6 +214,7 @@ pub async fn network(
                 return;
             }
         };
+        current.is(&conn);
         if ui.send(NetEvent::Rejoined).is_err() {
             return;
         }
@@ -256,7 +290,7 @@ mod tests {
         let (conn, daemon) = tokio::join!(client::connect(&target), welcome(&listener));
         let (ui, events) = channel::channel();
         let (say, out) = mpsc::unbounded_channel();
-        tokio::spawn(network(conn.unwrap(), target, ui, out));
+        tokio::spawn(network(conn.unwrap(), target, ui, out, Current::default()));
         Window {
             listener,
             daemon,

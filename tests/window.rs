@@ -168,13 +168,50 @@ fn a_window_over_quic_says_that_it_goes() {
     ]);
     assert!(window.ends_well(), "{}", window.log());
     assert!(shot.exists(), "{}", window.log());
-    // The daemon hears it from the window, at once. Unheard, it would
-    // take the silence of half a minute for it.
+    hears_at_once(&scratch);
+}
+
+/// The daemon hears from the window that it went, at once. Unheard, it
+/// would take the silence of half a minute for it.
+fn hears_at_once(scratch: &Scratch) {
     let told = std::time::Instant::now() + std::time::Duration::from_secs(3);
     while scratch.sessions() != [(1, 1, 0)] {
         assert!(std::time::Instant::now() < told, "{:?}", scratch.sessions());
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
+}
+
+/// A window over QUIC whose compositor goes, after `reloads` of its
+/// daemon: it has no way to go on, and says so to the daemon it has now.
+fn a_window_without_its_display(reloads: u32) {
+    let scratch = Scratch::new();
+    let addr = free_port();
+    let _daemon = scratch.daemon(&["--listen-quic", &addr]);
+    let display = scratch.display();
+    let mut window = display.window(&["ui", "--no-spawn", "--quic", &addr]);
+    scratch.has_sessions(&[(1, 1, 1)]);
+    for _ in 0..reloads {
+        scratch.ok(&["daemon", "reload"]);
+        eventually("the window to be back", || {
+            assert!(window.runs(), "the window left: {}", window.log());
+            (scratch.sessions() == [(1, 1, 1)]).then_some(())
+        });
+    }
+    drop(display);
+    assert!(!window.ends_well(), "{}", window.log());
+    hears_at_once(&scratch);
+}
+
+#[test]
+#[ignore = "starts a compositor: OWLTERM_E2E_COMPOSITOR=cage and --ignored"]
+fn a_window_over_quic_says_that_its_display_went() {
+    a_window_without_its_display(0);
+}
+
+#[test]
+#[ignore = "starts a compositor: OWLTERM_E2E_COMPOSITOR=cage and --ignored"]
+fn a_window_over_quic_says_so_to_the_daemon_after_a_reload() {
+    a_window_without_its_display(1);
 }
 
 #[test]

@@ -274,12 +274,14 @@ pub fn run(paths: Paths, args: UiArgs) -> Result<()> {
         }
         None => None,
     };
-    // To close the connection when the window goes: a QUIC peer that
-    // just vanishes counts as there for quinn's idle timeout (30 s), and
-    // its session would not show as detached until then.
-    let quic = conn.quic.clone();
-    // The runtime stays with this thread: the network thread ends with
-    // the connection, and that close has yet to go out then.
+    // Closes the connection when the window goes, however it goes. The
+    // runtime stays with this thread for it: the network thread ends
+    // with the connection, and that close has yet to go out then.
+    let current = net::Current::new(&conn);
+    let _goodbye = Goodbye {
+        rt: &rt,
+        current: current.clone(),
+    };
     let runtime = rt.handle().clone();
     let version = conn.agreed.map_or(0, |a| a.version);
     if version < proto::SESSIONS {
@@ -295,7 +297,7 @@ pub fn run(paths: Paths, args: UiArgs) -> Result<()> {
     let (net_tx, net_rx) = mpsc::unbounded_channel::<ClientMsg>();
     std::thread::Builder::new()
         .name("owlterm-net".into())
-        .spawn(move || runtime.block_on(net::network(conn, target, ui_tx, net_rx)))?;
+        .spawn(move || runtime.block_on(net::network(conn, target, ui_tx, net_rx, current)))?;
 
     let wl = wl.map_or_else(compositor, Ok)?;
     let (globals, queue) = registry_queue_init(&wl)?;
@@ -454,15 +456,20 @@ pub fn run(paths: Paths, args: UiArgs) -> Result<()> {
         // dispatch: see remove_capability.
         app.confirmed_keyboards.clear();
     }
-    if let Some((endpoint, conn)) = quic {
-        conn.close(0u32.into(), b"window closed");
-        // Sends the close; a daemon that does not answer is not waited for.
-        // The timeout is made inside the runtime: it needs its timer.
-        let sent =
-            async { tokio::time::timeout(Duration::from_millis(500), endpoint.wait_idle()).await };
-        let _ = rt.block_on(sent);
-    }
     Ok(())
+}
+
+/// Tells the daemon that the window goes, when it does: at its end, and
+/// when something ended it before, as a compositor that left.
+struct Goodbye<'a> {
+    rt: &'a tokio::runtime::Runtime,
+    current: net::Current,
+}
+
+impl Drop for Goodbye<'_> {
+    fn drop(&mut self) {
+        self.rt.block_on(self.current.close());
+    }
 }
 
 struct App {

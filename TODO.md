@@ -20,10 +20,6 @@ missing things is in [docs/limits.md](docs/limits.md).
   still has it; the fix is on their main branch.
 - [ ] Take the `vte` release after 0.15.0. Until then a character can get lost after
   one that two reads split.
-- [ ] A window over QUIC keeps the connection it started with for its last
-  goodbye. After a reload that one is closed already, so the daemon may learn that
-  the window is gone only when the connection times out. Read in `ui::run`, not
-  tried.
 - [ ] `search_keeps_focus_out_of_view_and_on_overlaps` failed once in about 700 runs
   of all tests under load: after 2 seconds the pane showed 4 of 30 lines. The
   cause is unknown.
