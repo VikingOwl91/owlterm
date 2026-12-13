@@ -926,6 +926,27 @@ impl Server {
             .with_context(|| format!("no pane {id}"))
     }
 
+    /// How much a pane has put out, by id or the focused one of the
+    /// connection's session; None for one that has ended.
+    fn activity(
+        &self,
+        conn: Option<WindowId>,
+        id: Option<PaneId>,
+    ) -> Result<(PaneId, Option<u64>)> {
+        let inner = self.inner.lock();
+        let id = match id {
+            Some(id) => id,
+            None => inner.sessions[&inner.resolve(conn)?].focused,
+        };
+        match inner.panes.get(&id) {
+            Some(pane) => Ok((id, Some(pane.output.load(Ordering::Relaxed)))),
+            // An id is given out once: one that was, and is no pane, has
+            // ended.
+            None if (1..inner.next_id).contains(&id) => Ok((id, None)),
+            None => bail!("no pane {id}"),
+        }
+    }
+
     fn list(&self) -> Vec<PaneInfo> {
         let inner = self.inner.lock();
         let mut out: Vec<_> = inner
@@ -1632,6 +1653,10 @@ async fn handle(
                         pane: pane.id,
                         text: pane.text(),
                     })?;
+                }
+                ClientMsg::Activity { pane } => {
+                    let (pane, output) = srv.activity(shown, pane)?;
+                    reply(ServerMsg::Activity { pane, output })?;
                 }
                 ClientMsg::Ping => reply(ServerMsg::Pong)?,
                 ClientMsg::Paste(text) => {
@@ -2515,6 +2540,32 @@ mod tests {
                 _ => {}
             }
         }
+    }
+
+    #[tokio::test]
+    async fn activity_is_output_and_outlasts_the_pane() {
+        let srv = server();
+        let window = srv.attach_new(80, 24).unwrap();
+        let pane = srv.pane(Some(window), None).unwrap();
+        let (id, before) = srv.activity(Some(window), None).unwrap();
+        assert_eq!((id, before), (pane.id, Some(0)), "cat has said nothing");
+        // What a window does to the view is no output.
+        pane.apply(bindings::Action::ToggleVi);
+        pane.apply(bindings::Action::ToggleVi);
+        pane.select(SelectionType::Simple, 0, 0, false);
+        assert_eq!(srv.activity(None, Some(id)).unwrap(), (id, before));
+        // The echo of what is typed is.
+        pane.write(b"x\n".to_vec());
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while srv.activity(None, Some(id)).unwrap().1 == before {
+            assert!(std::time::Instant::now() < deadline, "no output counted");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // A pane that ended is known from one that never was.
+        srv.remove_pane(id);
+        assert_eq!(srv.activity(None, Some(id)).unwrap(), (id, None));
+        let never = srv.activity(None, Some(id + 1)).unwrap_err();
+        assert_eq!(never.to_string(), format!("no pane {}", id + 1));
     }
 
     #[tokio::test]

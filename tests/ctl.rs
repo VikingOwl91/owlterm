@@ -404,3 +404,132 @@ fn expect_stays_with_the_pane_it_started_on() {
     assert_eq!(found.code, Some(0), "{}", found.stderr);
     assert_eq!(found.stdout, "two-42\n");
 }
+
+#[test]
+fn wait_for_end_knows_a_pane_that_went() {
+    let scratch = Scratch::new();
+    let _daemon = scratch.daemon(&[]);
+    scratch.ok(&["ctl", "split", "right"]);
+    assert_eq!(scratch.panes(), [1, 2]);
+    let end = |pane: &str, timeout: &str| {
+        scratch.run(&[
+            "ctl",
+            "wait-for",
+            "end",
+            "--pane",
+            pane,
+            "--timeout",
+            timeout,
+        ])
+    };
+    // A pane that never was is no pane that ended.
+    let done = end("9", "15");
+    assert_eq!(done.code, Some(1), "{}", done.stderr);
+    assert!(done.stderr.contains("no pane 9"), "{}", done.stderr);
+    // One that lives outlasts a wait with a limit.
+    let done = end("2", "1");
+    assert_eq!(done.code, Some(124), "{}", done.stderr);
+    assert!(
+        done.stderr.contains("pane 2 did not end in 1 s"),
+        "{}",
+        done.stderr
+    );
+
+    // Its end ends the wait, and says nothing.
+    let mut waiting = scratch.starts(&["ctl", "wait-for", "end", "--pane", "2"]);
+    std::thread::sleep(SOME_LOOKS);
+    assert!(waiting.runs(), "pane 2 lives");
+    scratch.send(2, "exit\\n");
+    let done = waiting.ends();
+    assert_eq!(
+        (done.code, done.stdout.as_str()),
+        (Some(0), ""),
+        "{}",
+        done.stderr
+    );
+    assert_eq!(scratch.panes(), [1]);
+    // Asked after it went, the answer is the same: no race to lose.
+    assert_eq!(end("2", "15").code, Some(0));
+    // But it can't be quiet any more.
+    let done = scratch.run(&["ctl", "wait-for", "quiet", "--pane", "2"]);
+    assert_eq!(done.code, Some(1), "{}", done.stderr);
+    assert!(done.stderr.contains("has ended"), "{}", done.stderr);
+
+    // No pane named is the focused one, and the last pane ends as any.
+    let mut waiting = scratch.starts(&["ctl", "wait-for", "end"]);
+    std::thread::sleep(SOME_LOOKS);
+    assert!(waiting.runs(), "pane 1 lives");
+    scratch.send(1, "exit\\n");
+    assert_eq!(waiting.ends().code, Some(0));
+}
+
+#[test]
+fn wait_for_end_tells_a_daemon_that_stops_from_one_that_reloads() {
+    let scratch = Scratch::new();
+    let started = scratch.run(&["daemon", "start", "--no-quic", "--shell", "/bin/sh"]);
+    assert!(started.ok, "{}", started.stderr);
+    let mut waiting = scratch.starts(&["ctl", "wait-for", "end", "--pane", "1"]);
+    std::thread::sleep(SOME_LOOKS);
+    assert!(waiting.runs());
+    // A reload closes the connection as well, and the pane lives on:
+    // that is no end, and must not pass for one.
+    scratch.ok(&["daemon", "reload"]);
+    let done = waiting.ends();
+    assert_eq!(done.code, Some(1), "{}", done.stderr);
+    assert!(done.stderr.contains("reloaded"), "{}", done.stderr);
+    assert_eq!(scratch.panes(), [1]);
+
+    let mut waiting = scratch.starts(&["ctl", "wait-for", "end", "--pane", "1"]);
+    std::thread::sleep(SOME_LOOKS);
+    assert!(waiting.runs());
+    // With a daemon that stops its panes go.
+    scratch.ok(&["daemon", "stop"]);
+    let done = waiting.ends();
+    assert_eq!(done.code, Some(0), "{}", done.stderr);
+    eventually("the daemon to leave", || {
+        scratch.daemons().is_empty().then_some(())
+    });
+}
+
+#[test]
+fn wait_for_quiet_hears_output_the_screen_does_not_show() {
+    let scratch = Scratch::new();
+    // A quiet longer than the wait is told before any daemon is asked.
+    let done = scratch.run(&["ctl", "wait-for", "quiet", "--for", "2", "--timeout", "1"]);
+    assert_eq!(done.code, Some(2), "{}", done.stderr);
+    assert!(
+        done.stderr.contains("not shorter than --timeout"),
+        "{}",
+        done.stderr
+    );
+
+    let _daemon = scratch.daemon(&[]);
+    // Three seconds of output that leaves the screen as it is: the
+    // cursor to the start of its line, thirty times.
+    let asked = std::time::Instant::now();
+    let turns = "echo go-$((6*7)); i=0; while [ $i -lt 30 ]; do printf '\\\\r'; sleep 0.1; i=$((i+1)); done\\n";
+    scratch.send(1, turns);
+    scratch.shows(1, "go-42");
+    // While it lasts the pane is not quiet, though nothing moves.
+    let done = scratch.run(&["ctl", "wait-for", "quiet", "--for", "0.5", "--timeout", "1"]);
+    assert_eq!(done.code, Some(124), "{}", done.stderr);
+    assert!(
+        done.stderr
+            .contains("pane 1 was not quiet for 0.5 s in 1 s"),
+        "{}",
+        done.stderr
+    );
+    // And it is quiet a second after the last of it, not before.
+    let done = scratch.run(&["ctl", "wait-for", "quiet", "--timeout", "15"]);
+    assert_eq!(
+        (done.code, done.stdout.as_str()),
+        (Some(0), ""),
+        "{}",
+        done.stderr
+    );
+    let took = asked.elapsed().as_millis();
+    assert!(
+        took >= 3800,
+        "quiet after {took} ms of 3 s of output and 1 s"
+    );
+}

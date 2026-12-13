@@ -93,8 +93,6 @@ missing things is in [docs/limits.md](docs/limits.md).
 
 ### Scripting
 
-- [ ] `ctl wait-for`, for what `ctl expect` can't see on a screen: a pane that
-  ends, output that scrolled past. What it waits for is not decided.
 - [ ] `ctl events` as a JSON stream, `ctl state` as JSON
 - [ ] Measuring input latency from inside owlterm
 

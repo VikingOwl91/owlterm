@@ -195,6 +195,9 @@ pub struct Pane {
     title: Arc<Mutex<String>>,
     /// Bumped on every change; clients compare it with what they last sent.
     pub generation: AtomicU64,
+    /// The bytes its programs have written. What a window does to the
+    /// view changes `generation` and not this.
+    pub output: AtomicU64,
     input: mpsc::UnboundedSender<Input>,
     /// Bytes of answers queued and not written yet.
     replies_queued: Arc<AtomicUsize>,
@@ -491,6 +494,7 @@ impl Pane {
             stream: stream.clone(),
             title,
             generation: AtomicU64::new(1),
+            output: AtomicU64::new(0),
             input: input_tx,
             replies_queued: replies_queued.clone(),
             master: master.clone(),
@@ -597,7 +601,10 @@ impl Pane {
                     let mut term = pane.term.lock();
                     let mut stream = stream.lock();
                     match read {
-                        Some(n) => stream.feed(&mut term, &buf[..n]),
+                        Some(n) => {
+                            pane.output.fetch_add(n as u64, Ordering::Relaxed);
+                            stream.feed(&mut term, &buf[..n]);
+                        }
                         None => stream.end_update(&mut term),
                     }
                     for answer in stream.answers(&term, &pane.palette()) {

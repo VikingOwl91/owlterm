@@ -309,7 +309,13 @@ where
         }
         given = matches.subcommand().map(|(_, matches)| matches);
     }
-    Cli::from_arg_matches(&matches)
+    let cli = Cli::from_arg_matches(&matches)?;
+    if let Some(Cmd::Ctl { cmd, .. }) = &cli.cmd
+        && let Some(conflict) = cmd.conflict()
+    {
+        return Err(command.error(clap::error::ErrorKind::ArgumentConflict, conflict));
+    }
+    Ok(cli)
 }
 
 fn stdout_failed(e: std::io::Error) -> ! {

@@ -1,9 +1,9 @@
 //! `owlterm ctl`: one-shot commands against the daemon, no display needed.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use clap::{Subcommand, ValueEnum};
+use clap::{Args, Subcommand, ValueEnum};
 use regex_automata::meta::Regex;
 use regex_automata::util::syntax;
 
@@ -65,8 +65,13 @@ pub enum CtlCmd {
         #[arg(long)]
         pane: Option<PaneId>,
         /// Give up after this many seconds.
-        #[arg(long, default_value_t = 5)]
-        timeout: u64,
+        #[arg(long, value_parser = seconds, default_value = "5")]
+        timeout: Duration,
+    },
+    /// Wait for a pane to end, or to write nothing for a while.
+    WaitFor {
+        #[command(subcommand)]
+        what: Wait,
     },
     /// Attach like a UI would and print what arrives.
     Watch {
@@ -79,6 +84,65 @@ pub enum CtlCmd {
     },
     #[command(hide = true)]
     Shutdown,
+}
+
+#[derive(Subcommand, Clone)]
+pub enum Wait {
+    /// Until the pane is gone: its program ended, or it was closed.
+    End {
+        #[command(flatten)]
+        on: Waited,
+    },
+    /// Until the pane's programs have written nothing for a while.
+    Quiet {
+        /// For how many seconds, counted from now.
+        #[arg(long = "for", value_parser = seconds, default_value = "1")]
+        quiet_for: Duration,
+        #[command(flatten)]
+        on: Waited,
+    },
+}
+
+#[derive(Args, Clone)]
+pub struct Waited {
+    /// The pane to wait for; else the focused one, as it is now.
+    #[arg(long)]
+    pane: Option<PaneId>,
+    /// Give up after this many seconds, with status 124. Without it the
+    /// wait has no end of its own.
+    #[arg(long, value_parser = seconds)]
+    timeout: Option<Duration>,
+}
+
+/// Seconds, also in parts: `2`, `0.5`.
+fn seconds(given: &str) -> Result<Duration, String> {
+    let secs = given.parse::<f64>().ok();
+    secs.and_then(|secs| Duration::try_from_secs_f64(secs).ok())
+        .ok_or_else(|| "give seconds, such as 2 or 0.5".to_owned())
+}
+
+impl CtlCmd {
+    /// What options that are each fine cannot be together.
+    pub fn conflict(&self) -> Option<String> {
+        match self {
+            CtlCmd::WaitFor {
+                what:
+                    Wait::Quiet {
+                        quiet_for,
+                        on:
+                            Waited {
+                                timeout: Some(timeout),
+                                ..
+                            },
+                    },
+            } if quiet_for >= timeout => Some(format!(
+                "--for {} is not shorter than --timeout {}: the wait could only run out",
+                quiet_for.as_secs_f64(),
+                timeout.as_secs_f64()
+            )),
+            _ => None,
+        }
+    }
 }
 
 #[derive(ValueEnum, Clone, Copy)]
@@ -142,13 +206,15 @@ impl Pattern {
 const LOOKS_EVERY: Duration = Duration::from_millis(50);
 
 pub async fn run(target: Target, cmd: CtlCmd) -> Result<Ended> {
+    let local = matches!(target, Target::Unix(_));
     let mut conn = client::connect(&target).await?;
     let result = match cmd {
         CtlCmd::Expect {
             pattern,
             pane,
             timeout,
-        } => expect(&mut conn, &pattern, pane, Duration::from_secs(timeout)).await,
+        } => expect(&mut conn, &pattern, pane, timeout).await,
+        CtlCmd::WaitFor { what } => wait_for(&mut conn, what, local).await,
         cmd => command(&mut conn, cmd).await.map(|()| Ended::Done),
     };
     conn.close().await;
@@ -168,7 +234,10 @@ async fn expect(
     let mut shown = None;
     let looking = async {
         loop {
-            let (id, text) = look(conn, pane).await?;
+            let (id, text) = match ask(conn, ClientMsg::Dump { pane }).await? {
+                ServerMsg::Text { pane, text } => (pane, text),
+                other => bail!("the daemon answered {other:?}"),
+            };
             pane = Some(id);
             if let Some(lines) = pattern.lines(&text) {
                 return anyhow::Ok(lines.to_owned());
@@ -180,7 +249,7 @@ async fn expect(
     // Over the looks as well: a daemon that went without a word is
     // waited for no longer than the text.
     let found = tokio::time::timeout(timeout, looking).await;
-    let secs = timeout.as_secs();
+    let secs = timeout.as_secs_f64();
     match (found, shown) {
         (Ok(lines), _) => {
             outln!("{}", lines?);
@@ -195,26 +264,117 @@ async fn expect(
     Ok(Ended::TimedOut)
 }
 
-/// What a pane shows now, and which it is.
-async fn look(conn: &mut Conn, pane: Option<PaneId>) -> Result<(PaneId, String)> {
-    // A daemon that reloads says so and closes this connection. The
-    // pane is there after, but a wait does not look for the daemon
-    // again.
-    let reloaded = "the daemon was reloaded during the wait";
-    if let Err(e) = send(conn, ClientMsg::Dump { pane }).await {
-        // Closed since the last look: why, it may have said before.
-        let said = tokio::time::timeout(LOOKS_EVERY, reply(conn)).await;
-        if let Ok(Ok(ServerMsg::Reloading)) = said {
-            bail!(reloaded);
-        }
-        return Err(e).context("the daemon closed the connection");
+/// Asks after a pane until it has ended, or until its programs have
+/// written nothing for as long as asked, counted from the first look.
+/// The pane is the same all the while, as for `expect`.
+async fn wait_for(conn: &mut Conn, what: Wait, local: bool) -> Result<Ended> {
+    let version = conn.agreed.map_or(0, |a| a.version);
+    if version < proto::ACTIVITY {
+        bail!(
+            "the daemon speaks protocol {version} and `wait-for` needs {}: \
+             `owlterm daemon reload` brings it up to date",
+            proto::ACTIVITY
+        );
     }
-    loop {
-        match reply(conn).await? {
-            ServerMsg::Text { pane, text } => return Ok((pane, text)),
-            ServerMsg::Reloading => bail!(reloaded),
-            _ => {}
+    let (quiet_for, Waited { mut pane, timeout }) = match what {
+        Wait::End { on } => (None, on),
+        Wait::Quiet { quiet_for, on } => (Some(quiet_for), on),
+    };
+    // What the pane had written at the last look, and since when no more.
+    let mut still: Option<(u64, Instant)> = None;
+    let asking = async {
+        loop {
+            let output = match ask(conn, ClientMsg::Activity { pane }).await {
+                Ok(ServerMsg::Activity { pane: id, output }) => {
+                    pane = Some(id);
+                    output
+                }
+                Ok(other) => bail!("the daemon answered {other:?}"),
+                // A daemon that is gone has no panes. Over QUIC it may
+                // be the way to it that is gone.
+                Err(e) if local && e.downcast_ref() == Some(&Gone::Closed) => None,
+                Err(e) => return Err(e),
+            };
+            match (quiet_for, output) {
+                (None, None) => return Ok(()),
+                (None, Some(_)) => {}
+                (Some(_), None) => bail!("the pane has ended"),
+                (Some(quiet_for), Some(output)) => match still {
+                    Some((before, since)) if before == output => {
+                        if since.elapsed() >= quiet_for {
+                            return Ok(());
+                        }
+                    }
+                    _ => still = Some((output, Instant::now())),
+                },
+            }
+            tokio::time::sleep(LOOKS_EVERY).await;
         }
+    };
+    let Some(timeout) = timeout else {
+        return asking.await.map(|()| Ended::Done);
+    };
+    if let Ok(done) = tokio::time::timeout(timeout, asking).await {
+        return done.map(|()| Ended::Done);
+    }
+    let pane = pane.map_or("the pane".to_owned(), |id| format!("pane {id}"));
+    let secs = timeout.as_secs_f64();
+    match quiet_for {
+        None => eprintln!("owlterm: {pane} did not end in {secs} s"),
+        Some(quiet_for) => eprintln!(
+            "owlterm: {pane} was not quiet for {} s in {secs} s",
+            quiet_for.as_secs_f64()
+        ),
+    }
+    Ok(Ended::TimedOut)
+}
+
+/// Why the daemon gives no answer.
+#[derive(Debug, PartialEq, Eq)]
+enum Gone {
+    /// It replaces itself, and said so. Its panes are there after, but a
+    /// wait does not look for the daemon again.
+    Reloaded,
+    Closed,
+}
+
+impl std::fmt::Display for Gone {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(match self {
+            Gone::Reloaded => "the daemon was reloaded during the wait",
+            Gone::Closed => "the daemon closed the connection",
+        })
+    }
+}
+
+impl std::error::Error for Gone {}
+
+/// Asks the daemon and gives its answer, or says how the daemon went.
+async fn ask(conn: &mut Conn, msg: ClientMsg) -> Result<ServerMsg> {
+    let hung_up = |e: &anyhow::Error| {
+        use std::io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset, UnexpectedEof};
+        let kind = e.downcast_ref::<std::io::Error>().map(|e| e.kind());
+        matches!(
+            kind,
+            Some(BrokenPipe | ConnectionAborted | ConnectionReset | UnexpectedEof)
+        )
+    };
+    if let Err(e) = send(conn, msg).await {
+        // Closed since the last answer: why, it may have said before.
+        let said = proto::read_msg::<_, ServerMsg>(&mut conn.rd);
+        return Err(match tokio::time::timeout(LOOKS_EVERY, said).await {
+            Ok(Ok(Some(ServerMsg::Reloading))) => Gone::Reloaded.into(),
+            _ if hung_up(&e) => Gone::Closed.into(),
+            _ => e,
+        });
+    }
+    match proto::read_msg(&mut conn.rd).await {
+        Ok(Some(ServerMsg::Error(e))) => bail!("daemon: {e}"),
+        Ok(Some(ServerMsg::Reloading)) => Err(Gone::Reloaded.into()),
+        Ok(Some(msg)) => Ok(msg),
+        Ok(None) => Err(Gone::Closed.into()),
+        Err(e) if hung_up(&e) => Err(Gone::Closed.into()),
+        Err(e) => Err(e),
     }
 }
 
@@ -260,7 +420,7 @@ async fn command(conn: &mut Conn, cmd: CtlCmd) -> Result<()> {
                 .await
                 .unwrap_or_else(|_| bail!("timed out"));
         }
-        CtlCmd::Expect { .. } => unreachable!("`run` waits for it"),
+        CtlCmd::Expect { .. } | CtlCmd::WaitFor { .. } => unreachable!("`run` waits for it"),
         CtlCmd::Split { dir: Split::Right } => ClientMsg::Split(SplitDir::Horizontal),
         CtlCmd::Split { dir: Split::Down } => ClientMsg::Split(SplitDir::Vertical),
         CtlCmd::Focus { dir } => ClientMsg::Focus(match dir {
@@ -459,6 +619,16 @@ mod tests {
         // What is wrong with a pattern is said, not only that it is.
         let wrong = Pattern::new("a(").err().unwrap();
         assert!(wrong.contains("unclosed group"), "{wrong}");
+    }
+
+    #[test]
+    fn seconds_come_whole_and_in_parts() {
+        assert_eq!(seconds("2"), Ok(Duration::from_secs(2)));
+        assert_eq!(seconds("0.5"), Ok(Duration::from_millis(500)));
+        assert_eq!(seconds("0"), Ok(Duration::ZERO));
+        for none in ["", "-1", "soon", "inf", "NaN", "1e30"] {
+            assert!(seconds(none).is_err(), "{none}");
+        }
     }
 
     #[test]

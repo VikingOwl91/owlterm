@@ -98,6 +98,8 @@ owlterm ctl dump --pane 2
 | `key NAME [--ctrl] [--alt] [--shift]` | press a named key |
 | `dump [--pane ID]` | print a pane's visible text |
 | `expect PATTERN [--pane ID] [--timeout SECS]` | wait until a pane shows text the pattern matches, and print its line |
+| `wait-for end [--pane ID] [--timeout SECS]` | wait until a pane is gone |
+| `wait-for quiet [--for SECS] [--pane ID] [--timeout SECS]` | wait until a pane's programs have written nothing for a while |
 | `watch [--frames N] [--timeout SECS]` | print layout, screens and foreground programs as a window gets them |
 
 **Which pane?** Commands without `--pane` go to the session a window used last,
@@ -126,7 +128,7 @@ owlterm ctl expect "made-$run-[0-9]" --timeout 600
 | 0 | found; the line is on stdout |
 | 124 | not found in time; what the pane shows is on stderr |
 | 1 | no such pane, the pane closed, or the daemon stopped or was reloaded |
-| 2 | the pattern is no regex |
+| 2 | the pattern is no regex, or options that can't be together |
 
 It sees the screen, not the output:
 
@@ -139,6 +141,27 @@ It sees the screen, not the output:
 
 Without `--pane` it waits on the pane that has the focus when it starts, and
 stays with it.
+
+**`ctl wait-for`** waits for what a screen doesn't tell. It has no time limit
+unless you give `--timeout`, and prints nothing. The statuses are those of
+`expect`, and so is the choice of the pane. Seconds can be parts, as `0.5`. It
+needs a daemon with protocol 16 or newer.
+
+```sh
+owlterm ctl send --pane 2 'make test; exit\n'
+owlterm ctl wait-for end --pane 2 && notify-send 'tests are through'
+```
+
+- **`end`** waits until the pane is gone: its program ended or the pane was
+  closed. A pane that went before you asked counts as well, so there is no race
+  with a quick command. An id no pane ever had is an error. If the daemon stops,
+  its panes end with it; over QUIC a connection that breaks is an error instead.
+- **`quiet`** waits until the programs in the pane have written nothing for
+  `--for` seconds, 1 by default, counted from the start of the wait. It counts
+  what is written, not what shows: a spinner that redraws the same line is not
+  quiet. The echo of what you type is output too. A build step that says nothing
+  for that long looks quiet, so this fits a prompt better than a compiler. A pane
+  that ends meanwhile is an error.
 
 **`ctl watch`** stops after one screen update, or gives up after 5 seconds,
 unless told otherwise. It doesn't count as a window: the session keeps its size

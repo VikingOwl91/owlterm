@@ -13,8 +13,8 @@ pub type SessionId = u32;
 /// appended) raises only this; senders check `Agreed::version` before using
 /// what the peer may not know. 10: sessions (`Join`, `Sessions`); 11:
 /// `Switch`; 12: `Watch`; 13: `Foreground`; 14: reload (`Session`,
-/// `Reloading`, `Request::Reload`); 15: `Open`.
-pub const PROTOCOL: u16 = 15;
+/// `Reloading`, `Request::Reload`); 15: `Open`; 16: `Activity`.
+pub const PROTOCOL: u16 = 16;
 /// The first protocol with sessions; older daemons show every window the
 /// same panes.
 pub const SESSIONS: u16 = 10;
@@ -30,6 +30,8 @@ pub const FOREGROUND: u16 = 13;
 pub const RELOAD: u16 = 14;
 /// The first protocol with `Open`.
 pub const OPEN: u16 = 15;
+/// The first protocol with `Activity`.
+pub const ACTIVITY: u16 = 16;
 /// The oldest protocol this build speaks. A change older peers cannot read
 /// raises it to `PROTOCOL`; the local socket is named after it, so daemons
 /// of different epochs run side by side. postcard is positional: changing
@@ -470,6 +472,12 @@ pub enum ClientMsg {
     Watch {
         session: Option<SessionId>,
     },
+    /// Asks how much a pane has put out, or the focused one of the
+    /// session ctl commands go to; answered with an `Activity`
+    /// (`ACTIVITY`).
+    Activity {
+        pane: Option<PaneId>,
+    },
 }
 
 /// A `Bootstrap` inside the framed protocol, for `Rehandshake`.
@@ -580,6 +588,12 @@ pub enum ServerMsg {
     /// The target of the link at the vi cursor, in answer to the key that
     /// opens it: the window that pressed it opens it (`OPEN`).
     Open(String),
+    /// The bytes the programs of a pane have written so far, which only
+    /// ever grow; None for a pane that has ended (`ACTIVITY`).
+    Activity {
+        pane: PaneId,
+        output: Option<u64>,
+    },
 }
 
 /// A program of a pane's foreground job.
