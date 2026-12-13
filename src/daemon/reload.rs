@@ -157,7 +157,7 @@ fn reads(answer: &str) -> Result<bool> {
         header == HEADER,
         "the installed owlterm reads state of form {header}, this daemon writes form {HEADER}"
     );
-    Ok(term == state::FORMAT)
+    Ok(term == state::said())
 }
 
 /// The state in a memfd nobody can change any more.

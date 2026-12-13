@@ -744,7 +744,7 @@ impl Pane {
             title: self.title(),
             history: *self.history.lock(),
             palette: (palette.fg, palette.bg, palette.ansi),
-            format: state::FORMAT,
+            format: state::said(),
             term: state::save(&mut term, stream.unfinished())?,
         })
     }

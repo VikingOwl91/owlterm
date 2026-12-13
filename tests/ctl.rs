@@ -93,6 +93,58 @@ fn shells_go_on_over_two_reloads() {
     assert!(!scratch.socket().exists(), "the socket is left behind");
 }
 
+/// A daemon that keeps its terminals in another form than the installed
+/// owlterm reads. The installed one is the same binary: this daemon is
+/// told to say otherwise, which only a debug build can be.
+#[cfg(debug_assertions)]
+const OTHER_FORM: &[&str] = &["--state-form", "4000"];
+
+#[test]
+#[cfg(debug_assertions)]
+fn a_reload_into_another_form_is_refused() {
+    let scratch = Scratch::new();
+    let daemon = scratch.daemon(OTHER_FORM);
+    let shell = shell_pid(&scratch, 1, "before");
+    let children = daemon.children();
+
+    let refused = scratch.run(&["daemon", "reload"]);
+    assert!(!refused.ok, "{}", refused.stdout);
+    assert!(
+        refused.stderr.contains("another form"),
+        "{}",
+        refused.stderr
+    );
+    assert!(refused.stderr.contains("--force"), "{}", refused.stderr);
+    // The daemon is what it was: its shell, its screen, and it answers.
+    assert_eq!(daemon.children(), children);
+    scratch.shows(1, &format!("before-{shell}-."));
+    assert_eq!(shell_pid(&scratch, 1, "after"), shell);
+    assert!(!scratch.daemon_log().contains("took over"));
+}
+
+#[test]
+#[cfg(debug_assertions)]
+fn a_forced_reload_keeps_the_shells_and_not_their_screens() {
+    let scratch = Scratch::new();
+    let daemon = scratch.daemon(OTHER_FORM);
+    let shell = shell_pid(&scratch, 1, "before");
+    let children = daemon.children();
+
+    let said = scratch.ok(&["daemon", "reload", "--force"]);
+    assert!(said.contains(&format!("pid {},", daemon.pid())), "{said}");
+    assert_eq!(daemon.children(), children);
+    // The shell goes on, on a screen that starts again.
+    assert_eq!(shell_pid(&scratch, 1, "after"), shell);
+    let shown = scratch.dump(1);
+    assert!(!shown.contains("before-"), "{shown}");
+    let log = scratch.daemon_log();
+    assert!(log.contains("its screen is lost"), "{log}");
+    // The daemon that took over keeps the form it reads: the next reload
+    // needs no force and brings the screen along.
+    scratch.ok(&["daemon", "reload"]);
+    scratch.shows(1, &format!("after-{shell}-."));
+}
+
 #[test]
 fn two_starts_at_once_make_one_daemon() {
     let scratch = Scratch::new();

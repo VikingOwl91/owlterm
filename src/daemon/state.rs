@@ -25,6 +25,21 @@ use crate::proto;
 /// number here: `a_saved_terminal_stays_put` fails until it has one.
 pub const FORMAT: u32 = 1;
 
+/// The form this daemon says its terminals have, and saves them as. It
+/// is `FORMAT`: only a test of a reload into another form says otherwise.
+static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(FORMAT);
+
+pub fn said() -> u32 {
+    SAID.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Has this daemon claim another form than it has: the binary it reloads
+/// into, which is the same, then reads another one than it finds.
+#[cfg(debug_assertions)]
+pub fn says(form: u32) {
+    SAID.store(form, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// A cursor: where it is and how it writes.
 #[derive(Serialize, Deserialize)]
 struct Pen {

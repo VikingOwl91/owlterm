@@ -189,6 +189,11 @@ struct DaemonRunArgs {
     /// in this fd. Set by a daemon that reloads, never by hand.
     #[arg(long = "restore-fd", global = true, hide = true, value_name = "FD")]
     restore_fd: Option<i32>,
+    /// For the tests of a reload: say that terminals are kept in form N.
+    /// The binary that takes over is not told, and reads its own form.
+    #[cfg(debug_assertions)]
+    #[arg(long = "state-form", global = true, hide = true, value_name = "N")]
+    state_form: Option<u32>,
     /// Run CMD in the first pane instead of the shell. Everything after
     /// -e belongs to the command.
     #[arg(
@@ -308,6 +313,10 @@ async fn daemon_cmd(paths: Paths, socket: Option<PathBuf>, args: DaemonArgs) -> 
                 .or_else(|| std::env::var("SHELL").ok())
                 .unwrap_or_else(|| "/bin/sh".into());
             let quic = (!args.run.no_quic).then_some(args.run.listen_quic);
+            #[cfg(debug_assertions)]
+            if let Some(form) = args.run.state_form {
+                daemon::says_state_form(form);
+            }
             daemon::run(daemon::DaemonOpts {
                 paths,
                 quic,

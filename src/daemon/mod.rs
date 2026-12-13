@@ -83,6 +83,8 @@ pub struct DaemonOpts {
 }
 
 pub use reload::{forms as state_forms, name_process};
+#[cfg(debug_assertions)]
+pub use state::says as says_state_form;
 
 /// Panes in a layout of their own, shown by the windows attached to it.
 /// Every window starts one; closing a window leaves it running, detached,

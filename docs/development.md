@@ -44,7 +44,7 @@ the rest, also in the build without the window.
 | Where | What |
 |---|---|
 | `tests/common/mod.rs` | a daemon on a socket of its own, and waiting for what a pane shows |
-| `tests/ctl.rs` | start, stop, reload and QUIC, through `owlterm ctl` |
+| `tests/ctl.rs` | start, stop, reload (also refused and forced) and QUIC, through `owlterm ctl` |
 | `tests/window.rs` | windows: keys, sessions, a reload under them (also over QUIC), scrolling, search, vi mode, config reload |
 | `tests/pointer.rs` | windows under a pointer: focus, the wheel, selections, links, the message, programs that take the mouse |
 | `tests/picture.rs` | what only the picture shows: colours, the cursor's shape, opacity, the line under a link |
@@ -63,6 +63,11 @@ They need [cage](https://github.com/cage-kiosk/cage),
 screen. Its display is in the test's directory, and it knows neither your session
 bus nor your display, so it cannot reach your desktop. On GitHub they run in a job
 of their own, with cage 0.1.5: keep to what that one can do.
+
+A reload into a build that keeps terminals in another form needs two builds. The
+tests have one, so a debug build takes `daemon run --state-form N` and then says
+that its terminals have form N. The binary it reloads into is not told. A release
+build has no such flag, and `cargo test --release` leaves those two tests out.
 
 When you write one:
 
