@@ -43,11 +43,14 @@ the rest, also in the build without the window.
 | `tests/common/mod.rs` | a daemon on a socket of its own, and waiting for what a pane shows |
 | `tests/ctl.rs` | start, stop, reload and QUIC, through `owlterm ctl` |
 | `tests/window.rs` | windows: keys, sessions, a reload under them (also over QUIC), scrolling, search, vi mode, config reload |
+| `tests/pointer.rs` | windows under a pointer: focus, the wheel, selections, links, the message |
+| `tests/common/pointer.rs` | the pointer: a client of the compositor that asks for a virtual one |
 
-The tests in `tests/window.rs` start a compositor, so they only run when you ask:
+The tests in `tests/window.rs` and `tests/pointer.rs` start a compositor, so they
+only run when you ask:
 
 ```sh
-OWLTERM_E2E_COMPOSITOR=cage cargo test --test window -- --ignored
+OWLTERM_E2E_COMPOSITOR=cage cargo test --test window --test pointer -- --ignored
 ```
 
 They need [cage](https://github.com/cage-kiosk/cage) and
@@ -70,6 +73,11 @@ When you write one:
   a second time.
 - **Call `Display::reaches` before you type into a window.** A window takes a
   moment to learn of the keyboard, and keys typed before that are lost.
+- **Make the pointer before the window**, with `Display::pointer`. Its events
+  carry a clock of their own: `clicks` and `drags` let a second go by on it first,
+  so they never count as one more click of the press before.
+- **Aim inside a cell.** A selection takes a cell from its middle on: start a drag
+  left of the middle and end it right of it.
 - **A typed key is on its way, not there.** It goes through the window to the
   daemon. Wait for what it does before you type into the same pane with
   `Scratch::send`, which gets there by a shorter road.

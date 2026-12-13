@@ -9,6 +9,9 @@
 // Each test file uses its own part of this.
 #![allow(dead_code)]
 
+#[cfg(feature = "wayland")]
+pub mod pointer;
+
 use std::io::Read;
 use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::process::CommandExt;
@@ -64,7 +67,7 @@ impl Scratch {
         let mut private = std::fs::DirBuilder::new();
         private.mode(0o700);
         private.create(&dir).unwrap();
-        for part in ["run", "config", "state", "home"] {
+        for part in ["run", "config", "state", "home", "bin"] {
             private.create(dir.join(part)).unwrap();
         }
         Self { dir }
@@ -89,7 +92,15 @@ impl Scratch {
         // still looks here and not at the developer's daemon, and a
         // compositor puts its display here. And a home: the shells in the
         // panes keep a history there.
+        // Its own programs first: a test puts stand-ins there for what
+        // owlterm starts, such as xdg-open.
+        let mut path = self.dir.join("bin").into_os_string();
+        if let Some(rest) = std::env::var_os("PATH") {
+            path.push(":");
+            path.push(rest);
+        }
         cmd.env("XDG_RUNTIME_DIR", self.dir.join("run"))
+            .env("PATH", path)
             .env("HOME", self.dir.join("home"))
             .env("XDG_CONFIG_HOME", self.dir.join("config"))
             .env("XDG_STATE_HOME", self.dir.join("state"))
@@ -290,6 +301,14 @@ impl Scratch {
         found.unwrap_or_else(|| panic!("no pane {pane} in {list:?}"))
     }
 
+    /// The pane with the focus, which `ctl list` marks.
+    pub fn focused(&self) -> u32 {
+        let list = self.ok(&["ctl", "list"]);
+        let marked = list.lines().find_map(|line| line.strip_prefix('*'));
+        let id = marked.and_then(|line| line.split_whitespace().next()?.parse().ok());
+        id.unwrap_or_else(|| panic!("no pane with the focus in {list:?}"))
+    }
+
     /// The ids of the panes `ctl list` names.
     pub fn panes(&self) -> Vec<u32> {
         let list = self.ok(&["ctl", "list"]);
@@ -379,6 +398,22 @@ impl Display<'_> {
         }
     }
 
+    /// A window on the daemon's first session, at a shell's prompt and
+    /// with the keyboard.
+    pub fn typing(&self) -> Window {
+        let window = self.window(&["ui", "--no-spawn"]);
+        self.scratch.has_sessions(&[(1, 1, 1)]);
+        self.reaches(1);
+        window
+    }
+
+    /// A pointer on this display. Make it before the windows: one that
+    /// opens later learns of it at its start.
+    #[cfg(feature = "wayland")]
+    pub fn pointer(&self) -> pointer::Pointer {
+        pointer::Pointer::on(&self.scratch.dir.join("run").join(&self.name))
+    }
+
     fn wtype(&self) -> Command {
         let mut cmd = self.scratch.command("wtype");
         cmd.env("WAYLAND_DISPLAY", &self.name);
@@ -406,6 +441,20 @@ impl Display<'_> {
         }
         let done = finish(cmd, "wtype");
         assert!(done.ok, "pressing {key}: {}", done.stderr);
+    }
+
+    /// Holds the key `held` (ctrl, shift, alt) down while `during` runs.
+    /// The window learns of the key a moment after this has pressed it,
+    /// and nothing here tells when: try again what did not work.
+    pub fn holds(&self, held: &str, during: impl FnOnce()) {
+        // Down, and then asleep for longer than a test. A keyboard that
+        // goes takes its keys along, so ending wtype lets go of this one.
+        let mut cmd = self.wtype();
+        cmd.args(["-M", held, "-s", "600000"]);
+        let mut wtype = cmd.spawn().unwrap();
+        during();
+        let _ = wtype.kill();
+        let _ = wtype.wait();
     }
 
     /// Waits until keys reach `pane`, which the window with the keyboard

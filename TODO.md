@@ -35,14 +35,12 @@ missing things is in [docs/limits.md](docs/limits.md).
 
 ## Project
 
-- [ ] More end-to-end tests with a window. `tests/window.rs` covers keys, sessions,
-  a reload, scrolling, search, vi mode with copy and paste, and config reload.
-  Open: what needs a pointer (selection, links, the wheel, a click on the message), for which a
-  helper for the virtual pointer has to come into the repository, with a
-  dependency for tests. What only shows in the picture (colours, cursor shapes,
-  opacity) needs screenshots. The scripts for all of these are kept outside the
-  repository.
-- [ ] Running `tests/window.rs` on GitHub: cage and wtype in a job of their own.
+- [ ] End-to-end tests for what only shows in the picture: colours, cursor shapes,
+  opacity, the hover on a link, HiDPI. They need screenshots. Also open: programs
+  that take the mouse themselves, and Shift to select anyway. The scripts for
+  these are kept outside the repository.
+- [ ] Running `tests/window.rs` and `tests/pointer.rs` on GitHub: cage and wtype in
+  a job of their own.
 - [ ] A reload into a build that keeps screens in another form, refused and forced,
   as an end-to-end test. It needs a second build, or a way to tell one build to
   claim another form.

@@ -190,14 +190,6 @@ fn windows_over_quic_find_their_daemon_after_a_reload() {
     windows_over_a_reload(&["--listen-quic", &addr], &["--quic", &addr]);
 }
 
-/// A daemon's first pane in a window that takes keys.
-fn typing<'a>(scratch: &'a Scratch, display: &common::Display<'a>) -> common::Window {
-    let window = display.window(&["ui", "--no-spawn"]);
-    scratch.has_sessions(&[(1, 1, 1)]);
-    display.reaches(1);
-    window
-}
-
 /// The first line the pane shows, once it is one that `fits`.
 fn top(scratch: &Scratch, fits: impl Fn(&str) -> bool) -> String {
     eventually("the view to move", || {
@@ -213,7 +205,7 @@ fn the_history_scrolls_from_the_keyboard() {
     let scratch = Scratch::new();
     let _daemon = scratch.daemon(&[]);
     let display = scratch.display();
-    let _window = typing(&scratch, &display);
+    let _window = display.typing();
     let (_, rows) = scratch.size(1);
 
     scratch.send(1, "seq 1 500\\n");
@@ -254,7 +246,7 @@ fn a_search_goes_through_the_history() {
     let scratch = Scratch::new();
     let _daemon = scratch.daemon(&[]);
     let display = scratch.display();
-    let _window = typing(&scratch, &display);
+    let _window = display.typing();
 
     // 300 lines, two of them to find, both far above the view.
     let lines = "i=0; while [ $i -lt 300 ]; do i=$((i+1)); \
@@ -290,7 +282,7 @@ fn a_changed_config_reaches_the_window() {
     let scratch = Scratch::new();
     let _daemon = scratch.daemon(&[]);
     let display = scratch.display();
-    let _window = typing(&scratch, &display);
+    let _window = display.typing();
     let config = scratch.file("config/owlterm/config.toml");
     let write = |text: &str| std::fs::write(&config, text).unwrap();
     let size = |fits: &dyn Fn((u32, u32)) -> bool| {
@@ -334,7 +326,7 @@ fn vi_mode_copies_what_a_paste_brings_back() {
     let scratch = Scratch::new();
     let _daemon = scratch.daemon(&[]);
     let display = scratch.display();
-    let _window = typing(&scratch, &display);
+    let _window = display.typing();
     // The answer has digits where the typed line has the sum.
     scratch.send(1, "echo zebra-$((6*7))\\n");
     scratch.shows(1, "zebra-42");
