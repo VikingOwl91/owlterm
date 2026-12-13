@@ -39,8 +39,6 @@ missing things is in [docs/limits.md](docs/limits.md).
   opacity, the hover on a link, HiDPI. They need screenshots. Also open: programs
   that take the mouse themselves, and Shift to select anyway. The scripts for
   these are kept outside the repository.
-- [ ] Running `tests/window.rs` and `tests/pointer.rs` on GitHub: cage and wtype in
-  a job of their own.
 - [ ] A reload into a build that keeps screens in another form, refused and forced,
   as an end-to-end test. It needs a second build, or a way to tell one build to
   claim another form.

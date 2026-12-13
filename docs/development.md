@@ -29,6 +29,9 @@ cargo audit
 They also fail if any dependency, direct or not, comes from
 [waycrate](https://github.com/waycrate): owlterm uses nothing from there.
 
+A job of its own runs the [tests with a window](#end-to-end-tests), with the cage
+and the wtype of Ubuntu 24.04.
+
 Every Monday it runs them again, because a new Rust release or security advisory can
 break what passed before. It also tests owlterm with the newest versions of its
 dependencies and lists those that are behind.
@@ -56,7 +59,8 @@ OWLTERM_E2E_COMPOSITOR=cage cargo test --test window --test pointer -- --ignored
 They need [cage](https://github.com/cage-kiosk/cage) and
 [wtype](https://github.com/atx/wtype). Each test gets a cage of its own without a
 screen. Its display is in the test's directory, and it knows neither your session
-bus nor your display, so it cannot reach your desktop. GitHub does not run them.
+bus nor your display, so it cannot reach your desktop. On GitHub they run in a job
+of their own, with cage 0.1.5: keep to what that one can do.
 
 When you write one:
 

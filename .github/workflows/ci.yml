@@ -46,6 +46,28 @@ jobs:
       - run: cargo clippy --locked --all-targets ${{ matrix.flags }} -- -D warnings
       - run: cargo test --locked ${{ matrix.flags }}
 
+  # The tests that need a window: each starts a cage without a screen, and
+  # wtype is their keyboard.
+  windows:
+    name: in a window
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install libraries, cage and wtype
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libxkbcommon-dev fontconfig fonts-dejavu-core cage wtype
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - run: cargo test --locked --test window --test pointer -- --ignored
+        env:
+          OWLTERM_E2E_COMPOSITOR: cage
+
   audit:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
