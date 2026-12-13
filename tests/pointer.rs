@@ -224,20 +224,44 @@ fn ctrl_and_a_click_open_a_link() {
     scratch.shows(1, "42-after");
 }
 
+/// The last the program hears of the mouse before a test goes on: the
+/// wheel, turned down over the second cell.
+const KNOWN: &str = "^[[<65;2;1M";
+
 /// Has the shell of pane 1 ask for the mouse, with `modes` (1000 for
 /// clicks, 1002 for drags too, 1006 for how they are written), and then
 /// show what it gets, with `^[` for an escape.
-fn takes_the_mouse(scratch: &Scratch, modes: &str) {
+///
+/// The window hears that the program has the mouse a moment after the
+/// daemon does, and takes a click for the start of a selection until
+/// then. So this clicks until the program hears of one, and then turns
+/// the wheel once: what comes after that is the test's.
+fn takes_the_mouse(scratch: &Scratch, pointer: &mut Pointer, modes: &str) {
     let asks =
         format!("printf '\\\\033[?{modes}h'; stty -icanon -echo; echo rea$((1+1))dy; cat -v\\n");
     scratch.send(1, &asks);
     scratch.shows(1, "rea2dy");
+    let first = cell(scratch, pointer, (0, 5), 0);
+    eventually("the window to know of the mouse", || {
+        pointer.clicks(first, 1);
+        let since = std::time::Instant::now();
+        while since.elapsed() < std::time::Duration::from_millis(300) {
+            if scratch.dump(1).contains("^[[<0;1;1M") {
+                return Some(());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        None
+    });
+    pointer.moves(cell(scratch, pointer, (1, 5), 0));
+    pointer.wheel(1);
+    scratch.shows(1, KNOWN);
 }
 
 /// What the program in pane 1 got since it took the mouse, on one line.
 fn got(scratch: &Scratch) -> String {
     let shown = scratch.dump(1).replace('\n', "");
-    let (_, got) = shown.split_once("rea2dy").expect("the program runs");
+    let (_, got) = shown.rsplit_once(KNOWN).expect("the program has the mouse");
     got.to_owned()
 }
 
@@ -249,7 +273,7 @@ fn a_program_that_asks_gets_the_mouse() {
     let display = scratch.display();
     let mut pointer = display.pointer();
     let _window = display.typing();
-    takes_the_mouse(&scratch, "1002;1006");
+    takes_the_mouse(&scratch, &mut pointer, "1002;1006");
     let gets = |expected: &str| {
         eventually(&format!("the program to get {expected}"), || {
             (got(&scratch) == expected).then_some(())
@@ -276,7 +300,7 @@ fn a_program_with_the_mouse_gets_the_wheel() {
     let _window = display.typing();
     scratch.send(1, "seq 1 200\\n");
     scratch.shows(1, "200");
-    takes_the_mouse(&scratch, "1000;1006");
+    takes_the_mouse(&scratch, &mut pointer, "1000;1006");
 
     pointer.moves(cell(&scratch, &pointer, (5, 5), 4));
     pointer.wheel(-1);
@@ -298,7 +322,7 @@ fn shift_selects_where_a_program_has_the_mouse() {
     let _window = display.typing();
     scratch.send(1, "echo zebra-$((6*7)) and more\\n");
     let row = scratch.row_of("zebra-42 and more");
-    takes_the_mouse(&scratch, "1000;1006");
+    takes_the_mouse(&scratch, &mut pointer, "1000;1006");
 
     // With Shift held a drag selects, as where no program has the mouse.
     let shift = display.held("shift", "q");
