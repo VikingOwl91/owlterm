@@ -105,6 +105,10 @@ owlterm ctl dump --pane 2
 **Which pane?** Commands without `--pane` go to the session a window used last,
 the one marked `*` in `ctl sessions`.
 
+Run `expect` and `wait-for` from another pane than the one they wait on, or from
+outside owlterm. In its own pane the shell is busy with the wait and reads what
+you sent only after it, so the answer never comes. owlterm warns of that.
+
 **Key names** for `ctl key`: `enter`, `backspace`, `tab`, `esc`, `up`, `down`,
 `left`, `right`, `home`, `end`, `pageup`, `pagedown`, `insert`, `delete` and
 `f1` to `f35`. From `f13` on they only reach programs that use the kitty keyboard
