@@ -31,9 +31,8 @@ missing things is in [docs/limits.md](docs/limits.md).
 
 ## Project
 
-- [ ] An end-to-end test with a window for HiDPI. The output needs a scale, and the
-  cage 0.1.5 that GitHub has ends when it is given one. The script for it is kept
-  outside the repository.
+- [ ] The test of an output with a scale does not run on GitHub: the cage 0.1.5 of
+  Ubuntu 24.04 ends when it is given one. It runs once the job has a newer cage.
 
 ## Features
 

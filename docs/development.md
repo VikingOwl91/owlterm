@@ -47,7 +47,8 @@ the rest, also in the build without the window.
 | `tests/ctl.rs` | start, stop, reload (also refused and forced) and QUIC, through `owlterm ctl` |
 | `tests/window.rs` | windows: keys, sessions, a reload under them (also over QUIC), scrolling, search, vi mode, config reload |
 | `tests/pointer.rs` | windows under a pointer: focus, the wheel, selections, links, the message, programs that take the mouse |
-| `tests/picture.rs` | what only the picture shows: colours, the cursor's shape, opacity, the line under a link |
+| `tests/picture.rs` | what only the picture shows: colours, the cursor's shape, opacity, the line under a link, an output with a scale |
+| `tests/common/output.rs` | gives the output a scale: a client of the compositor that asks for it |
 | `tests/common/pointer.rs` | the pointer: a client of the compositor that asks for a virtual one |
 
 The tests in `tests/window.rs`, `tests/pointer.rs` and `tests/picture.rs` start a
@@ -62,7 +63,9 @@ They need [cage](https://github.com/cage-kiosk/cage),
 [grim](https://gitlab.freedesktop.org/emersion/grim). Each test gets a cage of its own without a
 screen. Its display is in the test's directory, and it knows neither your session
 bus nor your display, so it cannot reach your desktop. On GitHub they run in a job
-of their own, with cage 0.1.5: keep to what that one can do.
+of their own, with cage 0.1.5: keep to what that one can do. It ends when its
+output is given a scale, so the test of that leaves itself out there
+(`Display::takes_a_scale`) and only runs with a newer cage, as on your machine.
 
 A reload into a build that keeps terminals in another form needs two builds. The
 tests have one, so a debug build takes `daemon run --state-form N` and then says

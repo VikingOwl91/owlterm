@@ -183,3 +183,78 @@ fn a_link_under_the_pointer_gets_a_line() {
     pointer.moves(scratch.cell(output, 40, row + 3).middle());
     shows(false);
 }
+
+#[test]
+#[ignore = "starts a compositor: OWLTERM_E2E_COMPOSITOR=cage and --ignored"]
+fn a_window_follows_the_scale_of_its_output() {
+    let scratch = Scratch::new();
+    scratch.config(&colours(BACKGROUND, "[cursor]\nstyle = \"block\"\n"));
+    let _daemon = scratch.daemon(&[]);
+    let display = scratch.display();
+    if !display.takes_a_scale() {
+        return eprintln!("left out: this cage ends when its output is given a scale");
+    }
+    let mut pointer = display.pointer();
+    let _window = display.typing();
+    scratch.send(1, "clear; echo see https://example.com/$((6*7)) there\\n");
+    let row = scratch.row_of("see https://example.com/42 there");
+    let plain = scratch.size(1);
+    let output = pointer.size();
+
+    // Twice the scale: the letters are twice as big, and about half as
+    // many cells fit. The output has the pixels it had.
+    display.scales(2.0);
+    let (cols, rows) = eventually("fewer cells", || {
+        let size = scratch.size(1);
+        (size != plain).then_some(size)
+    });
+    assert!(
+        (plain.0 / 2 - 2..=plain.0 / 2).contains(&cols),
+        "{plain:?} to {cols}"
+    );
+    assert!(
+        (plain.1 / 2 - 2..=plain.1 / 2).contains(&rows),
+        "{plain:?} to {rows}"
+    );
+    assert_eq!(display.shot().size(), output);
+
+    // The cursor is a block after the prompt, two rows down. It starts
+    // where its cell does, to the pixel: the padding is twice as wide too.
+    let prompt = scratch.row_of("$");
+    let cursor = scratch.cell_scaled(output, 2, 2, prompt);
+    let (x, y) = cursor.middle();
+    display.sees(|picture| {
+        let colours = [
+            (cursor.x - 1, y),
+            (cursor.x, y),
+            (x, y),
+            (cursor.x + cursor.width, y),
+        ]
+        .map(|at| picture.at(at) != BACKGROUND);
+        (colours == [false, true, true, false])
+            .then_some(())
+            .ok_or(format!("the cursor at {cursor:?} covers {colours:?}"))
+    });
+
+    // The pointer is where the compositor says, in the window's own
+    // measure: over the link, which gets its line.
+    let letter = scratch.cell_scaled(output, 2, 13, row);
+    let shows = |expected: bool| {
+        display.sees(|picture| {
+            let seen = underlined(picture, letter);
+            (seen == expected)
+                .then_some(())
+                .ok_or(format!("a line under the link: {seen}, not {expected}"))
+        })
+    };
+    pointer.moves(scratch.cell_scaled(output, 2, 30, row + 3).middle());
+    shows(false);
+    pointer.moves(scratch.cell_scaled(output, 2, 22, row).middle());
+    shows(true);
+
+    // And back.
+    display.scales(1.0);
+    eventually("the cells it had", || {
+        (scratch.size(1) == plain).then_some(())
+    });
+}

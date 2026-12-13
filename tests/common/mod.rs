@@ -10,6 +10,8 @@
 #![allow(dead_code)]
 
 #[cfg(feature = "wayland")]
+mod output;
+#[cfg(feature = "wayland")]
 pub mod pointer;
 
 use std::io::Read;
@@ -314,12 +316,19 @@ impl Scratch {
     /// the padding and the font that owlterm starts with: cells are a
     /// whole number of pixels, and the window has less than one left over.
     pub fn cell(&self, output: (u32, u32), col: u32, row: u32) -> Cell {
+        self.cell_scaled(output, 1, col, row)
+    }
+
+    /// The same on an output with a scale, whose pixels `output` counts:
+    /// the padding is `scale` times as wide there.
+    pub fn cell_scaled(&self, output: (u32, u32), scale: u32, col: u32, row: u32) -> Cell {
+        let padding = PADDING * scale;
         let (cols, rows) = self.size(1);
-        let width = (output.0 - 2 * PADDING) / cols;
-        let height = (output.1 - 2 * PADDING) / rows;
+        let width = (output.0 - 2 * padding) / cols;
+        let height = (output.1 - 2 * padding) / rows;
         Cell {
-            x: PADDING + col * width,
-            y: PADDING + row * height,
+            x: padding + col * width,
+            y: padding + row * height,
             width,
             height,
         }
@@ -519,6 +528,22 @@ impl Display<'_> {
     #[cfg(feature = "wayland")]
     pub fn pointer(&self) -> pointer::Pointer {
         pointer::Pointer::on(&self.scratch.dir.join("run").join(&self.name))
+    }
+
+    /// Whether the output can be given a scale. The cage of Ubuntu 24.04
+    /// (0.1.5) ends when it is: what needs a scale is left out there.
+    pub fn takes_a_scale(&self) -> bool {
+        let mut cmd = self.scratch.command("cage");
+        cmd.arg("-v");
+        let said = finish(cmd, "cage -v");
+        let said = format!("{}{}", said.stdout, said.stderr);
+        !said.contains("version 0.1.")
+    }
+
+    /// Gives the output a scale, as a screen with small pixels has one.
+    #[cfg(feature = "wayland")]
+    pub fn scales(&self, scale: f64) {
+        output::scales(&self.scratch.dir.join("run").join(&self.name), scale);
     }
 
     /// What the display shows now.
