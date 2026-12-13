@@ -20,23 +20,27 @@ missing things is in [docs/limits.md](docs/limits.md).
   still has it; the fix is on their main branch.
 - [ ] Take the `vte` release after 0.15.0. Until then a character can get lost after
   one that two reads split.
+- [ ] A window over QUIC keeps the connection it started with for its last
+  goodbye. After a reload that one is closed already, so the daemon may learn that
+  the window is gone only when the connection times out. Read in `ui::run`, not
+  tried.
 - [ ] `search_keeps_focus_out_of_view_and_on_overlaps` failed once in about 700 runs
   of all tests under load: after 2 seconds the pane showed 4 of 30 lines. The
   cause is unknown.
 
 ## To test
 
-- [ ] A window over QUIC across a `daemon reload`. Only `ctl` has been tried.
 - [ ] The steps in `docs/remote.md` between two machines.
 - [ ] Accessibility: a keyboard-only pass, and contrast with user colours.
 
 ## Project
 
-- [ ] End-to-end tests with a window: selection, scrolling and search, config
-  reload, links, sessions and attach, a window over a `daemon reload`. They need a
-  headless compositor (cage has worked), must be asked for and never start with a
-  plain `cargo test`. The scripts so far are kept outside the repository. Pointer
-  tests need a helper for the virtual pointer, which brings a dependency for tests.
+- [ ] More end-to-end tests with a window. `tests/window.rs` covers keys, sessions
+  and a reload. Open: scrolling and search, config reload and the banner, and what
+  needs a pointer (selection, links), for which a helper for the virtual pointer
+  has to come into the repository, with a dependency for tests. The scripts for
+  all of these are kept outside the repository.
+- [ ] Running `tests/window.rs` on GitHub: cage and wtype in a job of their own.
 - [ ] A reload into a build that keeps screens in another form, refused and forced,
   as an end-to-end test. It needs a second build, or a way to tell one build to
   claim another form.

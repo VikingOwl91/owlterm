@@ -11,6 +11,7 @@
 
 use std::io::Read;
 use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -22,17 +23,22 @@ const PATIENCE: Duration = Duration::from_secs(20);
 
 /// What the developer's session says about their owlterm and display,
 /// and what points a shell at files of theirs.
-const THEIRS: [&str; 9] = [
+const THEIRS: [&str; 10] = [
     "OWLTERM_SOCKET",
     "OWLTERM_PANE",
     "OWLTERM_DAEMON",
     "OWLTERM_TOKEN",
     "WAYLAND_DISPLAY",
     "DISPLAY",
+    "DBUS_SESSION_BUS_ADDRESS",
     "ENV",
     "BASH_ENV",
     "HISTFILE",
 ];
+
+/// Set to `cage` to let the tests with a window run: they start that
+/// compositor, without a screen.
+const COMPOSITOR: &str = "OWLTERM_E2E_COMPOSITOR";
 
 /// A directory for one test: its socket, config, state and runtime files,
 /// and the home of its shells.
@@ -64,28 +70,39 @@ impl Scratch {
         Self { dir }
     }
 
+    /// Where a file `name` of this test goes.
+    pub fn file(&self, name: &str) -> PathBuf {
+        self.dir.join(name)
+    }
+
     pub fn socket(&self) -> PathBuf {
         self.dir.join("o.sock")
     }
 
-    /// owlterm on this test's socket, knowing nothing of the developer's.
-    pub fn owlterm(&self) -> Command {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_owlterm"));
+    /// `program`, knowing nothing of the developer's session.
+    fn command(&self, program: &str) -> Command {
+        let mut cmd = Command::new(program);
         for name in THEIRS {
             cmd.env_remove(name);
         }
         // The runtime directory too: a command that lost its --socket then
-        // still looks here and not at the developer's daemon. And a home:
-        // the shells in the panes keep a history there.
+        // still looks here and not at the developer's daemon, and a
+        // compositor puts its display here. And a home: the shells in the
+        // panes keep a history there.
         cmd.env("XDG_RUNTIME_DIR", self.dir.join("run"))
             .env("HOME", self.dir.join("home"))
             .env("XDG_CONFIG_HOME", self.dir.join("config"))
             .env("XDG_STATE_HOME", self.dir.join("state"))
             .env("PS1", "$ ")
             .current_dir(&self.dir)
-            .stdin(Stdio::null())
-            .arg("--socket")
-            .arg(self.socket());
+            .stdin(Stdio::null());
+        cmd
+    }
+
+    /// owlterm on this test's socket.
+    pub fn owlterm(&self) -> Command {
+        let mut cmd = self.command(env!("CARGO_BIN_EXE_owlterm"));
+        cmd.arg("--socket").arg(self.socket());
         cmd
     }
 
@@ -178,6 +195,89 @@ impl Scratch {
         self.line(pane, |line| line.contains(text).then_some(()));
     }
 
+    /// The sessions `ctl sessions` names: id, panes, windows.
+    pub fn sessions(&self) -> Vec<(u32, u32, u32)> {
+        let list = self.ok(&["ctl", "sessions"]);
+        let sessions = list.lines().map(|line| {
+            // "*  1  2 panes  1 window", or "detached" for the windows.
+            let mut words = line.trim_start_matches('*').split_whitespace();
+            let id = words.next().and_then(|word| word.parse().ok());
+            let panes = words.next().and_then(|word| word.parse().ok());
+            let windows = words.nth(1).map(|word| word.parse().unwrap_or(0));
+            match (id, panes, windows) {
+                (Some(id), Some(panes), Some(windows)) => (id, panes, windows),
+                _ => panic!("no session in {line:?}"),
+            }
+        });
+        sessions.collect()
+    }
+
+    /// Waits until the sessions are `expected`: id, panes, windows.
+    pub fn has_sessions(&self, expected: &[(u32, u32, u32)]) {
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            let found = self.sessions();
+            if found == expected {
+                return;
+            }
+            assert!(Instant::now() < deadline, "the sessions are {found:?}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// A compositor without a screen, for this test alone. Only where
+    /// asked for: see `COMPOSITOR`.
+    pub fn display(&self) -> Display<'_> {
+        let asked = std::env::var(COMPOSITOR).unwrap_or_default();
+        assert_eq!(
+            asked, "cage",
+            "tests with a window start a compositor: set {COMPOSITOR}=cage to let them"
+        );
+        let log = std::fs::File::create(self.dir.join("cage.out")).unwrap();
+        let mut cmd = self.command("cage");
+        // Without a screen, a seat or input devices, drawing in memory.
+        // Its display goes where XDG_RUNTIME_DIR points: into this
+        // test's directory, away from the developer's.
+        cmd.env("WLR_BACKENDS", "headless")
+            .env("WLR_HEADLESS_OUTPUTS", "1")
+            .env("WLR_LIBINPUT_NO_DEVICES", "1")
+            .env("WLR_RENDERER", "pixman")
+            // cage wants a program and ends with it. It leaves it behind
+            // when killed, so both get a group to end them by. Ten
+            // minutes, far longer than a test: a run that is interrupted
+            // ends nothing, and this ends by itself.
+            .args(["--", "sleep", "600"])
+            .process_group(0)
+            .stdout(log.try_clone().unwrap())
+            .stderr(log);
+        let mut cage = cmd.spawn().expect("cage is installed");
+        let run = self.dir.join("run");
+        let name = eventually("the compositor's display", || {
+            if let Some(status) = cage.try_wait().unwrap() {
+                let log = std::fs::read_to_string(self.dir.join("cage.out"));
+                panic!("cage left ({status}): {}", log.unwrap_or_default());
+            }
+            let mut entries = std::fs::read_dir(&run).unwrap();
+            entries.find_map(|entry| {
+                let name = entry.ok()?.file_name().into_string().ok()?;
+                let number = name.strip_prefix("wayland-")?;
+                number.parse::<u32>().ok().map(|_| name)
+            })
+        });
+        let mut display = Display {
+            scratch: self,
+            cage,
+            keyboard: None,
+            name,
+        };
+        // A keyboard that stays: with none, a window lets go of its own
+        // between two keys typed, and misses the first of the next.
+        let mut hold = display.wtype();
+        hold.args(["-s", "600000", ""]);
+        display.keyboard = Some(hold.spawn().expect("wtype is installed"));
+        display
+    }
+
     /// The ids of the panes `ctl list` names.
     pub fn panes(&self) -> Vec<u32> {
         let list = self.ok(&["ctl", "list"]);
@@ -235,6 +335,139 @@ impl Daemon<'_> {
 }
 
 impl Drop for Daemon<'_> {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// A compositor that is this test's child, and the keyboard typed on.
+pub struct Display<'a> {
+    scratch: &'a Scratch,
+    cage: Child,
+    keyboard: Option<Child>,
+    name: String,
+}
+
+impl Display<'_> {
+    /// A window: `owlterm` with `args`, on this display.
+    pub fn window(&self, args: &[&str]) -> Window {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let log = self.scratch.dir.join(format!("window-{n}.out"));
+        let out = std::fs::File::create(&log).unwrap();
+        let mut cmd = self.scratch.owlterm();
+        cmd.env("WAYLAND_DISPLAY", &self.name)
+            .args(args)
+            .stdout(out.try_clone().unwrap())
+            .stderr(out);
+        Window {
+            child: cmd.spawn().unwrap(),
+            log,
+        }
+    }
+
+    fn wtype(&self) -> Command {
+        let mut cmd = self.scratch.command("wtype");
+        cmd.env("WAYLAND_DISPLAY", &self.name);
+        cmd
+    }
+
+    /// Types `text` into the window that has the keyboard.
+    pub fn types(&self, text: &str) {
+        let mut cmd = self.wtype();
+        cmd.arg("--").arg(text);
+        assert!(finish(cmd, "wtype").ok, "typing {text:?}");
+    }
+
+    /// Presses `key`, by its XKB name, with `mods` held: ctrl, shift, alt.
+    pub fn presses(&self, mods: &[&str], key: &str) {
+        let mut cmd = self.wtype();
+        for held in mods {
+            cmd.args(["-M", held]);
+        }
+        cmd.args(["-k", key]);
+        for held in mods.iter().rev() {
+            cmd.args(["-m", held]);
+        }
+        let done = finish(cmd, "wtype");
+        assert!(done.ok, "pressing {key}: {}", done.stderr);
+    }
+
+    /// Waits until keys reach `pane`, which the window with the keyboard
+    /// must show with the focus, at a shell's prompt. A window takes a
+    /// moment to learn of a keyboard, and keys typed before are lost: so
+    /// this types a comment, which a shell does nothing with, until the
+    /// pane shows one.
+    pub fn reaches(&self, pane: u32) {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let mark = format!("#key{}", NEXT.fetch_add(1, Ordering::Relaxed));
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            self.types(&mark);
+            let tried = Instant::now();
+            while tried.elapsed() < Duration::from_millis(500) {
+                if self.scratch.dump(pane).contains(&mark) {
+                    self.presses(&[], "Return");
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(Instant::now() < deadline, "no key reached pane {pane}");
+        }
+    }
+}
+
+impl Drop for Display<'_> {
+    fn drop(&mut self) {
+        if let Some(mut keyboard) = self.keyboard.take() {
+            let _ = keyboard.kill();
+            let _ = keyboard.wait();
+        }
+        // SAFETY: a signal to the group made for this compositor, which
+        // holds nothing but it and the program it was given.
+        unsafe { libc::kill(-(self.cage.id() as libc::pid_t), libc::SIGKILL) };
+        let _ = self.cage.wait();
+    }
+}
+
+/// A window that is this test's child.
+pub struct Window {
+    child: Child,
+    log: PathBuf,
+}
+
+impl Window {
+    /// Whether its process still runs.
+    pub fn runs(&mut self) -> bool {
+        self.child.try_wait().unwrap().is_none()
+    }
+
+    /// Waits until it has ended, and says whether it did so in peace.
+    pub fn ends_well(&mut self) -> bool {
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                return status.success();
+            }
+            assert!(Instant::now() < deadline, "the window did not end");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// What it printed.
+    pub fn log(&self) -> String {
+        std::fs::read_to_string(&self.log).unwrap_or_default()
+    }
+
+    /// Ends it, as a compositor that closes it would not: at once.
+    pub fn close(mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Drop for Window {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();

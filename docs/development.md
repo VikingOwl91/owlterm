@@ -42,8 +42,18 @@ the rest, also in the build without the window.
 |---|---|
 | `tests/common/mod.rs` | a daemon on a socket of its own, and waiting for what a pane shows |
 | `tests/ctl.rs` | start, stop, reload and QUIC, through `owlterm ctl` |
+| `tests/window.rs` | windows: keys, sessions, a reload under them, also over QUIC |
 
-There are none with a window yet, see [TODO.md](../TODO.md).
+The tests in `tests/window.rs` start a compositor, so they only run when you ask:
+
+```sh
+OWLTERM_E2E_COMPOSITOR=cage cargo test --test window -- --ignored
+```
+
+They need [cage](https://github.com/cage-kiosk/cage) and
+[wtype](https://github.com/atx/wtype). Each test gets a cage of its own without a
+screen. Its display is in the test's directory, and it knows neither your session
+bus nor your display, so it cannot reach your desktop. GitHub does not run them.
 
 When you write one:
 
@@ -58,6 +68,11 @@ When you write one:
   `echo $((6*7))-ok`, and anywhere on a line. An answer does not always get a line
   of its own: after a split, one was seen behind a command line that bash had drawn
   a second time.
+- **Call `Display::reaches` before you type into a window.** A window takes a
+  moment to learn of the keyboard, and keys typed before that are lost.
+- **A run you interrupt cleans up nothing.** Its daemons stay, with their shells;
+  cage and the keyboard end after ten minutes. All of them have `/tmp/owlterm-e2e-`
+  in their arguments or in `XDG_RUNTIME_DIR`.
 - **Stop only what the test started.** `Scratch::daemon` gives a daemon whose pid
   you have; `Scratch::daemons` finds those on the test's socket. Do not look for
   processes by name: your own owlterm has the same one.
