@@ -27,7 +27,9 @@ missing things is in [docs/limits.md](docs/limits.md).
 
 ## To test
 
-- [ ] The steps in `docs/remote.md` between two machines.
+- [ ] The steps in `docs/remote.md` between two machines. The tests follow them on
+  one, from a place that only has copies of the certificate and the token; a
+  network between two machines is what they leave out.
 - [ ] Accessibility: a keyboard-only pass, and contrast with user colours.
 
 ## Project

@@ -395,3 +395,50 @@ fn vi_mode_copies_what_a_paste_brings_back() {
     display.presses(&[], "Return");
     scratch.line(1, |line| (line == "got-zebra-42").then_some(()));
 }
+
+/// The windows of docs/remote.md: from a place that has copies of the
+/// daemon's certificate and token, and a compositor of its own.
+#[test]
+#[ignore = "starts a compositor: OWLTERM_E2E_COMPOSITOR=cage and --ignored"]
+fn windows_from_elsewhere_show_the_sessions_of_a_daemon() {
+    let server = Scratch::new();
+    let addr = free_port();
+    let _daemon = server.daemon(&["--listen-quic", &addr]);
+    server.send(1, "echo $((6*7))-there\\n");
+    server.shows(1, "42-there");
+    let elsewhere = Scratch::new();
+    let cert = elsewhere.file("home/quic-cert.der");
+    std::fs::copy(server.socket().with_file_name("quic-cert.der"), &cert).unwrap();
+    let token = std::fs::read_to_string(server.socket().with_file_name("quic-token")).unwrap();
+    let from_there = ["--quic", &addr, "--cert", cert.to_str().unwrap()];
+    let token = ["--token", token.trim()];
+    let display = elsewhere.display();
+
+    // One that attaches shows the session that runs there.
+    let mut old = display.window(&[&["attach"], &from_there[..], &token, &["1"]].concat());
+    eventually("a window on the first session", || {
+        assert!(old.runs(), "{}", old.log());
+        (server.sessions() == [(1, 1, 1)]).then_some(())
+    });
+    // One without gets a session of its own, with a new shell.
+    let mut new = display.window(&[&from_there[..], &token].concat());
+    eventually("a second session", || {
+        assert!(new.runs(), "{}", new.log());
+        (server.sessions() == [(1, 1, 1), (2, 1, 1)]).then_some(())
+    });
+    // It has the keyboard, and its keys reach its shell over there.
+    eventually("keys to reach the shell there", || {
+        display.types("echo $((7*7))-typed");
+        display.presses(&[], "Return");
+        let since = std::time::Instant::now();
+        while since.elapsed() < std::time::Duration::from_secs(1) {
+            if server.dump(2).contains("49-typed") {
+                return Some(());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        None
+    });
+    // No daemon was started in this place for them.
+    assert!(!elsewhere.socket().exists());
+}
