@@ -21,7 +21,6 @@ macro_rules! outln {
 mod client;
 mod ctl;
 mod daemon;
-#[cfg(any(feature = "wayland", test))]
 mod links;
 mod palette;
 mod proto;

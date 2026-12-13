@@ -1,5 +1,6 @@
-//! Links at a cell of a screen, as under the pointer: an OSC 8 hyperlink
-//! a program set, or else a URL in the text, followed across wrapped rows.
+//! Links at a cell of a screen, as under the pointer or the vi cursor: an
+//! OSC 8 hyperlink a program set, or else a URL in the text, followed
+//! across wrapped rows. The daemon finds them, a window opens them.
 
 use std::ops::Range;
 #[cfg(feature = "wayland")]
@@ -8,8 +9,8 @@ use std::process::{Command, Stdio};
 use crate::proto::{FLAG_WIDE, Screen, SpanKind};
 
 /// Schemes a URL in plain text is recognised by, and the only ones a
-/// click opens: a program must not get a `file:` or other handler run by
-/// a click on text it printed.
+/// click or a key opens: a program must not get a `file:` or other
+/// handler run by a click on text it printed.
 const SCHEMES: [&str; 3] = ["https://", "http://", "mailto:"];
 
 /// Ends a URL in the text, as alacritty's default hint does.
@@ -23,37 +24,37 @@ pub type Cells = Vec<(u16, Range<u16>)>;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Link {
     pub target: String,
+    /// Where a window underlines it.
+    #[cfg_attr(not(feature = "wayland"), allow(dead_code))]
     pub cells: Cells,
 }
 
-impl Link {
-    /// Whether a click may open it.
-    pub fn opens(&self) -> bool {
-        let lower = self.target.to_ascii_lowercase();
-        SCHEMES.iter().any(|s| lower.starts_with(s)) && !self.target.chars().any(char::is_control)
-    }
+/// Whether a link to `target` may be opened.
+#[cfg(any(feature = "wayland", test))]
+pub fn opens(target: &str) -> bool {
+    let lower = target.to_ascii_lowercase();
+    SCHEMES.iter().any(|s| lower.starts_with(s)) && !target.chars().any(char::is_control)
+}
 
-    /// Hands it to the desktop's handler for its scheme, if it may open;
-    /// else says why not.
-    #[cfg(feature = "wayland")]
-    pub fn open(&self) -> Result<(), String> {
-        if !self.opens() {
-            return Err(format!(
-                "not opened: {:?} (only http, https and mailto links open)",
-                self.target
-            ));
-        }
-        let child = Command::new("xdg-open")
-            .arg(&self.target)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
-        let mut child = child.map_err(|e| format!("could not run xdg-open: {e}"))?;
-        // Reaped on a thread of its own: xdg-open can take a while.
-        std::thread::spawn(move || child.wait());
-        Ok(())
+/// Hands `target` to the desktop's handler for its scheme, if it may
+/// open; else says why not.
+#[cfg(feature = "wayland")]
+pub fn open(target: &str) -> Result<(), String> {
+    if !opens(target) {
+        return Err(format!(
+            "not opened: {target:?} (only http, https and mailto links open)"
+        ));
     }
+    let child = Command::new("xdg-open")
+        .arg(target)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+    let mut child = child.map_err(|e| format!("could not run xdg-open: {e}"))?;
+    // Reaped on a thread of its own: xdg-open can take a while.
+    std::thread::spawn(move || child.wait());
+    Ok(())
 }
 
 /// The link at a cell of `screen`.
@@ -336,12 +337,12 @@ mod tests {
         let link = at(&s, 0, 1).unwrap();
         assert_eq!(link.target, "https://a.b");
         assert_eq!(link.cells, [(0, 6..10), (1, 0..2)]);
-        assert!(link.opens());
+        assert!(opens(&link.target));
         s.spans[0].kind = SpanKind::Link(0);
         let link = at(&s, 7, 0).unwrap();
         assert_eq!(link.target, "file:///tmp/x");
         assert!(
-            !link.opens(),
+            !opens(&link.target),
             "a hyperlink can be any scheme; only some open"
         );
     }

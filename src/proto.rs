@@ -13,8 +13,8 @@ pub type SessionId = u32;
 /// appended) raises only this; senders check `Agreed::version` before using
 /// what the peer may not know. 10: sessions (`Join`, `Sessions`); 11:
 /// `Switch`; 12: `Watch`; 13: `Foreground`; 14: reload (`Session`,
-/// `Reloading`, `Request::Reload`).
-pub const PROTOCOL: u16 = 14;
+/// `Reloading`, `Request::Reload`); 15: `Open`.
+pub const PROTOCOL: u16 = 15;
 /// The first protocol with sessions; older daemons show every window the
 /// same panes.
 pub const SESSIONS: u16 = 10;
@@ -28,6 +28,8 @@ pub const FOREGROUND: u16 = 13;
 /// The first protocol of a daemon that replaces itself and of windows
 /// that find it again.
 pub const RELOAD: u16 = 14;
+/// The first protocol with `Open`.
+pub const OPEN: u16 = 15;
 /// The oldest protocol this build speaks. A change older peers cannot read
 /// raises it to `PROTOCOL`; the local socket is named after it, so daemons
 /// of different epochs run side by side. postcard is positional: changing
@@ -575,6 +577,9 @@ pub enum ServerMsg {
     /// The daemon replaces itself and closes this connection: the same
     /// sessions are there to `Join` on a new one in a moment (`RELOAD`).
     Reloading,
+    /// The target of the link at the vi cursor, in answer to the key that
+    /// opens it: the window that pressed it opens it (`OPEN`).
+    Open(String),
 }
 
 /// A program of a pane's foreground job.

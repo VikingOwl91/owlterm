@@ -827,8 +827,9 @@ impl Pane {
         }
     }
 
-    /// Carries out a key binding. Returns text to copy, if it copied.
-    pub fn apply(&self, action: Action) -> Option<String> {
+    /// Carries out a key binding. Returns what it leaves for the window
+    /// the key came from to do, if anything.
+    pub fn apply(&self, action: Action) -> Option<Outcome> {
         let mut term = self.term.lock();
         let mut search = self.search.lock();
         let mut copied = None;
@@ -851,6 +852,14 @@ impl Pane {
                 copied = term.selection_to_string().filter(|t| !t.is_empty());
                 term.selection = None;
             }
+            Action::OpenLink => {
+                // As a window finds the link under its pointer, on the
+                // screen it would be sent now. Nothing changes here.
+                let screen = self.screen(&term);
+                let cursor = screen.cursor?;
+                let link = crate::links::at(&screen, cursor.col, cursor.row)?;
+                return Some(Outcome::Link(link.target));
+            }
             Action::ClearSelection => term.selection = None,
             Action::SearchStart(direction) => *search = Some(Search::start(&term, direction)),
             Action::SearchCancel => {
@@ -872,7 +881,7 @@ impl Pane {
             Action::Ignore => return None,
         }
         self.generation.fetch_add(1, Ordering::Relaxed);
-        copied
+        copied.map(Outcome::Copied)
     }
 
     /// Moves the view through the scrollback; false if it did not move.
@@ -1285,6 +1294,15 @@ const DEFAULT_SCROLLBACK: usize = 10_000;
 const MAX_SCROLLBACK: usize = 100_000;
 /// Search matches: black on blue (8.3:1), the focused one black on orange
 /// (12.6:1) and underlined, so it does not stand out by colour alone.
+/// What a key binding leaves for the window that pressed the key.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// Text for its clipboard.
+    Copied(String),
+    /// The target of a link for it to open.
+    Link(String),
+}
+
 const MATCH_FG: u32 = 0x000000;
 const MATCH_BG: u32 = 0x7aa6da;
 const FOCUSED_MATCH_BG: u32 = 0xf4bf75;
@@ -2230,7 +2248,10 @@ mod tests {
         assert_eq!(cursor_at(&pane.snapshot()), Some((0, 0)));
         pane.apply(Action::ToggleSelection(SelectionType::Simple));
         pane.apply(Action::Motion(ViMotion::SemanticRightEnd));
-        assert_eq!(pane.apply(Action::Copy).as_deref(), Some("hello"));
+        assert_eq!(
+            pane.apply(Action::Copy),
+            Some(Outcome::Copied("hello".into()))
+        );
         assert_eq!(pane.selection_text(), None);
         // V selects the line; v on a selection of its own kind ends it.
         pane.apply(Action::ToggleSelection(SelectionType::Lines));
@@ -2253,6 +2274,44 @@ mod tests {
         let screen = pane.snapshot();
         assert_eq!(cursor_at(&screen), Some((11, 1)));
         assert!(!row0(&screen).contains("VI"));
+    }
+
+    #[tokio::test]
+    async fn o_names_the_link_at_the_vi_cursor() {
+        // A URL in the text, and below it a hyperlink a program set.
+        let text = "at https://a.b/c\\n\\033]8;;https://d.e\\033\\\\docs\\033]8;;\\033\\\\ x";
+        let pane = pane_showing(text, " x").await;
+        let opens = |pane: &Pane| pane.apply(Action::OpenLink);
+        let link = |target: &str| Some(Outcome::Link(target.into()));
+        // The vi cursor starts where the terminal's is, after the x.
+        pane.apply(Action::ToggleVi);
+        assert_eq!(cursor_at(&pane.snapshot()), Some((6, 1)));
+        assert_eq!(opens(&pane), None, "beside the links");
+        pane.apply(Action::Motion(ViMotion::First));
+        assert_eq!(opens(&pane), link("https://d.e"), "what a program set");
+        pane.apply(Action::Motion(ViMotion::Up));
+        assert_eq!(opens(&pane), None, "on the word before the URL");
+        pane.apply(Action::Motion(ViMotion::Last));
+        assert_eq!(opens(&pane), link("https://a.b/c"), "in the text");
+        // Any scheme is named: the window says which it opens.
+        let pane = pane_showing("\\033]8;;file:///etc/passwd\\033\\\\x", "x").await;
+        pane.apply(Action::ToggleVi);
+        pane.apply(Action::Motion(ViMotion::First));
+        assert_eq!(opens(&pane), link("file:///etc/passwd"));
+    }
+
+    #[tokio::test]
+    async fn o_names_a_link_in_the_history() {
+        let lines = "line\\n".repeat(10);
+        let pane = pane_showing(&format!("https://a.b/top\\n{lines}end"), "end").await;
+        pane.apply(Action::ToggleVi);
+        assert_eq!(pane.apply(Action::OpenLink), None);
+        pane.apply(Action::Jump(Jump::Top));
+        assert!(pane.snapshot().offset > 0, "scrolled into the history");
+        assert_eq!(
+            pane.apply(Action::OpenLink),
+            Some(Outcome::Link("https://a.b/top".into()))
+        );
     }
 
     fn rows(screen: &Screen) -> Vec<String> {

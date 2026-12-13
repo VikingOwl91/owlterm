@@ -39,7 +39,7 @@ use alacritty_terminal::grid::Scroll;
 use alacritty_terminal::selection::SelectionType;
 use alacritty_terminal::term::TermMode;
 use layout::Node;
-use pane::{Pane, SpawnOpts};
+use pane::{Outcome, Pane, SpawnOpts};
 
 /// Lines scrolled per wheel step, or arrow keys sent for one to a
 /// full-screen program.
@@ -1595,10 +1595,12 @@ async fn handle(
                             if !consumed.contains(&input.key) {
                                 consumed.push(input.key);
                             }
-                            let copied = pane.apply(action);
+                            let outcome = pane.apply(action);
                             srv.notify();
-                            if let Some(text) = copied {
-                                reply(ServerMsg::Clipboard(text))?;
+                            match outcome {
+                                Some(Outcome::Copied(text)) => reply(ServerMsg::Clipboard(text))?,
+                                Some(Outcome::Link(target)) => reply(ServerMsg::Open(target))?,
+                                None => {}
                             }
                             return Ok(());
                         }
@@ -1747,6 +1749,9 @@ async fn writer(
     loop {
         tokio::select! {
             out = rx.recv() => match out {
+                // The key that opens a link is taken from a window too old
+                // to open one, and answered with nothing.
+                Some(Out::Msg(ServerMsg::Open(_))) if version < proto::OPEN => continue,
                 Some(Out::Msg(m)) => {
                     // The client waits for an answer: it gets this one.
                     if let Some(size) = send(&mut wr, &m).await? {
@@ -2510,6 +2515,20 @@ mod tests {
                 _ => {}
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_link_to_open_goes_to_clients_that_know_it() {
+        let srv = server();
+        let open = || Out::Msg(ServerMsg::Open("https://a.b".into()));
+        let (tx, mut rd) = writing_to(&srv, proto::OPEN);
+        tx.try_send(open()).unwrap();
+        assert!(matches!(next(&mut rd).await, ServerMsg::Open(target) if target == "https://a.b"));
+        // An older one could not read the message: it is sent the next.
+        let (tx, mut rd) = writing_to(&srv, proto::OPEN - 1);
+        tx.try_send(open()).unwrap();
+        tx.try_send(Out::Msg(ServerMsg::Pong)).unwrap();
+        assert!(matches!(next(&mut rd).await, ServerMsg::Pong));
     }
 
     #[tokio::test]

@@ -396,6 +396,47 @@ fn vi_mode_copies_what_a_paste_brings_back() {
     scratch.line(1, |line| (line == "got-zebra-42").then_some(()));
 }
 
+#[test]
+#[ignore = "starts a compositor: OWLTERM_E2E_COMPOSITOR=cage and --ignored"]
+fn o_in_vi_mode_opens_the_link_at_its_cursor() {
+    let scratch = Scratch::new();
+    let asked = scratch.xdg_open();
+    let opened = || std::fs::read_to_string(&asked).unwrap_or_default();
+    let _daemon = scratch.daemon(&[]);
+    let display = scratch.display();
+    let _window = display.typing();
+    let (cols, rows) = scratch.size(1);
+    // An address in the text, and text a program made a link to a file.
+    scratch.send(1, "echo see https://example.com/$((6*7)) there\\n");
+    scratch.shows(1, "see https://example.com/42 there");
+    let file = "printf '\\\\033]8;;file:///etc/hostname\\\\033\\\\\\\\hidden-%d\\\\033]8;;\\\\033\\\\\\\\ end\\\\n' 42\\n";
+    scratch.send(1, file);
+    scratch.shows(1, "hidden-42 end");
+
+    // In vi mode, back to the address: o opens it, with no pointer.
+    display.presses(&["ctrl", "shift"], "space");
+    display.types("?example.com/4");
+    display.presses(&[], "Return");
+    display.types("o");
+    eventually("the link to open", || {
+        (opened() == "https://example.com/42\n").then_some(())
+    });
+    // At the start of that line is no link. And one to a file opens as
+    // little as with a click: the window says so, on a line at its top.
+    display.types("0o");
+    display.types("/hidden-4");
+    display.presses(&[], "Return");
+    display.types("o");
+    eventually("the message", || {
+        (scratch.size(1) == (cols, rows - 1)).then_some(())
+    });
+    // Out of vi mode an o is a letter for the shell again.
+    display.types("i");
+    display.types("echo $((6*7))-o\n");
+    scratch.shows(1, "42-o");
+    assert_eq!(opened(), "https://example.com/42\n");
+}
+
 /// The windows of docs/remote.md: from a place that has copies of the
 /// daemon's certificate and token, and a compositor of its own.
 #[test]

@@ -56,6 +56,7 @@ use smithay_client_toolkit::shm::{Shm, ShmHandler};
 use smithay_client_toolkit::{delegate_registry, registry_handlers};
 use tokio::sync::mpsc;
 
+use crate::links;
 use crate::palette::Palette;
 use crate::proto::{
     self, Bootstrap, ClientMsg, CursorShape, Direction, KeyAction, Layout, PaneId, Program, Screen,
@@ -366,6 +367,7 @@ pub fn run(paths: Paths, args: UiArgs) -> Result<()> {
         cursor_shapes: CursorShapeManager::bind(&globals, &qh).ok(),
         cursor_shape_device: None,
         swallowed_keys: Vec::new(),
+        may_open: false,
         glyphs,
         font_size,
         font_flag: args.font_size,
@@ -502,6 +504,8 @@ struct App {
     /// Keys whose press the program did not get (owlterm shortcuts, keys
     /// inside a compose sequence): their release is swallowed too.
     swallowed_keys: Vec<u32>,
+    /// A key press went to the daemon since the last link it had opened.
+    may_open: bool,
     glyphs: Glyphs,
     /// Configured font size, in logical pixels.
     font_size: f32,
@@ -621,6 +625,15 @@ impl App {
                 }
             }
             ServerMsg::Clipboard(text) => return self.copy(text),
+            // The link at the vi cursor, for the key that asked: a daemon
+            // gets no more opened than keys were pressed here.
+            ServerMsg::Open(target) => {
+                if std::mem::take(&mut self.may_open)
+                    && let Err(e) = links::open(&target)
+                {
+                    self.notify(e);
+                }
+            }
             ServerMsg::Rehandshake(theirs) => {
                 if let Some(ours) = theirs.reply() {
                     self.send(ClientMsg::Rehandshake(ours));
@@ -807,7 +820,10 @@ impl App {
 
     fn send_key(&mut self, event: &KeyEvent, action: KeyAction) {
         match self.keymap.input(event, self.mods, action) {
-            Some(input) => self.send(ClientMsg::Key(input)),
+            Some(input) => {
+                self.may_open |= action == KeyAction::Press;
+                self.send(ClientMsg::Key(input));
+            }
             None if action == KeyAction::Press => self.swallow(event.raw_code),
             None => {}
         }

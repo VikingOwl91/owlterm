@@ -75,6 +75,19 @@ impl Scratch {
         Self { dir }
     }
 
+    /// Puts a stand-in for xdg-open where the programs of this test find
+    /// it: it writes down what it was asked to open, a line each, in the
+    /// file this returns.
+    pub fn xdg_open(&self) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let asked = self.file("opened");
+        let stand_in = self.file("bin/xdg-open");
+        let script = format!("#!/bin/sh\necho \"$1\" >> {}\n", asked.display());
+        std::fs::write(&stand_in, script).unwrap();
+        std::fs::set_permissions(&stand_in, std::fs::Permissions::from_mode(0o755)).unwrap();
+        asked
+    }
+
     /// Where a file `name` of this test goes.
     pub fn file(&self, name: &str) -> PathBuf {
         self.dir.join(name)

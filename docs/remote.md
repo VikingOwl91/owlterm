@@ -54,6 +54,9 @@ address, unless you turned that off.
 - Every connection must also present the token, a random value. It survives a
   reload but not a restart. After five wrong ones, an address has to wait until a
   minute after the first, even with the right token.
+- Besides what a window shows, its daemon can set the clipboard of the window's
+  machine and have an `http`, `https` or `mailto` link opened there, at most one
+  for each key you press in that window.
 - The daemon refuses to be stopped, reloaded or asked for its status over QUIC.
   That guards against mistakes, not against someone with the token: their shell runs
   on the daemon's machine, where `owlterm daemon stop` works.

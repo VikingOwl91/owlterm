@@ -64,7 +64,8 @@ missing things is in [docs/limits.md](docs/limits.md).
 
 - [ ] Configurable shortcuts
 - [ ] Primary selection and middle-click paste
-- [ ] Opening links from the keyboard, and showing where an OSC 8 link leads
+- [ ] A mark for the link under the vi cursor, and showing where an OSC 8 link
+  leads
 
 ### Terminal standards
 

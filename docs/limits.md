@@ -15,8 +15,9 @@ owlterm is a proof of concept. This is what is missing or may surprise you.
 
 - Shortcuts can't be configured.
 - No primary selection, so no middle-click paste.
-- Links open only with the pointer. From the keyboard, select one in vi mode and
-  copy it. Hovering an OSC 8 link doesn't show where it leads.
+- Only the pointer underlines a link. Vi mode opens the one under its cursor
+  with `o`, but nothing shows that the cursor is on one. Hovering an OSC 8 link
+  doesn't show where it leads.
 - If new output moves the current search match, it is no longer the current one.
   The other matches stay highlighted.
 
@@ -43,8 +44,9 @@ foreground, not by where the shell really runs:
 
 - No screen reader can read a window. owlterm draws its own pixels and tells the
   desktop nothing about the text in them.
-- Everything owlterm does itself has a key, but for one thing: links open only
-  with the pointer.
+- Everything owlterm does itself has a key. What the keyboard lacks is a mark:
+  a link is underlined under the pointer only, so before `o` opens one in vi mode
+  you can't see that the cursor is on it.
 - Nothing checks the colours you configure against each other. With the built-in
   ones plain text has a contrast of 12 to 1 and coloured text at least 4.5 to 1,
   but for black, which is the background's colour. The message and the search

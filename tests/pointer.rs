@@ -174,15 +174,8 @@ fn a_click_takes_the_message_away() {
 #[test]
 #[ignore = "starts a compositor: OWLTERM_E2E_COMPOSITOR=cage and --ignored"]
 fn ctrl_and_a_click_open_a_link() {
-    use std::os::unix::fs::PermissionsExt;
     let scratch = Scratch::new();
-    // In place of xdg-open: it writes down what it was asked to open.
-    let asked = scratch.file("opened");
-    let stand_in = scratch.file("bin/xdg-open");
-    let script = format!("#!/bin/sh\necho \"$1\" >> {}\n", asked.display());
-    std::fs::write(&stand_in, script).unwrap();
-    std::fs::set_permissions(&stand_in, std::fs::Permissions::from_mode(0o755)).unwrap();
-
+    let asked = scratch.xdg_open();
     let _daemon = scratch.daemon(&[]);
     let display = scratch.display();
     let mut pointer = display.pointer();

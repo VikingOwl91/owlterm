@@ -319,7 +319,7 @@ impl App {
             && self.mods.ctrl
             && let Some((_, link)) = &self.pointer.hover
         {
-            if let Err(e) = link.open() {
+            if let Err(e) = links::open(&link.target) {
                 self.notify(e);
             }
             return;

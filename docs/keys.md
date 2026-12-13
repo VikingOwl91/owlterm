@@ -62,6 +62,7 @@ The program gets no keys until you leave.
 | Ctrl+Y / E | a line up / down |
 | `v`, `V`, Ctrl+V, Alt+V | select characters, lines, a block, words |
 | `y` | copy the selection |
+| `o` | open the link under the cursor |
 | `/` `?` | search forward, backward |
 | `n` `N` | next, previous match |
 | Esc | drop the selection |
@@ -123,10 +124,18 @@ hand. owlterm knows two kinds:
   lines
 - hyperlinks set by programs (OSC 8), such as the ones GCC prints to its docs
 
-Ctrl+click opens a link with `xdg-open`, but only with those three schemes. A
-program could otherwise hide a `file:` link or another handler behind harmless
-text and have your click run it. `file:` links, as printed by `ls --hyperlink`,
-are underlined but don't open; a message at the top of the window says so.
+Ctrl+click opens a link with `xdg-open`, and so does `o` in
+[vi mode](#vi-mode) for the link under its cursor. A search is a quick way there:
+`?https` and Enter put the cursor on the last address. `o` needs a daemon with
+protocol 15 or newer; an older one takes the key and does nothing.
+
+Only links with those three schemes open. A program could otherwise hide a
+`file:` link or another handler behind harmless text and have your click run it.
+`file:` links, as printed by `ls --hyperlink`, are underlined but don't open; a
+message at the top of the window says so.
+
+The line under a link follows the pointer only. Nothing marks the link the vi
+cursor is on.
 
 ## Clipboard
 

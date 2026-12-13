@@ -33,6 +33,8 @@ pub enum Action {
     ToggleSelection(SelectionType),
     /// Copies the selection and drops it.
     Copy,
+    /// Opens the link at the vi cursor, in the window the key came from.
+    OpenLink,
     ClearSelection,
     SearchStart(Direction),
     SearchInput(String),
@@ -149,6 +151,7 @@ fn vi(input: &KeyInput) -> Option<Action> {
             'v' => A::ToggleSelection(SelectionType::Simple),
             'V' => A::ToggleSelection(SelectionType::Lines),
             'y' => A::Copy,
+            'o' => A::OpenLink,
             'i' => A::ToggleVi,
             '/' => A::SearchStart(Direction::Right),
             '?' => A::SearchStart(Direction::Left),
@@ -313,6 +316,14 @@ mod tests {
         assert_eq!(name(&typed('v', "v", alt), VI), "ToggleSelection(Semantic)");
         assert_eq!(name(&typed('v', "V", SHIFT), VI), "ToggleSelection(Lines)");
         assert_eq!(name(&typed('y', "y", none), VI), "Copy");
+        // o opens a link in vi mode only; a search takes it as text.
+        assert_eq!(name(&typed('o', "o", none), VI), "OpenLink");
+        assert_eq!(name(&typed('o', "o", none), NORMAL), "");
+        let searching = Mode { search: true, ..VI };
+        assert_eq!(
+            name(&typed('o', "o", none), searching),
+            "SearchInput(\"o\")"
+        );
         assert_eq!(name(&key(NamedKey::Escape, none), VI), "ClearSelection");
         assert_eq!(name(&key(NamedKey::PageUp, SHIFT), VI), "Jump(PageUp)");
         // Everything else is taken and ignored, repeats included.
