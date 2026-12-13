@@ -14,8 +14,8 @@ use smithay_client_toolkit::shell::WaylandSurface;
 
 use smithay_client_toolkit::reexports::calloop::timer::{TimeoutAction, Timer};
 
-use super::links::{self, Cells, Link};
 use super::{App, keyboard};
+use crate::links::{self, Cells, Link};
 use crate::proto::{
     ClientMsg, GridPoint, MODE_ALT_SCREEN, MODE_MOUSE, MODE_VI, MouseAction, MouseButton,
     MouseInput, PaneId,

@@ -10,7 +10,6 @@ mod clipboard;
 mod config;
 mod host;
 mod keyboard;
-mod links;
 mod net;
 mod pointer;
 mod render;

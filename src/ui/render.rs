@@ -11,7 +11,7 @@ use swash::scale::{Render, ScaleContext, Source, StrikeWith};
 use swash::zeno::{Angle, Transform};
 use swash::{CacheKey, FontRef};
 
-use super::links::Cells;
+use crate::links::Cells;
 use crate::palette::Palette;
 use crate::proto::{
     CursorShape, FLAG_BOLD, FLAG_ITALIC, FLAG_WIDE, Layout, MODE_VI, PaneId, PaneRect, Screen,

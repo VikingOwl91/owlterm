@@ -1,7 +1,8 @@
-//! Links under the pointer: an OSC 8 hyperlink a program set, or else a
-//! URL in the text, followed across wrapped rows.
+//! Links at a cell of a screen, as under the pointer: an OSC 8 hyperlink
+//! a program set, or else a URL in the text, followed across wrapped rows.
 
 use std::ops::Range;
+#[cfg(feature = "wayland")]
 use std::process::{Command, Stdio};
 
 use crate::proto::{FLAG_WIDE, Screen, SpanKind};
@@ -34,6 +35,7 @@ impl Link {
 
     /// Hands it to the desktop's handler for its scheme, if it may open;
     /// else says why not.
+    #[cfg(feature = "wayland")]
     pub fn open(&self) -> Result<(), String> {
         if !self.opens() {
             return Err(format!(
