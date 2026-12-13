@@ -1,6 +1,6 @@
 # TODO
 
-What is open, as of 2026-12-10. Fixes come first, then features by area. Nothing
+What is open, as of 2026-12-13. Fixes come first, then features by area. Nothing
 under [Features](#features) is scheduled: pick an area before starting one.
 
 Remove an item in the commit that finishes it. What users should know about
@@ -32,7 +32,14 @@ missing things is in [docs/limits.md](docs/limits.md).
 
 ## Project
 
-- [ ] End-to-end tests in the repository. The scripts so far are kept outside it.
+- [ ] End-to-end tests with a window: selection, scrolling and search, config
+  reload, links, sessions and attach, a window over a `daemon reload`. They need a
+  headless compositor (cage has worked), must be asked for and never start with a
+  plain `cargo test`. The scripts so far are kept outside the repository. Pointer
+  tests need a helper for the virtual pointer, which brings a dependency for tests.
+- [ ] A reload into a build that keeps screens in another form, refused and forced,
+  as an end-to-end test. It needs a second build, or a way to tell one build to
+  claim another form.
 
 ## Features
 

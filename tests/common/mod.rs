@@ -1,0 +1,314 @@
+//! What the end-to-end tests share: a daemon of their own in a scratch
+//! directory, and a way to wait for what it shows.
+//!
+//! Every owlterm these tests start goes through `Scratch::owlterm`. The
+//! tests may run in a pane of the developer's own owlterm, on their
+//! desktop: nothing of that may reach a test, or a mistake here reloads
+//! their daemon or opens a window between their work.
+
+// Each test file uses its own part of this.
+#![allow(dead_code)]
+
+use std::io::Read;
+use std::os::unix::fs::DirBuilderExt;
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, Instant};
+
+/// How long anything may take: a command to finish, a screen to show a
+/// line. Far more than a loaded machine needs, so only a hang reaches it.
+const PATIENCE: Duration = Duration::from_secs(20);
+
+/// What the developer's session says about their owlterm and display,
+/// and what points a shell at files of theirs.
+const THEIRS: [&str; 9] = [
+    "OWLTERM_SOCKET",
+    "OWLTERM_PANE",
+    "OWLTERM_DAEMON",
+    "OWLTERM_TOKEN",
+    "WAYLAND_DISPLAY",
+    "DISPLAY",
+    "ENV",
+    "BASH_ENV",
+    "HISTFILE",
+];
+
+/// A directory for one test: its socket, config, state and runtime files,
+/// and the home of its shells.
+/// Removed at the end, with every daemon left on its socket.
+pub struct Scratch {
+    dir: PathBuf,
+}
+
+/// A command that has ended.
+pub struct Done {
+    pub ok: bool,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+impl Scratch {
+    pub fn new() -> Self {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        // Short: a socket path holds 108 bytes.
+        let name = format!("owlterm-e2e-{}-{n}", std::process::id());
+        let dir = std::env::temp_dir().join(name);
+        let mut private = std::fs::DirBuilder::new();
+        private.mode(0o700);
+        private.create(&dir).unwrap();
+        for part in ["run", "config", "state", "home"] {
+            private.create(dir.join(part)).unwrap();
+        }
+        Self { dir }
+    }
+
+    pub fn socket(&self) -> PathBuf {
+        self.dir.join("o.sock")
+    }
+
+    /// owlterm on this test's socket, knowing nothing of the developer's.
+    pub fn owlterm(&self) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_owlterm"));
+        for name in THEIRS {
+            cmd.env_remove(name);
+        }
+        // The runtime directory too: a command that lost its --socket then
+        // still looks here and not at the developer's daemon. And a home:
+        // the shells in the panes keep a history there.
+        cmd.env("XDG_RUNTIME_DIR", self.dir.join("run"))
+            .env("HOME", self.dir.join("home"))
+            .env("XDG_CONFIG_HOME", self.dir.join("config"))
+            .env("XDG_STATE_HOME", self.dir.join("state"))
+            .env("PS1", "$ ")
+            .current_dir(&self.dir)
+            .stdin(Stdio::null())
+            .arg("--socket")
+            .arg(self.socket());
+        cmd
+    }
+
+    /// Runs owlterm with `args` to its end.
+    pub fn run(&self, args: &[&str]) -> Done {
+        let mut cmd = self.owlterm();
+        cmd.args(args);
+        finish(cmd, &args.join(" "))
+    }
+
+    /// The output of a command that must succeed.
+    pub fn ok(&self, args: &[&str]) -> String {
+        let done = self.run(args);
+        assert!(done.ok, "owlterm {}: {}", args.join(" "), done.stderr);
+        done.stdout
+    }
+
+    /// A daemon in the foreground, without QUIC unless `flags` ask for it.
+    pub fn daemon(&self, flags: &[&str]) -> Daemon<'_> {
+        let log = std::fs::File::create(self.dir.join("daemon.out")).unwrap();
+        let mut cmd = self.owlterm();
+        cmd.args(["daemon", "run", "--shell", "/bin/sh"]);
+        if !flags.contains(&"--listen-quic") {
+            cmd.arg("--no-quic");
+        }
+        cmd.args(flags).stdout(log.try_clone().unwrap()).stderr(log);
+        let mut child = cmd.spawn().unwrap();
+        eventually("the daemon to listen", || {
+            if let Some(status) = child.try_wait().unwrap() {
+                panic!("the daemon left ({status}): {}", self.daemon_log());
+            }
+            self.run(&["daemon", "status"]).ok.then_some(())
+        });
+        Daemon {
+            scratch: self,
+            child,
+        }
+    }
+
+    /// What the daemon of `Scratch::daemon` printed.
+    pub fn daemon_log(&self) -> String {
+        std::fs::read_to_string(self.dir.join("daemon.out")).unwrap_or_default()
+    }
+
+    /// The daemons on this test's socket, by the arguments they were
+    /// started with. The path is this test's alone, so no other owlterm
+    /// has it.
+    pub fn daemons(&self) -> Vec<u32> {
+        let socket = self.socket();
+        let socket = socket.as_os_str().as_encoded_bytes();
+        processes()
+            .filter(|pid| {
+                let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+                let mut args = cmdline.split(|b| *b == 0);
+                args.clone().any(|arg| arg == socket) && args.any(|arg| arg == b"run")
+            })
+            .collect()
+    }
+
+    /// What `pane` shows.
+    pub fn dump(&self, pane: u32) -> String {
+        self.ok(&["ctl", "dump", "--pane", &pane.to_string()])
+    }
+
+    /// Types `text` into `pane`. `\n` and the like are for `ctl send` to
+    /// read, so write them as `\\n`.
+    pub fn send(&self, pane: u32, text: &str) {
+        self.ok(&["ctl", "send", "--pane", &pane.to_string(), text]);
+    }
+
+    /// Waits until `pane` shows a line that `found` takes, and returns
+    /// what it made of it.
+    pub fn line<T>(&self, pane: u32, mut found: impl FnMut(&str) -> Option<T>) -> T {
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            let shown = self.dump(pane);
+            if let Some(found) = shown.lines().find_map(&mut found) {
+                return found;
+            }
+            assert!(Instant::now() < deadline, "pane {pane} shows:\n{shown}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Waits until `pane` shows `text`. Take one that the line typed for
+    /// it does not hold. Where on a line it stands is not asked: after a
+    /// split an answer was seen behind a command line that bash had drawn
+    /// a second time.
+    pub fn shows(&self, pane: u32, text: &str) {
+        self.line(pane, |line| line.contains(text).then_some(()));
+    }
+
+    /// The ids of the panes `ctl list` names.
+    pub fn panes(&self) -> Vec<u32> {
+        let list = self.ok(&["ctl", "list"]);
+        let ids = list.lines().map(|line| {
+            let id = line.trim_start_matches(['*', ' ']).split(' ').next();
+            id.and_then(|id| id.parse().ok())
+                .unwrap_or_else(|| panic!("no pane id in {line:?}"))
+        });
+        ids.collect()
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        // Daemons that `daemon start` put in the background, and any a
+        // failed test left behind.
+        for pid in self.daemons() {
+            kill(pid);
+        }
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// A daemon that is this test's child, so its pid is known and stays the
+/// same over a reload.
+pub struct Daemon<'a> {
+    scratch: &'a Scratch,
+    child: Child,
+}
+
+impl Daemon<'_> {
+    pub fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    /// The processes it started, the shells of its panes, in order.
+    pub fn children(&self) -> Vec<u32> {
+        let parent = self.pid();
+        let mut children: Vec<_> = processes()
+            .filter(|pid| parent_of(*pid) == Some(parent))
+            .collect();
+        children.sort_unstable();
+        children
+    }
+
+    /// Asks it to stop and waits until it has.
+    pub fn stop(mut self) {
+        self.scratch.ok(&["daemon", "stop"]);
+        let deadline = Instant::now() + PATIENCE;
+        while self.child.try_wait().unwrap().is_none() {
+            assert!(Instant::now() < deadline, "the daemon did not stop");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+impl Drop for Daemon<'_> {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Whether a process `pid` is there and has not ended.
+pub fn runs(pid: u32) -> bool {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+    // After the name, which may hold anything: the state. Z is a process
+    // that ended and waits for its parent to ask.
+    stat.rsplit_once(')')
+        .and_then(|(_, rest)| rest.split_whitespace().next())
+        .is_some_and(|state| state != "Z")
+}
+
+/// Calls `ready` until it returns something, and returns that.
+pub fn eventually<T>(what: &str, mut ready: impl FnMut() -> Option<T>) -> T {
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        if let Some(found) = ready() {
+            return found;
+        }
+        assert!(Instant::now() < deadline, "waited for {what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Runs `cmd` to its end and collects what it printed. One that hangs is
+/// killed, and the test fails.
+pub fn finish(mut cmd: Command, name: &str) -> Done {
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn().unwrap();
+    // Read while it runs: a full pipe would stop it.
+    let read = |mut from: Box<dyn Read + Send>| {
+        std::thread::spawn(move || {
+            let mut text = String::new();
+            let _ = from.read_to_string(&mut text);
+            text
+        })
+    };
+    let stdout = read(Box::new(child.stdout.take().unwrap()));
+    let stderr = read(Box::new(child.stderr.take().unwrap()));
+    let deadline = Instant::now() + PATIENCE;
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("owlterm {name} did not end");
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    };
+    Done {
+        ok: status.success(),
+        stdout: stdout.join().unwrap(),
+        stderr: stderr.join().unwrap(),
+    }
+}
+
+fn processes() -> impl Iterator<Item = u32> {
+    let entries = std::fs::read_dir("/proc").unwrap();
+    entries.filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
+}
+
+fn parent_of(pid: u32) -> Option<u32> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let (_, rest) = stat.rsplit_once(')')?;
+    rest.split_whitespace().nth(1)?.parse().ok()
+}
+
+fn kill(pid: u32) {
+    // SAFETY: kill takes any pid; this one is a daemon of this test's.
+    unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+}

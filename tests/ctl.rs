@@ -1,0 +1,182 @@
+//! The daemon as `owlterm ctl` meets it: real processes on a socket of
+//! their own, without a window. What goes on inside one daemon is tested
+//! next to its code; here it is started, reloaded and stopped.
+
+mod common;
+
+use common::{Scratch, eventually, runs};
+
+/// The number a shell prints for `echo TAG-$$-.`: its own pid. The line
+/// typed has `$$` where the answer has digits, so only the answer fits,
+/// wherever on a line it stands.
+fn shell_pid(scratch: &Scratch, pane: u32, tag: &str) -> u32 {
+    scratch.send(pane, &format!("echo {tag}-$$-.\\n"));
+    let start = format!("{tag}-");
+    scratch.line(pane, |line| {
+        line.match_indices(&start).find_map(|(at, _)| {
+            let pid = line[at + start.len()..].split_once("-.")?.0;
+            pid.parse().ok()
+        })
+    })
+}
+
+#[test]
+fn a_shell_answers_what_is_typed() {
+    let scratch = Scratch::new();
+    let _daemon = scratch.daemon(&[]);
+    assert_eq!(scratch.panes(), [1]);
+    scratch.send(1, "echo $((6*7))-ok\\n");
+    scratch.shows(1, "42-ok");
+}
+
+#[test]
+fn panes_split_and_close() {
+    let scratch = Scratch::new();
+    let daemon = scratch.daemon(&[]);
+    scratch.ok(&["ctl", "split", "right"]);
+    scratch.ok(&["ctl", "split", "down"]);
+    assert_eq!(scratch.panes(), [1, 2, 3]);
+    let shells = [1, 2, 3].map(|pane| shell_pid(&scratch, pane, "pid"));
+    let mut sorted = shells;
+    sorted.sort_unstable();
+    assert_eq!(daemon.children(), sorted, "one shell for each pane");
+
+    // The split made last has the focus, and close takes that one.
+    scratch.ok(&["ctl", "close"]);
+    assert_eq!(scratch.panes(), [1, 2]);
+    eventually("the closed pane's shell to end", || {
+        (!runs(shells[2])).then_some(())
+    });
+    // A shell that exits takes its pane along.
+    scratch.send(2, "exit\\n");
+    eventually("the pane to close", || {
+        (scratch.panes() == [1]).then_some(())
+    });
+    assert!(runs(shells[0]));
+}
+
+#[test]
+fn shells_go_on_over_two_reloads() {
+    let scratch = Scratch::new();
+    let daemon = scratch.daemon(&[]);
+    let shell = shell_pid(&scratch, 1, "before");
+    scratch.ok(&["ctl", "split", "right"]);
+    // A loop that reads: what it answers is not what was typed, so it
+    // shows that the line reached it and its answer the screen.
+    scratch.send(2, "while read line; do echo \"got-$line\"; done\\n");
+    scratch.send(2, "first\\n");
+    scratch.shows(2, "got-first");
+    let children = daemon.children();
+    assert_eq!(children.len(), 2);
+
+    for round in ["second", "third"] {
+        let said = scratch.ok(&["daemon", "reload"]);
+        let pid = format!("pid {},", daemon.pid());
+        assert!(said.contains(&pid), "the same process: {said}");
+        assert!(said.contains("2 panes"), "{said}");
+        assert_eq!(scratch.panes(), [1, 2]);
+        assert_eq!(daemon.children(), children);
+        // The screens came along, and the programs still read and write.
+        scratch.shows(1, &format!("before-{shell}-."));
+        scratch.shows(2, "got-first");
+        assert_eq!(shell_pid(&scratch, 1, round), shell);
+        scratch.send(2, &format!("{round}\\n"));
+        scratch.shows(2, &format!("got-{round}"));
+    }
+
+    let log = scratch.daemon_log();
+    assert_eq!(log.matches("took over 2 panes").count(), 2, "{log}");
+    daemon.stop();
+    eventually("the shells to end with the daemon", || {
+        children.iter().all(|pid| !runs(*pid)).then_some(())
+    });
+    assert!(!scratch.socket().exists(), "the socket is left behind");
+}
+
+#[test]
+fn two_starts_at_once_make_one_daemon() {
+    let scratch = Scratch::new();
+    let start = || {
+        let mut cmd = scratch.owlterm();
+        cmd.args(["daemon", "start", "--no-quic", "--shell", "/bin/sh"]);
+        cmd
+    };
+    for round in 0..10 {
+        let both = [start(), start()]
+            .map(|cmd| std::thread::spawn(move || common::finish(cmd, "daemon start")));
+        for done in both.map(|starter| starter.join().unwrap()) {
+            assert!(done.ok, "round {round}: {}", done.stderr);
+        }
+        assert_eq!(scratch.panes(), [1], "round {round}");
+        // The one that came second may still be on its way out.
+        eventually("one daemon to stay", || {
+            (scratch.daemons().len() == 1).then_some(())
+        });
+        scratch.ok(&["daemon", "stop"]);
+        eventually("the daemon to leave", || {
+            scratch.daemons().is_empty().then_some(())
+        });
+    }
+}
+
+#[test]
+fn a_daemon_starts_again_where_one_stopped() {
+    let scratch = Scratch::new();
+    for round in 0..10 {
+        let started = scratch.run(&["daemon", "start", "--no-quic", "--shell", "/bin/sh"]);
+        assert!(started.ok, "round {round}: {}", started.stderr);
+        assert_eq!(scratch.panes(), [1], "round {round}");
+        scratch.ok(&["daemon", "stop"]);
+        // Stopped is answered before the daemon is gone.
+        eventually("the daemon to leave", || {
+            scratch.daemons().is_empty().then_some(())
+        });
+        assert!(!scratch.run(&["daemon", "status"]).ok, "round {round}");
+        assert!(!scratch.socket().exists(), "round {round}");
+    }
+}
+
+/// `ctl` over QUIC, on a port nothing else has.
+fn over_quic(scratch: &Scratch, addr: &str, args: &[&str]) -> common::Done {
+    scratch.run(&[&["ctl", "--quic", addr], args].concat())
+}
+
+#[test]
+fn quic_answers_again_after_a_reload() {
+    let scratch = Scratch::new();
+    // Free now; the daemon takes it a moment later.
+    let free = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let addr = free.local_addr().unwrap().to_string();
+    drop(free);
+    let daemon = scratch.daemon(&["--listen-quic", &addr]);
+    let shell = shell_pid(&scratch, 1, "before");
+
+    let listed = over_quic(&scratch, &addr, &["list"]);
+    assert!(listed.ok, "{}", listed.stderr);
+    let token = scratch.socket().with_file_name("quic-token");
+    let before = std::fs::read(&token).unwrap();
+    scratch.ok(&["daemon", "reload"]);
+    // The token is the one from before, for clients that hold it. The
+    // certificate is new with every start; ctl reads it beside the socket.
+    assert_eq!(std::fs::read(&token).unwrap(), before);
+    let done = over_quic(
+        &scratch,
+        &addr,
+        &["send", "--pane", "1", "echo $((6*7))-ok\\n"],
+    );
+    assert!(done.ok, "{}", done.stderr);
+    scratch.shows(1, "42-ok");
+    let dump = over_quic(&scratch, &addr, &["dump", "--pane", "1"]);
+    assert!(
+        dump.stdout.contains(&format!("before-{shell}-.")),
+        "{}",
+        dump.stdout
+    );
+
+    // Without the token there is no way in.
+    let mut cmd = scratch.owlterm();
+    cmd.args(["ctl", "--quic", &addr, "--token", "wrong", "list"]);
+    let refused = common::finish(cmd, "ctl with a wrong token");
+    assert!(!refused.ok, "{}", refused.stdout);
+    drop(daemon);
+}

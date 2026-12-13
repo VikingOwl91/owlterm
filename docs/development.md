@@ -33,6 +33,35 @@ Every Monday it runs them again, because a new Rust release or security advisory
 break what passed before. It also tests owlterm with the newest versions of its
 dependencies and lists those that are behind.
 
+### End-to-end tests
+
+`tests/` holds tests that start real owlterm processes. `cargo test` runs them with
+the rest, also in the build without the window.
+
+| Where | What |
+|---|---|
+| `tests/common/mod.rs` | a daemon on a socket of its own, and waiting for what a pane shows |
+| `tests/ctl.rs` | start, stop, reload and QUIC, through `owlterm ctl` |
+
+There are none with a window yet, see [TODO.md](../TODO.md).
+
+When you write one:
+
+- **Start owlterm with `Scratch::owlterm` only.** It takes the socket, the display,
+  the config and the home directory of your own session out of the environment. You
+  may run the tests in a pane of the owlterm you work in: a test that reaches your
+  daemon can reload or stop it, and a shell with your home writes into your history.
+- **Wait for what you expect, never for a time.** `Scratch::shows` and
+  `Scratch::line` look at a pane until it shows something, `eventually` does the
+  same for anything else.
+- **Look for text the typed line does not hold**, such as `42-ok` for
+  `echo $((6*7))-ok`, and anywhere on a line. An answer does not always get a line
+  of its own: after a split, one was seen behind a command line that bash had drawn
+  a second time.
+- **Stop only what the test started.** `Scratch::daemon` gives a daemon whose pid
+  you have; `Scratch::daemons` finds those on the test's socket. Do not look for
+  processes by name: your own owlterm has the same one.
+
 ## How the parts fit
 
 ```text
