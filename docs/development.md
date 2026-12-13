@@ -42,7 +42,7 @@ the rest, also in the build without the window.
 |---|---|
 | `tests/common/mod.rs` | a daemon on a socket of its own, and waiting for what a pane shows |
 | `tests/ctl.rs` | start, stop, reload and QUIC, through `owlterm ctl` |
-| `tests/window.rs` | windows: keys, sessions, a reload under them, also over QUIC |
+| `tests/window.rs` | windows: keys, sessions, a reload under them (also over QUIC), scrolling, search, config reload |
 
 The tests in `tests/window.rs` start a compositor, so they only run when you ask:
 
@@ -70,6 +70,11 @@ When you write one:
   a second time.
 - **Call `Display::reaches` before you type into a window.** A window takes a
   moment to learn of the keyboard, and keys typed before that are lost.
+- **A typed key is on its way, not there.** It goes through the window to the
+  daemon. Wait for what it does before you type into the same pane with
+  `Scratch::send`, which gets there by a shorter road.
+- **Ask the daemon, not the picture.** A scrolled view shows in `ctl dump`, a
+  message at the top of the window or another font in the size `ctl list` gives.
 - **A run you interrupt cleans up nothing.** Its daemons stay, with their shells;
   cage and the keyboard end after ten minutes. All of them have `/tmp/owlterm-e2e-`
   in their arguments or in `XDG_RUNTIME_DIR`.

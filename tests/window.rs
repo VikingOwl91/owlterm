@@ -189,3 +189,141 @@ fn windows_over_quic_find_their_daemon_after_a_reload() {
     let addr = free_port();
     windows_over_a_reload(&["--listen-quic", &addr], &["--quic", &addr]);
 }
+
+/// A daemon's first pane in a window that takes keys.
+fn typing<'a>(scratch: &'a Scratch, display: &common::Display<'a>) -> common::Window {
+    let window = display.window(&["ui", "--no-spawn"]);
+    scratch.has_sessions(&[(1, 1, 1)]);
+    display.reaches(1);
+    window
+}
+
+/// The first line the pane shows, once it is one that `fits`.
+fn top(scratch: &Scratch, fits: impl Fn(&str) -> bool) -> String {
+    eventually("the view to move", || {
+        let shown = scratch.dump(1);
+        let first = shown.lines().next().unwrap_or_default();
+        fits(first).then(|| first.to_owned())
+    })
+}
+
+#[test]
+#[ignore = "starts a compositor: OWLTERM_E2E_COMPOSITOR=cage and --ignored"]
+fn the_history_scrolls_from_the_keyboard() {
+    let scratch = Scratch::new();
+    let _daemon = scratch.daemon(&[]);
+    let display = scratch.display();
+    let _window = typing(&scratch, &display);
+    let (_, rows) = scratch.size(1);
+
+    scratch.send(1, "seq 1 500\\n");
+    scratch.shows(1, "500");
+    // The last number, the prompt below it, and the rest of the rows above.
+    let number = |line: &str| line.parse::<u32>().ok();
+    let bottom = 500 - (rows - 2);
+    assert_eq!(
+        top(&scratch, |line| number(line).is_some()),
+        bottom.to_string()
+    );
+
+    display.presses(&["shift"], "Prior");
+    let up = top(&scratch, |line| number(line).is_some_and(|n| n < bottom));
+    let up = number(&up).unwrap();
+    assert!(up >= bottom - rows, "a page up went from {bottom} to {up}");
+    display.presses(&["shift"], "Next");
+    top(&scratch, |line| number(line) == Some(bottom));
+
+    // To the start of the history, where the command still stands.
+    display.presses(&["shift"], "Home");
+    scratch.shows(1, "$ seq 1 500");
+    assert!(scratch.dump(1).lines().all(|line| line != "500"));
+    display.presses(&["shift"], "End");
+    top(&scratch, |line| number(line) == Some(bottom));
+
+    // Typing brings a scrolled view back down, and goes to the shell.
+    display.presses(&["shift"], "Home");
+    scratch.shows(1, "$ seq 1 500");
+    display.types("echo $((6*7))-ok");
+    display.presses(&[], "Return");
+    scratch.shows(1, "42-ok");
+}
+
+#[test]
+#[ignore = "starts a compositor: OWLTERM_E2E_COMPOSITOR=cage and --ignored"]
+fn a_search_goes_through_the_history() {
+    let scratch = Scratch::new();
+    let _daemon = scratch.daemon(&[]);
+    let display = scratch.display();
+    let _window = typing(&scratch, &display);
+
+    // 300 lines, two of them to find, both far above the view.
+    let lines = "i=0; while [ $i -lt 300 ]; do i=$((i+1)); \
+                 case $i in 20|150) echo find-$i-me;; *) echo line-$i;; esac; done";
+    scratch.send(1, &format!("{lines}\\n"));
+    scratch.shows(1, "line-300");
+    assert!(!scratch.dump(1).contains("find-150-me"));
+
+    // Backward from the bottom: the nearer one first, as it is typed.
+    display.presses(&["ctrl", "shift"], "b");
+    display.types("find-.*-me");
+    scratch.shows(1, "find-150-me");
+    assert!(!scratch.dump(1).contains("line-300"));
+    display.presses(&[], "Return");
+    scratch.shows(1, "find-20-me");
+    display.presses(&["shift"], "Return");
+    scratch.shows(1, "find-150-me");
+
+    // Out of the search the keys are the shell's again.
+    display.presses(&[], "Escape");
+    display.types("echo $((6*7))-ok");
+    display.presses(&[], "Return");
+    scratch.shows(1, "42-ok");
+    assert!(
+        !scratch.dump(1).contains("find-.*-me"),
+        "the query was typed into the shell"
+    );
+}
+
+#[test]
+#[ignore = "starts a compositor: OWLTERM_E2E_COMPOSITOR=cage and --ignored"]
+fn a_changed_config_reaches_the_window() {
+    let scratch = Scratch::new();
+    let _daemon = scratch.daemon(&[]);
+    let display = scratch.display();
+    let _window = typing(&scratch, &display);
+    let config = scratch.file("config/owlterm/config.toml");
+    let write = |text: &str| std::fs::write(&config, text).unwrap();
+    let size = |fits: &dyn Fn((u32, u32)) -> bool| {
+        eventually("the window to follow its config", || {
+            Some(scratch.size(1)).filter(|size| fits(*size))
+        })
+    };
+    let (cols, rows) = scratch.size(1);
+
+    // A file where there was none, in a directory made for it: larger
+    // letters, so fewer of them.
+    std::fs::create_dir(config.parent().unwrap()).unwrap();
+    write("[font]\nsize = 32\n");
+    let large = size(&|(c, r)| c < cols && r < rows);
+
+    // A mistake keeps the settings in use and puts a message on a line
+    // of its own at the top.
+    write("[font]\nsize = 32\nfamliy = \"x\"\n");
+    assert_eq!(size(&|(_, r)| r < large.1), (large.0, large.1 - 1));
+    // Ctrl+Shift+Esc takes the message away, and the shell hears nothing.
+    display.presses(&["ctrl", "shift"], "Escape");
+    assert_eq!(size(&|(_, r)| r == large.1), large);
+
+    // The message comes back with the next mistake and goes with the fix.
+    write("[font]\nsize = 32\nfamliy = \"y\"\n");
+    size(&|(_, r)| r == large.1 - 1);
+    write("[font]\nsize = 32\n");
+    assert_eq!(size(&|(_, r)| r == large.1), large);
+
+    // Without the file the window is as it started.
+    std::fs::remove_file(&config).unwrap();
+    assert_eq!(size(&|(c, _)| c == cols), (cols, rows));
+    display.types("echo $((6*7))-ok");
+    display.presses(&[], "Return");
+    scratch.shows(1, "42-ok");
+}

@@ -278,6 +278,18 @@ impl Scratch {
         display
     }
 
+    /// The size of `pane` in cells, as `ctl list` has it: columns, rows.
+    pub fn size(&self, pane: u32) -> (u32, u32) {
+        let list = self.ok(&["ctl", "list"]);
+        let found = list.lines().find_map(|line| {
+            let mut words = line.trim_start_matches('*').split_whitespace();
+            let id: u32 = words.next()?.parse().ok()?;
+            let (cols, rows) = words.next()?.split_once('x')?;
+            (id == pane).then_some((cols.parse().ok()?, rows.parse().ok()?))
+        });
+        found.unwrap_or_else(|| panic!("no pane {pane} in {list:?}"))
+    }
+
     /// The ids of the panes `ctl list` names.
     pub fn panes(&self) -> Vec<u32> {
         let list = self.ok(&["ctl", "list"]);
@@ -373,7 +385,9 @@ impl Display<'_> {
         cmd
     }
 
-    /// Types `text` into the window that has the keyboard.
+    /// Types `text` into the window that has the keyboard. It is on its
+    /// way when this returns, not there: wait for what it does before
+    /// anything goes to the pane by another road.
     pub fn types(&self, text: &str) {
         let mut cmd = self.wtype();
         cmd.arg("--").arg(text);
@@ -408,8 +422,15 @@ impl Display<'_> {
             let tried = Instant::now();
             while tried.elapsed() < Duration::from_millis(500) {
                 if self.scratch.dump(pane).contains(&mark) {
+                    // Until the shell has a new line: a key is on its way
+                    // through the window when wtype is done, and what
+                    // `ctl send` types next could overtake it.
                     self.presses(&[], "Return");
-                    return;
+                    return eventually("the prompt after the comment", || {
+                        let shown = self.scratch.dump(pane);
+                        let last = shown.lines().rfind(|line| !line.is_empty());
+                        last.is_some_and(|line| !line.contains(&mark)).then_some(())
+                    });
                 }
                 std::thread::sleep(Duration::from_millis(20));
             }
