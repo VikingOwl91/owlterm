@@ -441,15 +441,14 @@ fn wait_for_end_knows_a_pane_that_went() {
     assert!(waiting.runs(), "pane 2 lives");
     scratch.send(2, "exit\\n");
     let done = waiting.ends();
-    assert_eq!(
-        (done.code, done.stdout.as_str()),
-        (Some(0), ""),
-        "{}",
-        done.stderr
-    );
+    assert_eq!(done.code, Some(0), "{}", done.stderr);
+    assert_eq!((done.stdout.as_str(), done.stderr.as_str()), ("", ""));
     assert_eq!(scratch.panes(), [1]);
-    // Asked after it went, the answer is the same: no race to lose.
-    assert_eq!(end("2", "15").code, Some(0));
+    // Asked after it went, the answer is the same: no race to lose. But
+    // it says that it did not wait, as a wrong id would end it so too.
+    let done = end("2", "15");
+    assert_eq!(done.code, Some(0), "{}", done.stderr);
+    assert_eq!(done.stderr, "owlterm: pane 2 had ended before\n");
     // But it can't be quiet any more.
     let done = scratch.run(&["ctl", "wait-for", "quiet", "--pane", "2"]);
     assert_eq!(done.code, Some(1), "{}", done.stderr);

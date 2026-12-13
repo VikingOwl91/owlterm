@@ -143,18 +143,23 @@ Without `--pane` it waits on the pane that has the focus when it starts, and
 stays with it.
 
 **`ctl wait-for`** waits for what a screen doesn't tell. It has no time limit
-unless you give `--timeout`, and prints nothing. The statuses are those of
+unless you give `--timeout`, and prints nothing to stdout. The statuses are those of
 `expect`, and so is the choice of the pane. Seconds can be parts, as `0.5`. It
 needs a daemon with protocol 16 or newer.
 
 ```sh
-owlterm ctl send --pane 2 'make test; exit\n'
-owlterm ctl wait-for end --pane 2 && notify-send 'tests are through'
+owlterm ctl send --pane 2 'make test; exit\n' &&
+    owlterm ctl wait-for end --pane 2 &&
+    notify-send 'tests are through'
 ```
+
+`owlterm ctl list` names the panes there are. Chain the commands with `&&` as
+above: a `send` to a pane that isn't there fails, and the wait is not started.
 
 - **`end`** waits until the pane is gone: its program ended or the pane was
   closed. A pane that went before you asked counts as well, so there is no race
-  with a quick command. An id no pane ever had is an error. If the daemon stops,
+  with a quick command; stderr then says that it had ended before. That also
+  holds for an id of a pane long gone. An id no pane ever had is an error. If the daemon stops,
   its panes end with it; over QUIC a connection that breaks is an error instead.
 - **`quiet`** waits until the programs in the pane have written nothing for
   `--for` seconds, 1 by default, counted from the start of the wait. It counts

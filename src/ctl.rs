@@ -282,11 +282,17 @@ async fn wait_for(conn: &mut Conn, what: Wait, local: bool) -> Result<Ended> {
     };
     // What the pane had written at the last look, and since when no more.
     let mut still: Option<(u64, Instant)> = None;
+    let mut asked_before = false;
     let asking = async {
         loop {
             let output = match ask(conn, ClientMsg::Activity { pane }).await {
                 Ok(ServerMsg::Activity { pane: id, output }) => {
-                    pane = Some(id);
+                    // Not waited for: said, as an id from another day
+                    // ends a wait the same way.
+                    if output.is_none() && quiet_for.is_none() && !asked_before {
+                        eprintln!("owlterm: pane {id} had ended before");
+                    }
+                    (pane, asked_before) = (Some(id), true);
                     output
                 }
                 Ok(other) => bail!("the daemon answered {other:?}"),
