@@ -22,7 +22,8 @@ missing things is in [docs/limits.md](docs/limits.md).
   one that two reads split.
 - [ ] `search_keeps_focus_out_of_view_and_on_overlaps` failed once in about 700 runs
   of all tests under load: after 2 seconds the pane showed 4 of 30 lines. The
-  cause is unknown.
+  cause is unknown. Showing the 30 lines alone did not fail in 15000 runs, 48 at
+  a time: it takes more than that step.
 
 ## To test
 
