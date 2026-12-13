@@ -30,7 +30,9 @@ missing things is in [docs/limits.md](docs/limits.md).
 - [ ] The steps in `docs/remote.md` between two machines. The tests follow them on
   one, from a place that only has copies of the certificate and the token; a
   network between two machines is what they leave out.
-- [ ] Accessibility: a keyboard-only pass, and contrast with user colours.
+- [ ] Accessibility with a person: a session by keyboard alone, a magnifier, a
+  light theme. What reading the code and the contrast of the built-in colours gave
+  is in [docs/limits.md](docs/limits.md#accessibility).
 
 ## Project
 
@@ -75,6 +77,8 @@ missing things is in [docs/limits.md](docs/limits.md).
 - [ ] Box-drawing characters that join between cells
 - [ ] Separate horizontal and vertical padding
 - [ ] Dimming panes without the focus
+- [ ] A mark for the focused pane that is not its colour alone: its lines are blue
+  beside grey, at 1.5 to 1
 - [ ] A small tab or session bar
 
 ### Attention

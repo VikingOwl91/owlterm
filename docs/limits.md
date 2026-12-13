@@ -39,6 +39,23 @@ foreground, not by where the shell really runs:
 - A second `ssh`, typed on the remote host, isn't seen. The badge keeps the first
   host.
 
+## Accessibility
+
+- No screen reader can read a window. owlterm draws its own pixels and tells the
+  desktop nothing about the text in them.
+- Everything owlterm does itself has a key, but for one thing: links open only
+  with the pointer.
+- The lines of the focused pane differ from the others by their colour alone, blue
+  beside grey, at a contrast of 1.5 to 1. The cursor says it too, solid or hollow,
+  but not while a program hides it.
+- Nothing checks the colours you configure against each other. With the built-in
+  ones plain text has a contrast of 12 to 1 and coloured text at least 4.5 to 1,
+  but for black, which is the background's colour. The message and the search
+  matches have more, the lines between panes at least 3 to 1.
+- The mark of a remote pane is orange, which has 2.4 to 1 on a white background.
+  [`remote.color`](configuration.md#remote-panes) changes it; the text on the badge
+  is black or white, whichever reads better.
+
 ## Reload
 
 `owlterm daemon reload` loses a few things, see
