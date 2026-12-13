@@ -1459,6 +1459,8 @@ async fn handle(
     let mut grab: Option<Grab> = None;
     // Keys whose press owlterm took, so their releases are dropped too.
     let mut consumed: Vec<Key> = Vec::new();
+    // Asked to stop the daemon, which is this connection's last request.
+    let mut stop = false;
     let (tx, rx) = mpsc::channel::<Out>(MAX_ANSWERS);
     let writer = tokio::spawn(writer(srv.clone(), wr, rx, agreed.version));
 
@@ -1643,8 +1645,8 @@ async fn handle(
                     bail!("a daemon is stopped on its own machine, not over QUIC")
                 }
                 ClientMsg::Shutdown => {
-                    let _ = srv.shutdown.send(true);
                     reply(ServerMsg::Pong)?;
+                    stop = true;
                 }
             }
             Ok(())
@@ -1652,9 +1654,17 @@ async fn handle(
         if let Err(e) = result {
             let _ = tx.try_send(Out::Msg(ServerMsg::Error(format!("{e:#}"))));
         }
+        if stop {
+            break;
+        }
     }
     drop(tx);
     let _ = writer.await;
+    // Only now, with the answer written: the daemon exits at once, and
+    // would take the answer along.
+    if stop {
+        let _ = srv.shutdown.send(true);
+    }
     if let Some(pane) = left {
         srv.end_left(pane);
     }
@@ -2332,11 +2342,17 @@ mod tests {
         let stop = ClientMsg::Shutdown;
         proto::write_msg(&mut client, &stop).await.unwrap();
         let answer = next(&mut client).await;
-        // The connection goes on either way.
-        proto::write_msg(&mut client, &ClientMsg::Ping)
-            .await
-            .unwrap();
-        assert!(matches!(next(&mut client).await, ServerMsg::Pong));
+        if matches!(answer, ServerMsg::Pong) {
+            // That was its last word: the daemon stops once it is out.
+            let end = proto::read_msg::<_, ServerMsg>(&mut client).await;
+            assert!(matches!(end, Ok(None)), "{end:?}");
+        } else {
+            // Refused, the connection goes on.
+            proto::write_msg(&mut client, &ClientMsg::Ping)
+                .await
+                .unwrap();
+            assert!(matches!(next(&mut client).await, ServerMsg::Pong));
+        }
         (answer, *stopping.borrow())
     }
 

@@ -159,9 +159,14 @@ async fn command(conn: &mut Conn, cmd: CtlCmd) -> Result<()> {
         }
         CtlCmd::Shutdown => ClientMsg::Shutdown,
     };
+    // A daemon answers a Shutdown itself and is gone after that: a Ping
+    // behind it may find the connection closed.
+    let stops = matches!(msg, ClientMsg::Shutdown);
     send(conn, msg).await?;
     // Requests are handled in order, so the Pong confirms ours went through.
-    send(conn, ClientMsg::Ping).await?;
+    if !stops {
+        send(conn, ClientMsg::Ping).await?;
+    }
     loop {
         if let ServerMsg::Pong = reply(conn).await? {
             return Ok(());
