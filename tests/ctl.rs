@@ -232,3 +232,68 @@ fn quic_answers_again_after_a_reload() {
     assert!(!refused.ok, "{}", refused.stdout);
     drop(daemon);
 }
+
+/// The steps of docs/remote.md, from a place that has nothing of the
+/// daemon's but copies of its certificate and its token. On one machine:
+/// what a network between two does to them, this does not show.
+#[test]
+fn the_remote_guide_works_from_elsewhere() {
+    let server = Scratch::new();
+    let free = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let addr = free.local_addr().unwrap().to_string();
+    drop(free);
+    let _daemon = server.daemon(&["--listen-quic", &addr]);
+    let shell = shell_pid(&server, 1, "there");
+
+    // scp 'server:/run/user/1000/owlterm/quic-*' .
+    let elsewhere = Scratch::new();
+    // Not beside the socket of this place, where it would be found unasked.
+    let cert = elsewhere.file("home/quic-cert.der");
+    std::fs::copy(server.socket().with_file_name("quic-cert.der"), &cert).unwrap();
+    let token = std::fs::read_to_string(server.socket().with_file_name("quic-token")).unwrap();
+    let ctl = |token: Option<&str>, cert: Option<&std::path::Path>, args: &[&str]| {
+        let mut cmd = elsewhere.owlterm();
+        cmd.args(["ctl", "--quic", &addr]);
+        if let Some(cert) = cert {
+            cmd.arg("--cert").arg(cert);
+        }
+        if let Some(token) = token {
+            cmd.env("OWLTERM_TOKEN", token);
+        }
+        cmd.args(args);
+        common::finish(cmd, "ctl from elsewhere")
+    };
+
+    let sessions = ctl(Some(token.trim()), Some(&cert), &["sessions"]);
+    assert!(sessions.ok, "{}", sessions.stderr);
+    assert_eq!(sessions.stdout, server.ok(&["ctl", "sessions"]));
+    let dump = ctl(Some(token.trim()), Some(&cert), &["dump", "--pane", "1"]);
+    assert!(
+        dump.stdout.contains(&format!("there-{shell}-.")),
+        "{}",
+        dump.stdout
+    );
+
+    // The token stays in the environment, as the guide has it exported:
+    // what goes to a local daemon has no use for it and works.
+    let mut local = server.owlterm();
+    local
+        .env("OWLTERM_TOKEN", token.trim())
+        .args(["ctl", "sessions"]);
+    let local = common::finish(local, "ctl sessions");
+    assert!(local.ok, "{}", local.stderr);
+    // Typed without an address it is a mistake.
+    let stray = elsewhere.run(&["ctl", "--token", "x", "sessions"]);
+    assert!(stray.stderr.contains("--quic <ADDR>"), "{}", stray.stderr);
+
+    // Neither opens the door alone, nor does a token that is not it.
+    for (token, cert) in [
+        (None, Some(cert.as_path())),
+        (Some(token.trim()), None),
+        (Some("not-the-token"), Some(cert.as_path())),
+    ] {
+        let refused = ctl(token, cert, &["sessions"]);
+        assert!(!refused.ok, "{token:?} {cert:?}: {}", refused.stdout);
+        assert_eq!(refused.stdout, "", "{token:?} {cert:?}");
+    }
+}

@@ -90,8 +90,10 @@ pub struct ConnArgs {
     /// Daemon certificate to pin (default: next to the socket).
     #[arg(long, requires = "quic")]
     cert: Option<PathBuf>,
-    /// QUIC access token (default: read from next to the socket).
-    #[arg(long, env = "OWLTERM_TOKEN", hide_env_values = true, requires = "quic")]
+    /// QUIC access token (default: read from next to the socket). That
+    /// it needs --quic is checked in `parse_cli`: only for one given
+    /// here, not for one that the environment holds.
+    #[arg(long, env = "OWLTERM_TOKEN", hide_env_values = true)]
     token: Option<String>,
 }
 
@@ -285,6 +287,20 @@ where
                 format!("--{flag} is a window option and cannot be used with `{name}`"),
             ));
         }
+    }
+    // A token in the environment is there for every command, also for
+    // those that go to the local daemon and have no use for it.
+    let mut given = Some(&matches);
+    while let Some(matches) = given {
+        let typed = matches!(matches.try_get_one::<String>("token"), Ok(Some(_)))
+            && matches.value_source("token") == Some(clap::parser::ValueSource::CommandLine);
+        if typed && !matches!(matches.try_get_one::<SocketAddr>("quic"), Ok(Some(_))) {
+            return Err(command.error(
+                clap::error::ErrorKind::MissingRequiredArgument,
+                "--token is for a connection over QUIC: give --quic <ADDR> too",
+            ));
+        }
+        given = matches.subcommand().map(|(_, matches)| matches);
     }
     Cli::from_arg_matches(&matches)
 }
