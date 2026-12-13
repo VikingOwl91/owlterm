@@ -17,9 +17,11 @@ missing things is in [docs/limits.md](docs/limits.md).
 
 - [ ] Drop the `catch_unwind` around the parser once an `alacritty_terminal` release
   fixes the panic after 4096 pushed keyboard modes. 0.26.0 is the newest and
-  still has it; the fix is on their main branch.
+  still has it; the fix is on their main branch since 2026-10-16 ("Fix Kitty
+  keyboard mode stack size limit"), which is 0.26.1-dev.
 - [ ] Take the `vte` release after 0.15.0. Until then a character can get lost after
-  one that two reads split.
+  one that two reads split. The fix is on their main branch since 2026-11-28
+  ("Fix partial utf8 parsing"), under Unreleased in their changelog.
 - [ ] `search_keeps_focus_out_of_view_and_on_overlaps` failed once in about 700 runs
   of all tests under load: after 2 seconds the pane showed 4 of 30 lines. The
   cause is unknown. Showing the 30 lines alone did not fail in 15000 runs, 48 at
