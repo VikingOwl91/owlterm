@@ -80,7 +80,12 @@ When you write one:
   daemon can reload or stop it, and a shell with your home writes into your history.
 - **Wait for what you expect, never for a time.** `Scratch::shows` and
   `Scratch::line` look at a pane until it shows something, `eventually` does the
-  same for anything else.
+  same for anything else. The one exception is a test that a command still
+  waits: start it with `Scratch::starts`, let half a second pass, and ask
+  `Running::runs`.
+- **Put a stand-in in the test's `bin/`** for a program owlterm starts. It is
+  first in the path; `Scratch::xdg_open` puts one there that writes down what it
+  was asked to open.
 - **Look for text the typed line does not hold**, such as `42-ok` for
   `echo $((6*7))-ok`, and anywhere on a line. An answer does not always get a line
   of its own: after a split, one was seen behind a command line that bash had drawn
@@ -132,7 +137,8 @@ When you write one:
 | `src/proto.rs` | protocol: messages, frames, versions |
 | `src/transport.rs` | Unix socket, QUIC, file paths |
 | `src/client.rs` | connecting and starting a daemon, for `ctl` and the window |
-| `src/ctl.rs` | `owlterm ctl` |
+| `src/ctl.rs` | `owlterm ctl`, and its waits |
+| `src/links.rs` | links on a screen: the daemon finds them, the window opens them |
 | `src/daemon/mod.rs` | sessions, windows, requests |
 | `src/daemon/pane.rs` | one pane: its PTY and terminal state |
 | `src/daemon/layout.rs` | the split tree |

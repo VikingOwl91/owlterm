@@ -40,6 +40,12 @@ missing things is in [docs/limits.md](docs/limits.md).
   light theme. What reading the code and the contrast of the built-in colours gave
   is in [docs/limits.md](docs/limits.md#accessibility).
 
+- [ ] `ctl expect` and `ctl wait-for` over QUIC, and `wait-for` against a daemon
+  older than protocol 16. The tests run them on the local socket of a current
+  daemon.
+- [ ] That a window opens no more links than keys were pressed in it. The key
+  that opens one is tested, the limit is not.
+
 ## Project
 
 - [ ] The test of an output with a scale does not run on GitHub: the cage 0.1.5 of

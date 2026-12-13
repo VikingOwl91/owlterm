@@ -10,7 +10,7 @@ What programs in a pane see, and what they can rely on.
 | `COLORTERM` | `truecolor` |
 | `TERM_PROGRAM` | `owlterm` |
 | `TERM_PROGRAM_VERSION` | the version |
-| `OWLTERM_PANE`, `OWLTERM_DAEMON` | which pane and daemon this is, used by `owlterm attach` |
+| `OWLTERM_PANE`, `OWLTERM_DAEMON` | which pane and daemon this is, used by `owlterm attach`; `ctl expect` and `ctl wait-for` know their own pane by the first |
 
 The daemon also answers XTVERSION (`CSI > q`) with `owlterm <version>`.
 

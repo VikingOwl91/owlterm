@@ -115,6 +115,18 @@ far apart the two are:
 - **They don't:** the new build has another socket name. The old daemon keeps its
   socket and panes, and a window of the new build starts a current daemon beside it.
 
+A feature works when both sides speak its protocol:
+
+| Protocol | First with |
+|---|---|
+| 10 | sessions: every window its own panes, `attach` |
+| 11 | `attach` in a window switches that window |
+| 12 | `ctl watch` that leaves the session's size alone |
+| 13 | the [mark of remote panes](configuration.md#remote-panes) |
+| 14 | `daemon reload` |
+| 15 | `o` opens a link in [vi mode](keys.md#vi-mode) |
+| 16 | [`ctl wait-for`](usage.md#scripting-with-owlterm-ctl) |
+
 Opening a window or running `owlterm daemon start` also cleans up:
 
 - An older daemon on the same socket is replaced if it has no panes and no

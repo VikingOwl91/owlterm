@@ -21,6 +21,17 @@ owlterm is a proof of concept. This is what is missing or may surprise you.
 - If new output moves the current search match, it is no longer the current one.
   The other matches stay highlighted.
 
+## Scripting
+
+- `ctl expect` sees a pane's screen at the moments it looks, not its output:
+  text that was there before matches, text that scrolled past is missed. The
+  details are under [scripting](usage.md#scripting-with-owlterm-ctl).
+- `ctl wait-for quiet` can't tell a program that is done from one that says
+  nothing for a while.
+- Neither waits from the pane it waits on, nor goes on after a `daemon reload`.
+- A wait does not give the exit status of what ran in the pane. Have the pane
+  print it and `expect` that.
+
 ## Drawing
 
 - No ligatures.

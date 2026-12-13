@@ -12,6 +12,8 @@ so you can close it, reopen it later and find everything where you left it.
 
 - Close a window and get it back with `owlterm attach`, shells still running.
 - Split windows into panes, with keys or from a script.
+- Script a pane: type into it, then wait for its answer, its end or its silence
+  (`owlterm ctl`).
 - Install a new build and switch to it without losing a shell
   (`owlterm daemon reload`).
 - Open windows on a daemon on another machine, over QUIC.
@@ -61,7 +63,7 @@ Typing `exit` in the last pane ends the session. Closing the window doesn't.
 | Ctrl+Shift+F | search |
 | Ctrl+Shift+Space | vi mode |
 | Shift+PageUp / PageDown | scroll |
-| Ctrl+click | open a link |
+| Ctrl+click, `o` in vi mode | open a link |
 
 The full list, with vi mode, search and the mouse, is in
 [docs/keys.md](docs/keys.md).
