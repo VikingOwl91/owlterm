@@ -30,6 +30,10 @@ missing things is in [docs/limits.md](docs/limits.md).
 - [ ] The steps in `docs/remote.md` between two machines. The tests follow them on
   one, from a place that only has copies of the certificate and the token; a
   network between two machines is what they leave out.
+- [ ] A window over QUIC that the compositor closes after a reload of its daemon:
+  the daemon should hear of it at once. The window closes the connection it has
+  now, but no test shows that it matters: cage closes no window, and a window
+  whose compositor left was heard at once after a reload before as well.
 - [ ] Accessibility with a person: a session by keyboard alone, a magnifier, a
   light theme. What reading the code and the contrast of the built-in colours gave
   is in [docs/limits.md](docs/limits.md#accessibility).

@@ -411,17 +411,18 @@ fn windows_from_elsewhere_show_the_sessions_of_a_daemon() {
     std::fs::copy(server.socket().with_file_name("quic-cert.der"), &cert).unwrap();
     let token = std::fs::read_to_string(server.socket().with_file_name("quic-token")).unwrap();
     let from_there = ["--quic", &addr, "--cert", cert.to_str().unwrap()];
-    let token = ["--token", token.trim()];
+    // Exported, as the guide has it.
+    let token = [("OWLTERM_TOKEN", token.trim())];
     let display = elsewhere.display();
 
     // One that attaches shows the session that runs there.
-    let mut old = display.window(&[&["attach"], &from_there[..], &token, &["1"]].concat());
+    let mut old = display.window_with(&token, &[&["attach"], &from_there[..], &["1"]].concat());
     eventually("a window on the first session", || {
         assert!(old.runs(), "{}", old.log());
         (server.sessions() == [(1, 1, 1)]).then_some(())
     });
     // One without gets a session of its own, with a new shell.
-    let mut new = display.window(&[&from_there[..], &token].concat());
+    let mut new = display.window_with(&token, &from_there);
     eventually("a second session", || {
         assert!(new.runs(), "{}", new.log());
         (server.sessions() == [(1, 1, 1), (2, 1, 1)]).then_some(())

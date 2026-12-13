@@ -499,12 +499,18 @@ pub struct Display<'a> {
 impl Display<'_> {
     /// A window: `owlterm` with `args`, on this display.
     pub fn window(&self, args: &[&str]) -> Window {
+        self.window_with(&[], args)
+    }
+
+    /// The same, with `env` in its environment: names and values.
+    pub fn window_with(&self, env: &[(&str, &str)], args: &[&str]) -> Window {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
         let log = self.scratch.dir.join(format!("window-{n}.out"));
         let out = std::fs::File::create(&log).unwrap();
         let mut cmd = self.scratch.owlterm();
         cmd.env("WAYLAND_DISPLAY", &self.name)
+            .envs(env.iter().copied())
             .args(args)
             .stdout(out.try_clone().unwrap())
             .stderr(out);
