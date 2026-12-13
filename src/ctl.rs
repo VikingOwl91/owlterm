@@ -4,6 +4,8 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use clap::{Subcommand, ValueEnum};
+use regex_automata::meta::Regex;
+use regex_automata::util::syntax;
 
 use crate::client;
 use crate::proto::{
@@ -53,6 +55,19 @@ pub enum CtlCmd {
         #[arg(long)]
         pane: Option<PaneId>,
     },
+    /// Wait until a pane shows text that PATTERN matches, and print the
+    /// line it is in. Ends with status 124 if that takes too long.
+    Expect {
+        /// A regex, as in the search: any case, unless it has a capital.
+        #[arg(value_parser = Pattern::new)]
+        pattern: Pattern,
+        /// The pane to look at; else the focused one, as it is now.
+        #[arg(long)]
+        pane: Option<PaneId>,
+        /// Give up after this many seconds.
+        #[arg(long, default_value_t = 5)]
+        timeout: u64,
+    },
     /// Attach like a UI would and print what arrives.
     Watch {
         /// Stop after this many screen updates.
@@ -80,11 +95,127 @@ pub enum Dir {
     Down,
 }
 
-pub async fn run(target: Target, cmd: CtlCmd) -> Result<()> {
+/// How a command ended that did not fail.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Ended {
+    Done,
+    /// What it waited for did not come in its time.
+    TimedOut,
+}
+
+impl Ended {
+    /// The status of a command that waited in vain, as `timeout` has it.
+    pub const TIMED_OUT: i32 = 124;
+}
+
+/// What `ctl expect` waits for: a regex over the text `ctl dump` prints.
+#[derive(Clone)]
+pub struct Pattern(Regex);
+
+impl Pattern {
+    /// With the case rule of the search, and `^` and `$` at the ends of
+    /// every line.
+    fn new(pattern: &str) -> Result<Self, String> {
+        let any_case = !pattern.chars().any(char::is_uppercase);
+        let syntax = syntax::Config::new()
+            .case_insensitive(any_case)
+            .multi_line(true);
+        let regex = Regex::builder().syntax(syntax).build(pattern);
+        // The error's source says what is wrong with the pattern.
+        regex
+            .map(Self)
+            .map_err(|e| format!("{:#}", anyhow::Error::new(e)))
+    }
+
+    /// The lines of `text` its first match is in, whole.
+    fn lines<'t>(&self, text: &'t str) -> Option<&'t str> {
+        let found = self.0.find(text)?;
+        let start = text[..found.start()].rfind('\n').map_or(0, |at| at + 1);
+        let end = text[found.end()..]
+            .find('\n')
+            .map_or(text.len(), |at| found.end() + at);
+        Some(&text[start..end])
+    }
+}
+
+/// How often `ctl expect` looks at its pane.
+const LOOKS_EVERY: Duration = Duration::from_millis(50);
+
+pub async fn run(target: Target, cmd: CtlCmd) -> Result<Ended> {
     let mut conn = client::connect(&target).await?;
-    let result = command(&mut conn, cmd).await;
+    let result = match cmd {
+        CtlCmd::Expect {
+            pattern,
+            pane,
+            timeout,
+        } => expect(&mut conn, &pattern, pane, Duration::from_secs(timeout)).await,
+        cmd => command(&mut conn, cmd).await.map(|()| Ended::Done),
+    };
     conn.close().await;
     result
+}
+
+/// Looks at a pane until it shows what `pattern` matches. The pane is
+/// the same all the while: the one focused at the start, if none was
+/// named, wherever the focus goes after.
+async fn expect(
+    conn: &mut Conn,
+    pattern: &Pattern,
+    mut pane: Option<PaneId>,
+    timeout: Duration,
+) -> Result<Ended> {
+    // What the pane showed at the last look, for a wait in vain.
+    let mut shown = None;
+    let looking = async {
+        loop {
+            let (id, text) = look(conn, pane).await?;
+            pane = Some(id);
+            if let Some(lines) = pattern.lines(&text) {
+                return anyhow::Ok(lines.to_owned());
+            }
+            shown = Some((id, text));
+            tokio::time::sleep(LOOKS_EVERY).await;
+        }
+    };
+    // Over the looks as well: a daemon that went without a word is
+    // waited for no longer than the text.
+    let found = tokio::time::timeout(timeout, looking).await;
+    let secs = timeout.as_secs();
+    match (found, shown) {
+        (Ok(lines), _) => {
+            outln!("{}", lines?);
+            return Ok(Ended::Done);
+        }
+        (Err(_), Some((id, text))) => {
+            eprintln!("owlterm: pane {id} did not show that in {secs} s. It shows:");
+            eprint!("{text}");
+        }
+        (Err(_), None) => eprintln!("owlterm: the daemon did not answer in {secs} s"),
+    }
+    Ok(Ended::TimedOut)
+}
+
+/// What a pane shows now, and which it is.
+async fn look(conn: &mut Conn, pane: Option<PaneId>) -> Result<(PaneId, String)> {
+    // A daemon that reloads says so and closes this connection. The
+    // pane is there after, but a wait does not look for the daemon
+    // again.
+    let reloaded = "the daemon was reloaded during the wait";
+    if let Err(e) = send(conn, ClientMsg::Dump { pane }).await {
+        // Closed since the last look: why, it may have said before.
+        let said = tokio::time::timeout(LOOKS_EVERY, reply(conn)).await;
+        if let Ok(Ok(ServerMsg::Reloading)) = said {
+            bail!(reloaded);
+        }
+        return Err(e).context("the daemon closed the connection");
+    }
+    loop {
+        match reply(conn).await? {
+            ServerMsg::Text { pane, text } => return Ok((pane, text)),
+            ServerMsg::Reloading => bail!(reloaded),
+            _ => {}
+        }
+    }
 }
 
 async fn command(conn: &mut Conn, cmd: CtlCmd) -> Result<()> {
@@ -129,6 +260,7 @@ async fn command(conn: &mut Conn, cmd: CtlCmd) -> Result<()> {
                 .await
                 .unwrap_or_else(|_| bail!("timed out"));
         }
+        CtlCmd::Expect { .. } => unreachable!("`run` waits for it"),
         CtlCmd::Split { dir: Split::Right } => ClientMsg::Split(SplitDir::Horizontal),
         CtlCmd::Split { dir: Split::Down } => ClientMsg::Split(SplitDir::Vertical),
         CtlCmd::Focus { dir } => ClientMsg::Focus(match dir {
@@ -308,6 +440,26 @@ fn parse_key(name: &str) -> Result<NamedKey> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pattern_finds_the_lines_of_its_match() {
+        let text = "$ echo Done-$((6*7))\nDone-42\n$\n";
+        let lines = |pattern: &str| Pattern::new(pattern).unwrap().lines(text);
+        assert_eq!(lines("done-4"), Some("Done-42"), "any case, the line whole");
+        assert_eq!(lines("Done-"), Some("$ echo Done-$((6*7))"), "the first");
+        assert_eq!(lines("DONE"), None, "a capital asks for its case");
+        // The ends of a line are those of every line.
+        assert_eq!(lines("^done"), Some("Done-42"));
+        assert_eq!(lines(r"^\$$"), Some("$"));
+        assert_eq!(lines("42$"), Some("Done-42"));
+        // A dot is no line end, and a match over two lines gives both.
+        assert_eq!(lines("echo.*42"), None);
+        assert_eq!(lines(r"42\n\$"), Some("Done-42\n$"));
+        assert_eq!(lines("nowhere"), None);
+        // What is wrong with a pattern is said, not only that it is.
+        let wrong = Pattern::new("a(").err().unwrap();
+        assert!(wrong.contains("unclosed group"), "{wrong}");
+    }
 
     #[test]
     fn every_function_key_has_a_name() {

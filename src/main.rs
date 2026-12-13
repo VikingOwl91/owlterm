@@ -260,7 +260,13 @@ fn main() -> Result<()> {
             }
             runtime()?.block_on(daemon_cmd(paths, cli.socket, args))
         }
-        Some(Cmd::Ctl { conn, cmd }) => runtime()?.block_on(ctl::run(conn.target(&paths), cmd)),
+        Some(Cmd::Ctl { conn, cmd }) => {
+            let ended = runtime()?.block_on(ctl::run(conn.target(&paths), cmd))?;
+            if ended == ctl::Ended::TimedOut {
+                std::process::exit(ctl::Ended::TIMED_OUT);
+            }
+            Ok(())
+        }
     }
 }
 
@@ -382,7 +388,7 @@ async fn daemon_cmd(paths: Paths, socket: Option<PathBuf>, args: DaemonArgs) -> 
                     "running on {} (protocol {protocol})",
                     paths.socket.display()
                 );
-                ctl::run(target, ctl::CtlCmd::List).await
+                ctl::run(target, ctl::CtlCmd::List).await.map(drop)
             }
             Err(e) => {
                 outln!("not running ({e:#})");

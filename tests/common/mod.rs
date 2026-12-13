@@ -55,8 +55,48 @@ pub struct Scratch {
 /// A command that has ended.
 pub struct Done {
     pub ok: bool,
+    /// Its exit status, if it ended by itself.
+    pub code: Option<i32>,
     pub stdout: String,
     pub stderr: String,
+}
+
+/// A command that runs, as one that waits for something does.
+pub struct Running {
+    child: std::process::Child,
+    name: String,
+    stdout: std::thread::JoinHandle<String>,
+    stderr: std::thread::JoinHandle<String>,
+}
+
+impl Running {
+    /// Whether it still runs.
+    pub fn runs(&mut self) -> bool {
+        self.child.try_wait().unwrap().is_none()
+    }
+
+    /// Waits for its end and collects what it printed. One that hangs is
+    /// killed, and the test fails.
+    pub fn ends(mut self) -> Done {
+        let deadline = Instant::now() + PATIENCE;
+        let status = loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+                panic!("owlterm {} did not end", self.name);
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        };
+        Done {
+            ok: status.success(),
+            code: status.code(),
+            stdout: self.stdout.join().unwrap(),
+            stderr: self.stderr.join().unwrap(),
+        }
+    }
 }
 
 impl Scratch {
@@ -134,9 +174,14 @@ impl Scratch {
 
     /// Runs owlterm with `args` to its end.
     pub fn run(&self, args: &[&str]) -> Done {
+        self.starts(args).ends()
+    }
+
+    /// Starts owlterm with `args` and does not wait for it.
+    pub fn starts(&self, args: &[&str]) -> Running {
         let mut cmd = self.owlterm();
         cmd.args(args);
-        finish(cmd, &args.join(" "))
+        start(cmd, &args.join(" "))
     }
 
     /// The output of a command that must succeed.
@@ -760,7 +805,12 @@ pub fn eventually<T>(what: &str, mut ready: impl FnMut() -> Option<T>) -> T {
 
 /// Runs `cmd` to its end and collects what it printed. One that hangs is
 /// killed, and the test fails.
-pub fn finish(mut cmd: Command, name: &str) -> Done {
+pub fn finish(cmd: Command, name: &str) -> Done {
+    start(cmd, name).ends()
+}
+
+/// Starts `cmd`, with what it prints collected for its end.
+fn start(mut cmd: Command, name: &str) -> Running {
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = cmd.spawn().unwrap();
     // Read while it runs: a full pipe would stop it.
@@ -773,22 +823,11 @@ pub fn finish(mut cmd: Command, name: &str) -> Done {
     };
     let stdout = read(Box::new(child.stdout.take().unwrap()));
     let stderr = read(Box::new(child.stderr.take().unwrap()));
-    let deadline = Instant::now() + PATIENCE;
-    let status = loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            break status;
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            panic!("owlterm {name} did not end");
-        }
-        std::thread::sleep(Duration::from_millis(2));
-    };
-    Done {
-        ok: status.success(),
-        stdout: stdout.join().unwrap(),
-        stderr: stderr.join().unwrap(),
+    Running {
+        child,
+        name: name.to_owned(),
+        stdout,
+        stderr,
     }
 }
 

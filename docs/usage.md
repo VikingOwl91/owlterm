@@ -97,6 +97,7 @@ owlterm ctl dump --pane 2
 | `send TEXT [--pane ID]` | type text; knows `\n`, `\r`, `\t`, `\e` and `\\` |
 | `key NAME [--ctrl] [--alt] [--shift]` | press a named key |
 | `dump [--pane ID]` | print a pane's visible text |
+| `expect PATTERN [--pane ID] [--timeout SECS]` | wait until a pane shows text the pattern matches, and print its line |
 | `watch [--frames N] [--timeout SECS]` | print layout, screens and foreground programs as a window gets them |
 
 **Which pane?** Commands without `--pane` go to the session a window used last,
@@ -106,6 +107,38 @@ the one marked `*` in `ctl sessions`.
 `left`, `right`, `home`, `end`, `pageup`, `pagedown`, `insert`, `delete` and
 `f1` to `f35`. From `f13` on they only reach programs that use the kitty keyboard
 protocol. Use `ctl send` for letters.
+
+**`ctl expect`** looks at what `ctl dump` would print, twenty times a second,
+until the pattern matches or 5 seconds have passed, unless `--timeout` says
+otherwise. The pattern is a regex as in the [search](keys.md#search): any case
+unless it has a capital letter, and the classes `\S`, `\D` and `\W` count as one.
+`^` and `$` are the ends of a line. A line the pane wraps is two lines to the
+pattern.
+
+```sh
+run=$RANDOM
+owlterm ctl send "make; echo made-$run-\$?\n"
+owlterm ctl expect "made-$run-[0-9]" --timeout 600
+```
+
+| Status | Meaning |
+|---|---|
+| 0 | found; the line is on stdout |
+| 124 | not found in time; what the pane shows is on stderr |
+| 1 | no such pane, the pane closed, or the daemon stopped or was reloaded |
+| 2 | the pattern is no regex |
+
+It sees the screen, not the output:
+
+- Text that is on the screen already matches at once: the command line you just
+  sent, and the answer of an earlier run. The example waits for a digit where the
+  line typed has `$?`, behind a number that every run draws anew.
+- Text that scrolls out of view between two looks is missed.
+- A pane whose view is scrolled up, with the wheel or in vi mode, shows that
+  view. New output doesn't match until the view is back at the bottom.
+
+Without `--pane` it waits on the pane that has the focus when it starts, and
+stays with it.
 
 **`ctl watch`** stops after one screen update, or gives up after 5 seconds,
 unless told otherwise. It doesn't count as a window: the session keeps its size

@@ -297,3 +297,110 @@ fn the_remote_guide_works_from_elsewhere() {
         assert_eq!(refused.stdout, "", "{token:?} {cert:?}");
     }
 }
+
+/// How long a test lets `ctl expect` look in vain before it goes on:
+/// some ten looks.
+const SOME_LOOKS: std::time::Duration = std::time::Duration::from_millis(500);
+
+#[test]
+fn expect_waits_for_what_a_pane_comes_to_show() {
+    let scratch = Scratch::new();
+    let _daemon = scratch.daemon(&[]);
+    scratch.send(1, "echo $((6*7))-ok\\n");
+    scratch.shows(1, "42-ok");
+
+    // Asked before the text is there: it waits, and does not just look.
+    let mut waiting = scratch.starts(&["ctl", "expect", "^ready-4.$", "--timeout", "15"]);
+    std::thread::sleep(SOME_LOOKS);
+    assert!(waiting.runs(), "nothing to find yet");
+    // The line typed is none that starts so, and has no digits there.
+    scratch.send(1, "echo READY-$((6*7))\\n");
+    let found = waiting.ends();
+    assert_eq!(found.code, Some(0), "{}", found.stderr);
+    assert_eq!(found.stdout, "READY-42\n");
+    // What is there already is found at once, in the case it is asked in.
+    assert_eq!(scratch.ok(&["ctl", "expect", "READY-4"]), "READY-42\n");
+    let asked = std::time::Instant::now();
+    let done = scratch.run(&["ctl", "expect", "Ready-4", "--timeout", "1"]);
+    // In vain: a status of its own, and what the pane shows in its place.
+    assert_eq!(done.code, Some(124), "{}", done.stderr);
+    assert_eq!(done.stdout, "");
+    assert!(done.stderr.contains("pane 1 did not show that in 1 s"));
+    assert!(done.stderr.contains("\nREADY-42\n"), "{}", done.stderr);
+    let took = asked.elapsed().as_millis();
+    assert!(
+        (1000..3000).contains(&took),
+        "{took} ms for a timeout of 1 s"
+    );
+}
+
+#[test]
+fn expect_says_at_once_what_it_cannot_wait_for() {
+    let scratch = Scratch::new();
+    // A pattern that is none is told before any daemon is asked: there
+    // is none here yet.
+    let done = scratch.run(&["ctl", "expect", "a("]);
+    assert_eq!(done.code, Some(2), "{}", done.stderr);
+    assert!(done.stderr.contains("unclosed group"), "{}", done.stderr);
+
+    let _daemon = scratch.daemon(&[]);
+    scratch.ok(&["ctl", "split", "right"]);
+    assert_eq!(scratch.panes(), [1, 2]);
+    // A pane that is not there fails, and is no wait that ran out.
+    let asked = std::time::Instant::now();
+    let done = scratch.run(&["ctl", "expect", "x", "--pane", "9", "--timeout", "15"]);
+    assert_eq!(done.code, Some(1), "{}", done.stderr);
+    assert!(done.stderr.contains("no pane 9"), "{}", done.stderr);
+    // And so does one that goes while it is looked at.
+    let mut waiting = scratch.starts(&[
+        "ctl",
+        "expect",
+        "never-this",
+        "--pane",
+        "2",
+        "--timeout",
+        "15",
+    ]);
+    std::thread::sleep(SOME_LOOKS);
+    assert!(waiting.runs());
+    scratch.send(2, "exit\\n");
+    let done = waiting.ends();
+    assert_eq!(done.code, Some(1), "{}", done.stderr);
+    assert!(done.stderr.contains("no pane 2"), "{}", done.stderr);
+    // A reload ends a wait as well: the daemon closes its connections.
+    let mut waiting = scratch.starts(&["ctl", "expect", "never-this", "--timeout", "15"]);
+    std::thread::sleep(SOME_LOOKS);
+    assert!(waiting.runs());
+    scratch.ok(&["daemon", "reload"]);
+    let done = waiting.ends();
+    assert_eq!(done.code, Some(1), "{}", done.stderr);
+    assert!(done.stderr.contains("reloaded"), "{}", done.stderr);
+    assert!(
+        asked.elapsed().as_secs() < 10,
+        "none of them waited its 15 s"
+    );
+}
+
+#[test]
+fn expect_stays_with_the_pane_it_started_on() {
+    let scratch = Scratch::new();
+    let _daemon = scratch.daemon(&[]);
+    scratch.ok(&["ctl", "split", "right"]);
+    assert_eq!(scratch.focused(), 2);
+    // No pane named: the focused one, 2.
+    let mut waiting = scratch.starts(&["ctl", "expect", "^(one|two)-42$", "--timeout", "15"]);
+    // Long enough for its first look on a machine with much else to do:
+    // from that one on the pane is its own.
+    std::thread::sleep(4 * SOME_LOOKS);
+    // The focus goes to 1, and what is asked for shows there first.
+    scratch.ok(&["ctl", "focus", "left"]);
+    assert_eq!(scratch.focused(), 1);
+    scratch.send(1, "echo one-$((6*7))\\n");
+    scratch.shows(1, "one-42");
+    std::thread::sleep(SOME_LOOKS);
+    assert!(waiting.runs(), "pane 1 is not the one asked about");
+    scratch.send(2, "echo two-$((6*7))\\n");
+    let found = waiting.ends();
+    assert_eq!(found.code, Some(0), "{}", found.stderr);
+    assert_eq!(found.stdout, "two-42\n");
+}

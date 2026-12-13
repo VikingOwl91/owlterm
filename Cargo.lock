@@ -791,6 +791,7 @@ dependencies = [
  "quinn",
  "rand 0.9.5",
  "rcgen",
+ "regex-automata",
  "rustls",
  "serde",
  "smithay-client-toolkit",

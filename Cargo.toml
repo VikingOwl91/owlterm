@@ -29,5 +29,7 @@ swash = { version = "0.2", optional = true }
 xkbcommon = { version = "0.8", default-features = false, optional = true }
 toml = { version = "1.2", default-features = false, features = ["std", "parse", "serde"], optional = true }
 memchr = "2"
+# What alacritty_terminal searches with, so no new crate.
+regex-automata = "0.4"
 parking_lot = "0.12"
 subtle = "2"
