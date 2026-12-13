@@ -81,8 +81,6 @@ missing things is in [docs/limits.md](docs/limits.md).
 - [ ] Box-drawing characters that join between cells
 - [ ] Separate horizontal and vertical padding
 - [ ] Dimming panes without the focus
-- [ ] A mark for the focused pane that is not its colour alone: its lines are blue
-  beside grey, at 1.5 to 1
 - [ ] A small tab or session bar
 
 ### Attention

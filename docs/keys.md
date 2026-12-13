@@ -41,8 +41,8 @@ Full-screen programs such as editors and pagers get Shift+PageUp, PageDown, Home
 and End themselves. Typing brings a scrolled view back to the bottom. A marker
 in the corner shows how far up you are.
 
-Thin grey lines divide the panes. The focused pane has blue ones and a solid
-cursor; in the others the cursor is a hollow block.
+Thin grey lines divide the panes. The focused pane has blue ones, twice as thick,
+and a solid cursor; in the others the cursor is a hollow block.
 
 ## Vi mode
 

@@ -184,6 +184,56 @@ fn a_link_under_the_pointer_gets_a_line() {
     shows(false);
 }
 
+/// The colours of the lines between panes: of the focused pane, and of
+/// the others.
+const FOCUSED: u32 = 0x5f87d7;
+const OTHERS: u32 = 0x6c6c6c;
+
+#[test]
+#[ignore = "starts a compositor: OWLTERM_E2E_COMPOSITOR=cage and --ignored"]
+fn the_focused_pane_has_thicker_lines() {
+    let scratch = Scratch::new();
+    scratch.config(&colours(BACKGROUND, ""));
+    let _daemon = scratch.daemon(&[]);
+    let display = scratch.display();
+    let _window = display.typing();
+    // 1 | 2
+    //   | -
+    //   | 3, with the focus
+    scratch.ok(&["ctl", "split", "right"]);
+    scratch.ok(&["ctl", "split", "down"]);
+    eventually("three panes", || {
+        (scratch.panes() == [1, 2, 3]).then_some(())
+    });
+    assert_eq!(scratch.focused(), 3);
+
+    // How many pixels of each colour a line across the window meets, a
+    // quarter down, beside pane 2, and three quarters down, beside 3.
+    let (width, height) = display.shot().size();
+    let across = |picture: &Picture, y: u32| {
+        let count = |colour| (0..width).filter(|&x| picture.at((x, y)) == colour).count();
+        (count(FOCUSED), count(OTHERS))
+    };
+    let shows = |beside_2: (usize, usize), beside_3: (usize, usize)| {
+        display.sees(|picture| {
+            let seen = (across(picture, height / 4), across(picture, 3 * height / 4));
+            (seen == (beside_2, beside_3)).then_some(()).ok_or(format!(
+                "(focused, others) beside 2 and beside 3: {seen:?}, not {:?}",
+                (beside_2, beside_3)
+            ))
+        })
+    };
+    // Not by the colour alone: two pixels for the focused pane, one for
+    // the others.
+    shows((0, 1), (2, 0));
+    // And they go along when the keyboard moves the focus.
+    display.presses(&["ctrl", "shift"], "Up");
+    eventually("the focus on pane 2", || {
+        (scratch.focused() == 2).then_some(())
+    });
+    shows((2, 0), (0, 1));
+}
+
 #[test]
 #[ignore = "starts a compositor: OWLTERM_E2E_COMPOSITOR=cage and --ignored"]
 fn a_window_follows_the_scale_of_its_output() {

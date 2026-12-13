@@ -22,7 +22,8 @@ use crate::proto::{
 pub const PADDING: u32 = 4;
 /// Around and between the panes, unless a background is configured.
 pub const WINDOW_BG: u32 = 0x101010;
-/// The focused pane's dividers: 4.8:1 on the default background.
+/// The focused pane's dividers: 4.8:1 on the default background, but
+/// only 1.5:1 beside the others, so they are twice as thick as well.
 const ACCENT: u32 = 0x5f87d7;
 /// Other dividers: over 3:1 on the default and the window background.
 const DIVIDER: u32 = 0x6c6c6c;
@@ -600,10 +601,12 @@ impl Canvas {
             let mut panes: Vec<_> = layout.panes.iter().collect();
             panes.sort_by_key(|r| layout.focused == Some(r.id));
             for rect in panes {
-                let color = if layout.focused == Some(rect.id) {
-                    ACCENT
+                // Twice as thick as well: a colour alone tells little
+                // to who sees it badly.
+                let (thick, color) = if layout.focused == Some(rect.id) {
+                    (2 * line, ACCENT)
                 } else {
-                    DIVIDER
+                    (line, DIVIDER)
                 };
                 dividers(
                     &mut frame,
@@ -611,7 +614,7 @@ impl Canvas {
                     layout,
                     (pad, top + pad),
                     cell,
-                    line,
+                    thick,
                     color,
                 );
             }
@@ -1594,16 +1597,28 @@ mod tests {
             &ON,
         );
         let px = |x: u32, y: u32| canvas.px[(y * canvas.width + x) as usize] & 0xff_ffff;
-        let (vx, hy) = (10 * cw + (cw - 1) / 2, ch + (ch - 1) / 2);
-        assert_eq!(px(vx, ch / 2), DIVIDER, "between 1 and 2");
-        assert_eq!(px(vx, 2 * ch + ch / 2), ACCENT, "between 1 and 3");
+        // A line of the focused pane is two pixels thick, the others one:
+        // the colour is not all that tells them apart.
+        let (vx, hy) = (10 * cw + (cw - 2) / 2, ch + (ch - 2) / 2);
+        let thin = 10 * cw + (cw - 1) / 2;
+        assert_eq!(px(thin, ch / 2), DIVIDER, "between 1 and 2");
+        for x in [thin - 1, thin + 1] {
+            assert_eq!(px(x, ch / 2), WINDOW_BG, "x {x}: one pixel thick");
+        }
+        for x in [vx, vx + 1] {
+            assert_eq!(px(x, 2 * ch + ch / 2), ACCENT, "between 1 and 3");
+        }
+        for x in [vx - 1, vx + 2] {
+            assert_eq!(px(x, 2 * ch + ch / 2), WINDOW_BG, "x {x}: two pixels thick");
+        }
         // 2's bottom and 3's top are one line, in the accent, reaching
         // the vertical line.
         for x in vx..21 * cw {
             assert_eq!(px(x, hy), ACCENT, "x {x}");
+            assert_eq!(px(x, hy + 1), ACCENT, "x {x}");
         }
-        for y in [hy - 1, hy + 1] {
-            assert_eq!(px(15 * cw, y), WINDOW_BG, "y {y}: one pixel thick");
+        for y in [hy - 1, hy + 2] {
+            assert_eq!(px(15 * cw, y), WINDOW_BG, "y {y}: two pixels thick");
         }
         assert_eq!(px(5 * cw, hy), WINDOW_BG, "no line inside pane 1");
     }

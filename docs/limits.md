@@ -45,9 +45,6 @@ foreground, not by where the shell really runs:
   desktop nothing about the text in them.
 - Everything owlterm does itself has a key, but for one thing: links open only
   with the pointer.
-- The lines of the focused pane differ from the others by their colour alone, blue
-  beside grey, at a contrast of 1.5 to 1. The cursor says it too, solid or hollow,
-  but not while a program hides it.
 - Nothing checks the colours you configure against each other. With the built-in
   ones plain text has a contrast of 12 to 1 and coloured text at least 4.5 to 1,
   but for black, which is the background's colour. The message and the search
