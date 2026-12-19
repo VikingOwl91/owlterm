@@ -60,6 +60,8 @@ jobs:
           rustup default stable
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
+      - name: Package macOS .app bundle
+        run: scripts/package-macos-app.sh target/debug/owlterm target/macos
       - run: cargo clippy --locked --all-targets --no-default-features -- -D warnings
       - run: cargo test --locked --no-default-features
 

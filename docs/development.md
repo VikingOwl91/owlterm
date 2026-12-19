@@ -29,6 +29,10 @@ cargo audit
 They also fail if any dependency, direct or not, comes from
 [waycrate](https://github.com/waycrate): owlterm uses nothing from there.
 
+A `macOS` job runs `cargo clippy --locked --all-targets -- -D warnings`,
+`cargo test --locked`, and `scripts/package-macos-app.sh` on `macos-15`, both
+with default features and with `--no-default-features`.
+
 A job of its own runs the [tests with a window](#end-to-end-tests), with the cage,
 the wtype and the grim of Ubuntu 24.04.
 
@@ -125,9 +129,10 @@ When you write one:
 
 - **The daemon** owns every PTY, parses the output with `alacritty_terminal` and
   keeps the screens and the tiling layout.
-- **The window** is a Wayland client (smithay-client-toolkit) that draws on the CPU
-  into shared memory, with glyphs from `swash`. It shows the screens the daemon
-  sends and forwards keys. It holds no terminal state of its own.
+- **The window** uses a Wayland client (`smithay-client-toolkit`) on Linux or
+  AppKit (`objc2-app-kit`) and CoreText on macOS. It draws on the CPU with
+  glyphs from `swash`, shows the screens the daemon sends and forwards keys.
+  It holds no terminal state of its own.
 - **`ctl`** speaks the same protocol from the command line. That makes it handy for
   testing without a display.
 
@@ -145,10 +150,14 @@ When you write one:
 | `src/daemon/keys.rs`, `mouse.rs` | keys and mouse as bytes for programs |
 | `src/daemon/bindings.rs`, `search.rs` | scrolling, vi mode, search |
 | `src/daemon/reload.rs`, `state.rs` | `daemon reload`: replacing the process, saving the screens |
-| `src/ui/mod.rs` | the window and its event loop |
+| `src/ui/mod.rs` | window entry point and shared channel setup |
+| `src/ui/app.rs`, `shortcuts.rs`, `pointer.rs` | platform-independent UI core, shortcuts and pointer logic |
 | `src/ui/net.rs` | the window's connection |
 | `src/ui/render.rs` | drawing |
-| `src/ui/config.rs`, `watch.rs` | the config file and watching it |
+| `src/ui/config.rs` | the config file |
+| `src/ui/fonts/` | font discovery (`fontconfig.rs` on Linux, `coretext.rs` on macOS) |
+| `src/ui/wayland/` | Linux Wayland backend, clipboard, keyboard, pointer, scale, config watcher |
+| `src/ui/macos/` | macOS AppKit backend and keyboard mapping |
 
 Nearly every file starts with a comment that says more.
 

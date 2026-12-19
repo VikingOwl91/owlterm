@@ -1,6 +1,6 @@
 # owlterm
 
-A tiling terminal for Wayland whose shells outlive their windows.
+A tiling terminal for Wayland and macOS whose shells outlive their windows.
 
 A daemon runs the shells and keeps their screens. The window only draws them,
 so you can close it, reopen it later and find everything where you left it.
@@ -23,11 +23,20 @@ so you can close it, reopen it later and find everything where you left it.
 
 ## Build
 
-You need a Rust toolchain, `libxkbcommon` and fontconfig (`fc-match`).
+On Linux you need a Rust toolchain, `libxkbcommon` and fontconfig (`fc-match`).
 `xdg-open` is used to open links.
+
+On macOS you only need a Rust toolchain; CoreText, AppKit and `open` are part
+of the system.
 
 ```sh
 cargo build --release     # the binary is target/release/owlterm
+```
+
+On macOS you can also wrap the binary in an `.app` bundle:
+
+```sh
+scripts/package-macos-app.sh target/release/owlterm target/macos
 ```
 
 For a server without a display, leave out the window and its libraries:
@@ -63,10 +72,11 @@ Typing `exit` in the last pane ends the session. Closing the window doesn't.
 | Ctrl+Shift+F | search |
 | Ctrl+Shift+Space | vi mode |
 | Shift+PageUp / PageDown | scroll |
-| Ctrl+click, `o` in vi mode | open a link |
+| Ctrl+click, `o` in vi mode | open a link (`Cmd+click` on macOS) |
 
-The full list, with vi mode, search and the mouse, is in
-[docs/keys.md](docs/keys.md).
+On macOS, `Cmd+D` / `Cmd+Shift+D`, `Cmd+W`, `Cmd+C` / `V`, `Cmd+F` and `Cmd+R`
+work alongside `Ctrl+Shift+*`. The full list, with vi mode, search and the
+mouse, is in [docs/keys.md](docs/keys.md).
 
 ## Config
 

@@ -36,8 +36,9 @@ owlterm is a proof of concept. This is what is missing or may surprise you.
 
 - No ligatures.
 - Box-drawing characters come from the font, so lines may not join between cells.
-- Blur only works with `ext-background-effect-v1`, not with KDE's older
+- On Linux, blur only works with `ext-background-effect-v1`, not with KDE's older
   `org_kde_kwin_blur`. On niri it needs a [window rule](configuration.md#niri).
+  On macOS it uses `NSVisualEffectView`.
 - Each change sends a pane's whole screen, not just the difference. Changes in quick
   succession are combined.
 

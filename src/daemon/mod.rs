@@ -372,6 +372,7 @@ impl Server {
     ) -> Result<PaneId> {
         let id = inner.next_id;
         inner.next_id += 1;
+        let is_shell = inner.command.is_none();
         let argv = inner
             .command
             .take()
@@ -384,6 +385,7 @@ impl Server {
             clipboard: &self.clipboard,
             config: &inner.config,
             instance: &self.instance,
+            login_shell: cfg!(target_os = "macos") && is_shell,
         };
         let pane = Pane::spawn(id, opts, self.changed.clone(), self.exited.clone())?;
         inner.panes.insert(id, pane);

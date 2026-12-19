@@ -31,6 +31,7 @@ Sizes are in logical pixels, colours are written `"#rrggbb"`.
 | `scrollback.lines` | `10000` | history per pane, up to 100000 |
 | `cursor.style` | `"block"` | `"block"`, `"beam"` or `"underline"` |
 | `cursor.blink` | `false` | blink; stops 5 seconds after the last key or output |
+| `keyboard.option_as_alt` | `"none"` | macOS only: treat Option as Alt/Meta (`"none"`, `"left"`, `"right"`, `"both"`) |
 | `remote.indicator` | `"badge"` | `"badge"`, `"frame"`, `"both"` or `"none"` |
 | `remote.color` | `"#ff8700"` | badge and frame |
 | `remote.programs` | `ssh`, `slogin`, `mosh-client`, `et`, `telnet`, `rlogin`, `rsh` | programs that put a pane on another machine, by process name |
@@ -53,7 +54,8 @@ Everything applies to running windows, with one exception. `scrollback.lines`
 only ever gives running panes *more* history. A smaller value applies to new
 panes.
 
-If inotify isn't available or stops working, owlterm checks the file once a second instead.
+If inotify isn't available or stops working (and always on macOS), owlterm
+checks the file once a second instead. `Cmd+R` reloads it by hand on macOS.
 
 ## When something is wrong
 
@@ -70,10 +72,10 @@ same place.
 
 ## Fonts
 
-owlterm asks fontconfig for `font.family` and its bold and italic faces. If the
-family isn't installed you get `monospace`, with a note on stderr. Characters the
-font lacks come from fontconfig's fallback fonts, and missing bold or italic
-styles are synthesized.
+owlterm asks fontconfig on Linux, or CoreText on macOS, for `font.family` and
+its bold and italic faces. If the family isn't installed you get the system
+monospace font, with a note on stderr. Characters the font lacks come from the
+platform's fallback fonts, and missing bold or italic styles are synthesized.
 
 To use a font file directly, set `OWLTERM_FONT=/path/to/font.ttf`. Its bold and
 italic are always synthesized.
@@ -86,9 +88,10 @@ sharp on HiDPI displays.
 `window.opacity` affects the background and padding. Text, the cursor and
 coloured cell backgrounds stay opaque.
 
-`window.blur` needs a compositor with `ext-background-effect-v1`, such as niri or
-Hyprland, and an opacity below 1. Elsewhere it does nothing. How strong the blur
-is, and whether it's applied at all, is up to the compositor.
+On Linux, `window.blur` needs a compositor with `ext-background-effect-v1`, such
+as niri or Hyprland, and an opacity below 1. Elsewhere it does nothing. How
+strong the blur is, and whether it's applied at all, is up to the compositor.
+On macOS, `window.blur` enables `NSVisualEffectView` behind the window.
 
 ### niri
 

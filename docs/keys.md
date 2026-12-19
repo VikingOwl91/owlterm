@@ -44,6 +44,26 @@ in the corner shows how far up you are.
 Thin grey lines divide the panes. The focused pane has blue ones, twice as thick,
 and a solid cursor; in the others the cursor is a hollow block.
 
+### macOS
+
+The `Ctrl+Shift+*` shortcuts work on macOS too, alongside these `Cmd` bindings:
+
+| Keys | Action |
+|---|---|
+| Cmd+D, Cmd+Shift+E | split, new pane to the right |
+| Cmd+Shift+D, Cmd+Shift+O | split, new pane below |
+| Cmd+W | close the focused pane |
+| Cmd+Shift+arrows, Cmd+Shift+H J K L | move the focus |
+| Cmd+C / V | copy the selection / paste |
+| Cmd+F | search forward |
+| Cmd+R | read the config file again |
+| Cmd+Esc | dismiss the message at the top of the window |
+| Cmd+Q / H | quit / hide (from the app menu) |
+
+To use Option as Alt/Meta instead of composing characters on macOS, set
+`keyboard.option_as_alt` (`"none"`, `"left"`, `"right"`, or `"both"`) in
+`config.toml`.
+
 ## Vi mode
 
 Ctrl+Shift+Space gives you a cursor that moves through the screen and history.
@@ -102,7 +122,7 @@ remote window only receives the screen.
 | Ctrl+drag | select a block |
 | Drag past the top or bottom edge | scroll, faster the farther out |
 | Wheel | scroll the history |
-| Ctrl+click | open a link |
+| Ctrl+click | open a link (`Cmd+click` on macOS) |
 
 Typing drops the selection.
 
@@ -124,7 +144,8 @@ hand. owlterm knows two kinds:
   lines
 - hyperlinks set by programs (OSC 8), such as the ones GCC prints to its docs
 
-Ctrl+click opens a link with `xdg-open`, and so does `o` in
+Ctrl+click (`Cmd+click` on macOS) opens a link with `xdg-open` (or `open` on
+macOS), and so does `o` in
 [vi mode](#vi-mode) for the link under its cursor. A search is a quick way there:
 `?https` and Enter put the cursor on the last address. `o` needs a daemon with
 protocol 15 or newer; an older one takes the key and does nothing.
@@ -147,6 +168,7 @@ Programs can copy to the clipboard too, with OSC 52, which also works over SSH:
 - The copy goes to windows showing that program's session, and to no others.
 - Reading the clipboard this way is refused.
 - Wayland only lets the focused window set the clipboard. A copy made while
-  owlterm is in the background is lost.
+  owlterm is in the background is lost. On macOS the clipboard uses
+  `NSPasteboard`.
 
 There is no primary selection, so middle-click doesn't paste.

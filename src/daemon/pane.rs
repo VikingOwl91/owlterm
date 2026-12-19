@@ -500,6 +500,16 @@ pub struct SpawnOpts<'a> {
     pub config: &'a proto::TermConfig,
     /// The daemon's instance, for OWLTERM_DAEMON.
     pub instance: &'a str,
+    /// Prefix argv[0] with `-` so the shell starts as a login shell.
+    pub login_shell: bool,
+}
+
+fn login_arg0(program: &str) -> Option<String> {
+    let name = std::path::Path::new(program).file_name()?.to_str()?;
+    if name.is_empty() || name.starts_with('-') {
+        return None;
+    }
+    Some(format!("-{name}"))
 }
 
 impl Pane {
@@ -520,6 +530,11 @@ impl Pane {
 
         let mut cmd = tokio::process::Command::new(&opts.argv[0]);
         cmd.args(&opts.argv[1..]);
+        if opts.login_shell
+            && let Some(arg0) = login_arg0(&opts.argv[0])
+        {
+            cmd.arg0(arg0);
+        }
         if let Some(dir) = opts.cwd {
             cmd.current_dir(dir);
         }
@@ -2187,6 +2202,7 @@ mod tests {
                 clipboard: &broadcast::channel(1).0,
                 config: &Default::default(),
                 instance: "test",
+                login_shell: false,
             },
             Arc::new(watch::channel(0).0),
             exited,
@@ -2213,6 +2229,7 @@ mod tests {
             clipboard: &broadcast::channel(1).0,
             config: &Default::default(),
             instance: "test",
+            login_shell: false,
         };
         Pane::spawn(1, opts, Arc::new(watch::channel(0).0), exited).unwrap()
     }
@@ -2324,6 +2341,7 @@ mod tests {
                     clipboard: &broadcast::channel(1).0,
                     config: &Default::default(),
                     instance: "test",
+                    login_shell: false,
                 };
                 let pane = Pane::spawn(1, opts, Arc::new(watch::channel(0).0), exited).unwrap();
                 shows(&pane, "y").await;
@@ -2751,6 +2769,7 @@ mod tests {
             clipboard: &broadcast::channel(1).0,
             config: &Default::default(),
             instance: "test",
+            login_shell: false,
         };
         Pane::spawn(1, opts, Arc::new(watch::channel(0).0), exited).unwrap()
     }
@@ -2874,6 +2893,7 @@ mod tests {
                 clipboard: &clipboard,
                 config: &Default::default(),
                 instance: "test",
+                login_shell: false,
             };
             let pane = Pane::spawn(1, opts, Arc::new(watch::channel(0).0), exited).unwrap();
             for _ in 0..2000 {
@@ -2899,6 +2919,7 @@ mod tests {
             clipboard: &broadcast::channel(1).0,
             config: &Default::default(),
             instance: "test",
+            login_shell: false,
         };
         let pane = Pane::spawn(1, opts, Arc::new(watch::channel(0).0), exited).unwrap();
         let shell = pane.shell.clone().unwrap();
@@ -3176,5 +3197,47 @@ mod tests {
         let row = &term.grid()[Line(0)];
         let text: String = (0..10).map(|c| row[Column(c)].c).collect();
         assert_eq!(text, "still here");
+    }
+
+    #[test]
+    fn login_arg0_prefixes_basename() {
+        assert_eq!(login_arg0("/bin/zsh").as_deref(), Some("-zsh"));
+        assert_eq!(
+            login_arg0("/opt/homebrew/bin/fish").as_deref(),
+            Some("-fish")
+        );
+        assert_eq!(login_arg0("zsh").as_deref(), Some("-zsh"));
+        assert_eq!(login_arg0("-zsh"), None);
+        assert_eq!(login_arg0(""), None);
+        assert_eq!(login_arg0("/"), None);
+    }
+
+    #[tokio::test]
+    async fn login_shell_prefixes_argv0() {
+        let argv = [
+            "/bin/sh",
+            "-c",
+            "printf '%s\\n' \"$0\"; exec cat >/dev/null",
+        ]
+        .map(String::from);
+        let (exited, _gone) = mpsc::unbounded_channel();
+        let pane = Pane::spawn(
+            1,
+            SpawnOpts {
+                argv: &argv,
+                cwd: None,
+                cols: 20,
+                rows: 4,
+                clipboard: &broadcast::channel(1).0,
+                config: &Default::default(),
+                instance: "test",
+                login_shell: true,
+            },
+            Arc::new(watch::channel(0).0),
+            exited,
+        )
+        .unwrap();
+        shows(&pane, "-sh").await;
+        pane.hangup();
     }
 }

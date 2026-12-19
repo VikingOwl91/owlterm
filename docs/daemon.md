@@ -24,7 +24,7 @@ owlterm daemon           # run in the foreground
 | Option | Effect |
 |---|---|
 | `--cwd DIR` | start panes in `DIR` instead of your home directory |
-| `--shell SHELL` | shell for new panes; `$SHELL` by default, then `/bin/sh` |
+| `--shell SHELL` | shell for new panes; `$SHELL` by default, then passwd, then `/bin/sh` (login shell on macOS) |
 | `--listen-quic ADDR` | address for [remote windows](remote.md), `127.0.0.1:7271` by default |
 | `--no-quic` | Unix socket only |
 | `--socket PATH` | another socket, for a second daemon beside the first |
@@ -94,9 +94,11 @@ local socket. Over QUIC on the same machine, only `ctl` has been tried.
 | `$XDG_STATE_HOME/owlterm/daemon.log` | log of a background daemon, usually in `~/.local/state` |
 
 `N` is the oldest protocol the build speaks, currently 9. Without
-`XDG_RUNTIME_DIR` the directory is `/tmp/owlterm-<UID>`. The daemon creates it with
-mode 0700, and the socket has mode 0600. Anyone could create the one in `/tmp`
-first, so owlterm refuses it if it isn't yours, is a link, or others can write to it.
+`XDG_RUNTIME_DIR`, macOS tries `$TMPDIR/owlterm` when it is short enough for
+the 104-byte Unix socket path limit, and falls back to `/tmp/owlterm-<UID>`
+(which Linux uses directly). The daemon creates it with mode 0700, and the
+socket has mode 0600. Anyone could create the one in `/tmp` first, so owlterm
+refuses it if it isn't yours, is a link, or others can write to it.
 
 `--socket PATH` or `OWLTERM_SOCKET` picks another socket. The certificate and
 token are written next to it, so one option moves the whole instance.

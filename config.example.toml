@@ -4,8 +4,9 @@
 # docs/configuration.md explains the keys.
 
 [font]
-# A family name as `fc-list :spacing=mono family` prints it, like
-# "JetBrains Mono". OWLTERM_FONT=/path/to/font.ttf overrides it.
+# A family name as `fc-list :spacing=mono family` prints it on Linux
+# (or installed in CoreText on macOS), like "JetBrains Mono".
+# OWLTERM_FONT=/path/to/font.ttf overrides it.
 family = "monospace"
 # In logical pixels; --font-size overrides it.
 size = 16
@@ -15,8 +16,9 @@ size = 16
 padding = 4
 # Of the background, 0 to 1; text and coloured backgrounds stay opaque.
 opacity = 1.0
-# Blur what shows through when opacity is below 1. Needs a compositor with
-# ext-background-effect-v1 (niri, Hyprland); does nothing elsewhere.
+# Blur what shows through when opacity is below 1. On Linux this needs a
+# compositor with ext-background-effect-v1 (niri, Hyprland); on macOS it uses
+# NSVisualEffectView.
 blur = false
 
 [colors]
@@ -54,6 +56,11 @@ lines = 10000
 style = "block"  # "block", "beam" or "underline"
 # Blinking stops 5 seconds after the last key or output.
 blink = false
+
+[keyboard]
+# On macOS, treat Option as Alt/Meta instead of composing characters.
+# One of "none", "left", "right" or "both". Ignored on Linux.
+option_as_alt = "none"
 
 [remote]
 # How a pane that runs on another machine is marked: "badge" names the

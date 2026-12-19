@@ -332,15 +332,53 @@ fn runtime() -> Result<tokio::runtime::Runtime> {
         .build()?)
 }
 
+fn default_shell() -> String {
+    std::env::var("SHELL")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .or_else(passwd_shell)
+        .unwrap_or_else(|| "/bin/sh".into())
+}
+
+fn passwd_shell() -> Option<String> {
+    let uid = unsafe { libc::getuid() };
+    let mut size = 1024usize;
+    loop {
+        let mut buf = vec![0u8; size];
+        let mut pwd = std::mem::MaybeUninit::<libc::passwd>::uninit();
+        let mut result = std::ptr::null_mut();
+        let rc = unsafe {
+            libc::getpwuid_r(
+                uid,
+                pwd.as_mut_ptr(),
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+                &mut result,
+            )
+        };
+        if rc == libc::ERANGE && size < 65536 {
+            size *= 2;
+            continue;
+        }
+        if rc != 0 || result.is_null() {
+            return None;
+        }
+        let pwd = unsafe { pwd.assume_init() };
+        if pwd.pw_shell.is_null() {
+            return None;
+        }
+        let s = unsafe { std::ffi::CStr::from_ptr(pwd.pw_shell) }
+            .to_str()
+            .ok()?;
+        return (!s.is_empty()).then(|| s.to_owned());
+    }
+}
+
 async fn daemon_cmd(paths: Paths, socket: Option<PathBuf>, args: DaemonArgs) -> Result<()> {
     let target = Target::Unix(paths.socket.clone());
     match args.action.unwrap_or(DaemonAction::Run) {
         DaemonAction::Run => {
-            let shell = args
-                .run
-                .shell
-                .or_else(|| std::env::var("SHELL").ok())
-                .unwrap_or_else(|| "/bin/sh".into());
+            let shell = args.run.shell.clone().unwrap_or_else(default_shell);
             let quic = (!args.run.no_quic).then_some(args.run.listen_quic);
             #[cfg(debug_assertions)]
             if let Some(form) = args.run.state_form {
@@ -512,6 +550,15 @@ mod tests {
         assert_eq!(
             again.run.working_directory.as_deref(),
             Some(Path::new("/tmp"))
+        );
+    }
+
+    #[test]
+    fn passwd_shell_returns_absolute_path() {
+        assert!(
+            passwd_shell()
+                .as_deref()
+                .is_some_and(|s| s.starts_with('/'))
         );
     }
 }
