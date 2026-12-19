@@ -11,7 +11,7 @@
 //! another machine. They look at cells that hold no letter, and at
 //! colours that the test's config names.
 
-#![cfg(feature = "wayland")]
+#![cfg(all(feature = "ui", target_os = "linux"))]
 
 mod common;
 

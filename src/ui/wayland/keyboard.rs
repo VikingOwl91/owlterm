@@ -92,6 +92,13 @@ impl Keymap {
     }
 }
 
+pub fn shortcut_key(sym: Keysym) -> Option<Key> {
+    if let Some(named) = named_key(sym) {
+        return Some(Key::Named(named));
+    }
+    sym.key_char().map(Key::Char)
+}
+
 fn named_key(sym: Keysym) -> Option<NamedKey> {
     use NamedKey::*;
     Some(match sym {

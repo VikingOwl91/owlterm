@@ -19,7 +19,7 @@ pub const PROTOCOL: u16 = 16;
 /// same panes.
 pub const SESSIONS: u16 = 10;
 /// The first protocol with `Switch`.
-#[cfg_attr(not(feature = "wayland"), allow(dead_code))]
+#[cfg_attr(not(all(feature = "ui", target_os = "linux")), allow(dead_code))]
 pub const SWITCH: u16 = 11;
 /// The first protocol with `Watch`.
 pub const WATCH: u16 = 12;
@@ -707,7 +707,7 @@ pub struct SelectionRange {
 }
 
 impl SelectionRange {
-    #[cfg_attr(not(feature = "wayland"), allow(dead_code))]
+    #[cfg_attr(not(feature = "ui"), allow(dead_code))]
     /// The columns it covers on `line`, first and last.
     pub fn columns(&self, line: i32, cols: u16) -> Option<(u16, u16)> {
         if line < self.start.line || line > self.end.line || cols == 0 {
@@ -770,7 +770,7 @@ pub enum Underline {
 }
 
 impl Underline {
-    #[cfg_attr(not(feature = "wayland"), allow(dead_code))]
+    #[cfg_attr(not(feature = "ui"), allow(dead_code))]
     const ALL: [Underline; 6] = [
         Underline::None,
         Underline::Single,
@@ -811,7 +811,7 @@ pub struct Cell {
 }
 
 impl Cell {
-    #[cfg_attr(not(feature = "wayland"), allow(dead_code))]
+    #[cfg_attr(not(feature = "ui"), allow(dead_code))]
     pub fn underline(&self) -> Underline {
         let i = (self.flags & UNDERLINE_MASK) >> UNDERLINE_SHIFT;
         Underline::ALL

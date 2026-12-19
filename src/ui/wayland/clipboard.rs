@@ -15,8 +15,7 @@ use smithay_client_toolkit::reexports::client::protocol::wl_data_source::WlDataS
 use smithay_client_toolkit::reexports::client::protocol::wl_surface::WlSurface;
 use smithay_client_toolkit::reexports::client::{Connection, QueueHandle};
 
-use super::App;
-use crate::proto::ClientMsg;
+use super::{WaylandApp, WaylandPlatform};
 
 /// Text types in order of preference.
 const TEXT_MIMES: [&str; 3] = ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"];
@@ -24,10 +23,10 @@ const TEXT_MIMES: [&str; 3] = ["text/plain;charset=utf-8", "UTF8_STRING", "text/
 /// Pastes larger than this are dropped: a frame holds at most 16 MiB.
 const MAX_PASTE: usize = 8 << 20;
 
-impl App {
+impl WaylandPlatform {
     /// Offers `text` as the clipboard. Compositors only accept this from
     /// the focused window, with the serial of a recent input event.
-    pub(super) fn copy(&mut self, text: String) {
+    pub(super) fn copy_text(&mut self, text: String) {
         let (Some(manager), Some(device)) = (&self.data_manager, &self.data_device) else {
             return;
         };
@@ -38,7 +37,7 @@ impl App {
 
     /// Reads the clipboard and sends it to the focused pane. The read runs
     /// on the event loop, so pasting our own selection cannot deadlock.
-    pub(super) fn paste(&mut self) {
+    pub(super) fn request_paste(&mut self) {
         let Some(offer) = self
             .data_device
             .as_ref()
@@ -57,7 +56,7 @@ impl App {
             Err(e) => return eprintln!("owlterm: reading the clipboard: {e}"),
         };
         let mut text = Vec::new();
-        let read = move |_, file: &mut NoIoDrop<std::fs::File>, app: &mut App| {
+        let read = move |_, file: &mut NoIoDrop<std::fs::File>, app: &mut WaylandApp| {
             // SAFETY: the file is only read from, never replaced or dropped,
             // which is what NoIoDrop guards against.
             read_chunk(unsafe { file.get_mut() }, &mut text, app)
@@ -68,7 +67,7 @@ impl App {
     }
 }
 
-fn read_chunk(file: &mut impl Read, text: &mut Vec<u8>, app: &mut App) -> PostAction {
+fn read_chunk(file: &mut impl Read, text: &mut Vec<u8>, app: &mut WaylandApp) -> PostAction {
     let mut buf = [0u8; 64 * 1024];
     match file.read(&mut buf) {
         Ok(0) => {
@@ -76,7 +75,7 @@ fn read_chunk(file: &mut impl Read, text: &mut Vec<u8>, app: &mut App) -> PostAc
                 eprintln!("owlterm: clipboard larger than {MAX_PASTE} bytes, not pasted");
             } else {
                 let text = String::from_utf8_lossy(text).into_owned();
-                app.send(ClientMsg::Paste(text));
+                app.core.on_paste(text);
             }
             PostAction::Remove
         }
@@ -94,7 +93,7 @@ fn read_chunk(file: &mut impl Read, text: &mut Vec<u8>, app: &mut App) -> PostAc
 
 // Drag and drop is not supported; owlterm only uses the selection.
 
-impl DataDeviceHandler for App {
+impl DataDeviceHandler for WaylandApp {
     fn enter(
         &mut self,
         _: &Connection,
@@ -111,7 +110,7 @@ impl DataDeviceHandler for App {
     fn drop_performed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataDevice) {}
 }
 
-impl DataOfferHandler for App {
+impl DataOfferHandler for WaylandApp {
     fn source_actions(
         &mut self,
         _: &Connection,
@@ -130,7 +129,7 @@ impl DataOfferHandler for App {
     }
 }
 
-impl DataSourceHandler for App {
+impl DataSourceHandler for WaylandApp {
     fn accept_mime(
         &mut self,
         _: &Connection,
@@ -147,7 +146,7 @@ impl DataSourceHandler for App {
         _: String,
         mut pipe: WritePipe,
     ) {
-        let Some((offered, text)) = &self.offered else {
+        let Some((offered, text)) = &self.platform.offered else {
             return;
         };
         if offered.inner() != source {
@@ -164,11 +163,12 @@ impl DataSourceHandler for App {
     fn cancelled(&mut self, _: &Connection, _: &QueueHandle<Self>, source: &WlDataSource) {
         // Another client took over the clipboard.
         if self
+            .platform
             .offered
             .as_ref()
             .is_some_and(|(s, _)| s.inner() == source)
         {
-            self.offered = None;
+            self.platform.offered = None;
         }
     }
     fn dnd_dropped(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataSource) {}

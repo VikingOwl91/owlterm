@@ -64,14 +64,14 @@ impl Palette {
     }
 
     // Windows draw with these; the daemon only answers queries.
-    #[cfg_attr(not(feature = "wayland"), allow(dead_code))]
+    #[cfg_attr(not(feature = "ui"), allow(dead_code))]
     /// The default foreground and background on `screen`: a program's
     /// OSC 10 and 11 beat the palette.
     pub fn defaults(&self, screen: &Screen) -> (u32, u32) {
         (screen.fg.unwrap_or(self.fg), screen.bg.unwrap_or(self.bg))
     }
 
-    #[cfg_attr(not(feature = "wayland"), allow(dead_code))]
+    #[cfg_attr(not(feature = "ui"), allow(dead_code))]
     /// A colour as drawn, `defaults` from `Palette::defaults`.
     pub fn color(&self, color: Color, defaults: (u32, u32)) -> u32 {
         match color {
@@ -83,7 +83,7 @@ impl Palette {
         }
     }
 
-    #[cfg_attr(not(feature = "wayland"), allow(dead_code))]
+    #[cfg_attr(not(feature = "ui"), allow(dead_code))]
     /// A cell's foreground and background as drawn, `defaults` from
     /// `Palette::defaults`.
     pub fn cell(&self, cell: &Cell, defaults: (u32, u32), selected: bool) -> (u32, u32) {

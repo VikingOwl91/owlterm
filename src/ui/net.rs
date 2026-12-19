@@ -6,12 +6,39 @@
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use smithay_client_toolkit::reexports::calloop::channel::Sender;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::client;
 use crate::proto::{self, ClientMsg, ServerMsg, SessionId, TermConfig};
 use crate::transport::{BoxWrite, Conn, Target};
+
+/// Sends `NetEvent`s from the network thread to the UI thread and wakes its
+/// event loop.
+#[derive(Clone)]
+pub struct UiSender {
+    tx: mpsc::UnboundedSender<NetEvent>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl UiSender {
+    pub fn new(
+        tx: mpsc::UnboundedSender<NetEvent>,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            tx,
+            wake: Arc::new(wake),
+        }
+    }
+
+    pub fn send(&self, event: NetEvent) -> bool {
+        if self.tx.send(event).is_err() {
+            return false;
+        }
+        (self.wake)();
+        true
+    }
+}
 
 pub enum NetEvent {
     Msg(ServerMsg),
@@ -97,7 +124,7 @@ struct Outbox {
 async fn send(
     mut wr: BoxWrite,
     mut outbox: Outbox,
-    notices: Sender<NetEvent>,
+    notices: UiSender,
     mut stop: oneshot::Receiver<()>,
 ) -> Option<Outbox> {
     loop {
@@ -164,7 +191,7 @@ async fn rejoin(target: &Target, session: SessionId, said: &Said) -> anyhow::Res
 pub async fn network(
     mut conn: Conn,
     target: Target,
-    ui: Sender<NetEvent>,
+    ui: UiSender,
     out: mpsc::UnboundedReceiver<ClientMsg>,
     current: Current,
 ) {
@@ -183,7 +210,7 @@ pub async fn network(
                 Ok(Some(ServerMsg::Session(id))) => session = Some(id),
                 Ok(Some(ServerMsg::Reloading)) => reloading = true,
                 Ok(Some(msg)) => {
-                    if ui.send(NetEvent::Msg(msg)).is_err() {
+                    if !ui.send(NetEvent::Msg(msg)) {
                         return;
                     }
                 }
@@ -215,7 +242,7 @@ pub async fn network(
             }
         };
         current.is(&conn);
-        if ui.send(NetEvent::Rejoined).is_err() {
+        if !ui.send(NetEvent::Rejoined) {
             return;
         }
     }
@@ -225,7 +252,6 @@ pub async fn network(
 mod tests {
     use super::*;
     use crate::proto::{Bootstrap, Request};
-    use smithay_client_toolkit::reexports::calloop::channel;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{UnixListener, UnixStream};
 
@@ -262,21 +288,18 @@ mod tests {
         bytes(&msg.expect("in time").unwrap().expect("a message"))
     }
 
-    async fn heard(events: &channel::Channel<NetEvent>) -> NetEvent {
-        for _ in 0..500 {
-            if let Ok(event) = events.try_recv() {
-                return event;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        panic!("the window heard nothing");
+    async fn heard(events: &mut mpsc::UnboundedReceiver<NetEvent>) -> NetEvent {
+        tokio::time::timeout(Duration::from_secs(5), events.recv())
+            .await
+            .expect("the window heard nothing")
+            .expect("channel closed")
     }
 
     /// A window's connection to a daemon of this test.
     struct Window {
         listener: UnixListener,
         daemon: UnixStream,
-        events: channel::Channel<NetEvent>,
+        events: mpsc::UnboundedReceiver<NetEvent>,
         say: mpsc::UnboundedSender<ClientMsg>,
         dir: std::path::PathBuf,
     }
@@ -288,7 +311,8 @@ mod tests {
         let listener = UnixListener::bind(&socket).unwrap();
         let target = Target::Unix(socket);
         let (conn, daemon) = tokio::join!(client::connect(&target), welcome(&listener));
-        let (ui, events) = channel::channel();
+        let (tx, events) = mpsc::unbounded_channel();
+        let ui = UiSender::new(tx, || {});
         let (say, out) = mpsc::unbounded_channel();
         tokio::spawn(network(conn.unwrap(), target, ui, out, Current::default()));
         Window {
@@ -325,7 +349,7 @@ mod tests {
         close(w.daemon);
         // What the window is not shown: its session and the reload.
         assert!(matches!(
-            heard(&w.events).await,
+            heard(&mut w.events).await,
             NetEvent::Msg(ServerMsg::Pong)
         ));
         // Typed while the daemon is away.
@@ -343,13 +367,13 @@ mod tests {
         assert_eq!(said(&mut daemon).await, bytes(&join));
         let typed = ClientMsg::Paste("typed".into());
         assert_eq!(said(&mut daemon).await, bytes(&typed));
-        assert!(matches!(heard(&w.events).await, NetEvent::Rejoined));
+        assert!(matches!(heard(&mut w.events).await, NetEvent::Rejoined));
         // And it goes on as before.
         proto::write_msg(&mut daemon, &ServerMsg::Pong)
             .await
             .unwrap();
         assert!(matches!(
-            heard(&w.events).await,
+            heard(&mut w.events).await,
             NetEvent::Msg(ServerMsg::Pong)
         ));
         std::fs::remove_dir_all(w.dir).unwrap();
@@ -358,7 +382,8 @@ mod tests {
     #[tokio::test]
     async fn what_a_closed_connection_did_not_take_goes_to_the_next() {
         let (say, out) = mpsc::unbounded_channel();
-        let (ui, _events) = channel::channel();
+        let (tx, _events) = mpsc::unbounded_channel();
+        let ui = UiSender::new(tx, || {});
         let outbox = Outbox {
             out,
             said: Said::default(),
@@ -387,7 +412,7 @@ mod tests {
             .await
             .unwrap();
         close(w.daemon);
-        let NetEvent::Closed(reason) = heard(&w.events).await else {
+        let NetEvent::Closed(reason) = heard(&mut w.events).await else {
             panic!("not closed");
         };
         assert_eq!(reason, "daemon closed the connection");
@@ -404,7 +429,7 @@ mod tests {
         drop(w.listener);
         let closed = async {
             loop {
-                if let NetEvent::Closed(reason) = heard(&w.events).await {
+                if let NetEvent::Closed(reason) = heard(&mut w.events).await {
                     return reason;
                 }
             }

@@ -11,7 +11,7 @@ use smithay_client_toolkit::reexports::protocols::ext::background_effect::v1::cl
     ext_background_effect_surface_v1::ExtBackgroundEffectSurfaceV1,
 };
 
-use super::App;
+use super::WaylandApp;
 
 pub struct Blur {
     /// None without the protocol: then nothing is blurred.
@@ -21,7 +21,7 @@ pub struct Blur {
 }
 
 impl Blur {
-    pub fn new(globals: &GlobalList, qh: &QueueHandle<App>, surface: &WlSurface) -> Blur {
+    pub fn new(globals: &GlobalList, qh: &QueueHandle<WaylandApp>, surface: &WlSurface) -> Blur {
         let manager: Option<ExtBackgroundEffectManagerV1> = globals.bind(qh, 1..=1, ()).ok();
         Blur {
             effect: manager.map(|m| m.get_background_effect(surface, qh, ())),
@@ -51,5 +51,5 @@ impl Blur {
 
 // The manager says what the compositor can do; whatever it is, asking does
 // no harm. The effect object has no events.
-delegate_noop!(App: ignore ExtBackgroundEffectManagerV1);
-delegate_noop!(App: ignore ExtBackgroundEffectSurfaceV1);
+delegate_noop!(WaylandApp: ignore ExtBackgroundEffectManagerV1);
+delegate_noop!(WaylandApp: ignore ExtBackgroundEffectSurfaceV1);

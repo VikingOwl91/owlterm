@@ -13,7 +13,7 @@ use smithay_client_toolkit::reexports::protocols::wp::viewporter::client::{
     wp_viewport::WpViewport, wp_viewporter::WpViewporter,
 };
 
-use super::App;
+use super::WaylandApp;
 
 pub struct Scaling {
     /// Maps the buffer onto the window's logical size; None without
@@ -26,7 +26,7 @@ pub struct Scaling {
 }
 
 impl Scaling {
-    pub fn new(globals: &GlobalList, qh: &QueueHandle<App>, surface: &WlSurface) -> Scaling {
+    pub fn new(globals: &GlobalList, qh: &QueueHandle<WaylandApp>, surface: &WlSurface) -> Scaling {
         let viewporter: Option<WpViewporter> = globals.bind(qh, 1..=1, ()).ok();
         let viewport = viewporter.map(|v| v.get_viewport(surface, qh, ()));
         // Fractional scales need the viewport to present the buffer.
@@ -45,13 +45,6 @@ impl Scaling {
         self.fractional.is_some()
     }
 
-    /// Buffer pixels for a logical size, rounded half away from zero as the
-    /// protocol asks.
-    pub fn buffer_size(&self, width: u32, height: u32) -> (u32, u32) {
-        let scale = |v: u32| (f64::from(v) * self.factor).round() as u32;
-        (scale(width), scale(height))
-    }
-
     /// Tells the compositor how the next buffer maps onto the surface.
     pub fn present(&self, surface: &WlSurface, width: u32, height: u32) {
         match &self.viewport {
@@ -61,23 +54,25 @@ impl Scaling {
     }
 }
 
-impl Dispatch<WpFractionalScaleV1, ()> for App {
+impl Dispatch<WpFractionalScaleV1, ()> for WaylandApp {
     fn event(
-        app: &mut App,
+        app: &mut WaylandApp,
         _: &WpFractionalScaleV1,
         event: wp_fractional_scale_v1::Event,
         _: &(),
         _: &Connection,
-        _: &QueueHandle<App>,
+        _: &QueueHandle<WaylandApp>,
     ) {
         if let wp_fractional_scale_v1::Event::PreferredScale { scale } = event {
             // In 120ths.
-            app.set_scale(f64::from(scale) / 120.0);
+            app.platform.scaling.factor = f64::from(scale) / 120.0;
+            app.core
+                .on_scale(f64::from(scale) / 120.0, &mut app.platform);
         }
     }
 }
 
 // No events on these.
-delegate_noop!(App: ignore WpViewporter);
-delegate_noop!(App: ignore WpViewport);
-delegate_noop!(App: ignore WpFractionalScaleManagerV1);
+delegate_noop!(WaylandApp: ignore WpViewporter);
+delegate_noop!(WaylandApp: ignore WpViewport);
+delegate_noop!(WaylandApp: ignore WpFractionalScaleManagerV1);

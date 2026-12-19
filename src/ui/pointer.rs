@@ -6,30 +6,33 @@
 
 use std::time::Duration;
 
-use smithay_client_toolkit::reexports::client::protocol::wl_pointer::WlPointer;
-use smithay_client_toolkit::reexports::client::{Connection, QueueHandle};
-use smithay_client_toolkit::reexports::protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::Shape;
-use smithay_client_toolkit::seat::pointer::{AxisScroll, PointerEvent, PointerEventKind, PointerHandler};
-use smithay_client_toolkit::shell::WaylandSurface;
-
-use smithay_client_toolkit::reexports::calloop::timer::{TimeoutAction, Timer};
-
-use super::{App, keyboard};
+use super::app::{AppCore, Platform, TimerKind};
 use crate::links::{self, Cells, Link};
 use crate::proto::{
-    ClientMsg, GridPoint, MODE_ALT_SCREEN, MODE_MOUSE, MODE_VI, MouseAction, MouseButton,
+    ClientMsg, GridPoint, MODE_ALT_SCREEN, MODE_MOUSE, MODE_VI, Mods, MouseAction, MouseButton,
     MouseInput, PaneId,
 };
 use crate::select::{self, End, Kind};
 
-// linux/input-event-codes.h
-const BTN_LEFT: u32 = 0x110;
-const BTN_RIGHT: u32 = 0x111;
-const BTN_MIDDLE: u32 = 0x112;
-
 /// Presses closer together than this on one cell count as a double or
 /// triple click.
 const MULTI_CLICK_MS: u32 = 400;
+
+/// Cursor shape requested from the windowing backend.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PointerShape {
+    Text,
+    Pointer,
+}
+
+/// Vertical scroll delta reported by the windowing backend.
+#[derive(Clone, Copy, Debug)]
+pub enum ScrollDelta {
+    /// Whole or fractional wheel steps (negative scrolls up).
+    Lines(f64),
+    /// Smooth pixel distance (negative scrolls up).
+    Pixels(f64),
+}
 
 /// A cell under the pointer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,8 +59,6 @@ pub struct Pointer {
     autoscroll: bool,
     /// The link under the pointer and its pane.
     hover: Option<(PaneId, Link)>,
-    /// From the last enter, to set the pointer's shape with.
-    enter_serial: Option<u32>,
     /// The pointer is over the window.
     inside: bool,
 }
@@ -84,14 +85,14 @@ struct Drag {
     end: End,
 }
 
-impl App {
+impl AppCore {
     /// The cell at the pointer. While a button is held the cell is in the
     /// pane it was pressed in, clamped to that pane's edges.
     fn cell_at(&self, (x, y): (f64, f64)) -> Option<Cell> {
         let layout = self.layout.as_ref()?;
         let (cw, ch) = (f64::from(self.glyphs.cell_w), f64::from(self.glyphs.cell_h));
         // Surface coordinates are logical pixels, cells buffer pixels.
-        let scale = self.scaling.factor;
+        let scale = self.scale;
         let pad = f64::from(self.pad());
         let gx = (x * scale - pad) / cw;
         let gy = (y * scale - pad - f64::from(self.top())) / ch;
@@ -129,33 +130,33 @@ impl App {
     /// Whether a press on `pane` selects: not when the program gets it
     /// (unless Shift is held) or in vi mode, where the daemon moves the vi
     /// cursor along.
-    fn selects(&self, pane: PaneId) -> bool {
-        self.screens.get(&pane).is_some_and(|s| {
-            (s.modes & MODE_MOUSE == 0 || self.mods.shift) && s.modes & MODE_VI == 0
-        })
+    fn selects(&self, pane: PaneId, mods: Mods) -> bool {
+        self.screens
+            .get(&pane)
+            .is_some_and(|s| (s.modes & MODE_MOUSE == 0 || mods.shift) && s.modes & MODE_VI == 0)
     }
 
     /// Shows the drag's selection; the pane's screen carries it until the
     /// daemon's next one.
-    fn show_drag(&mut self) {
+    fn show_drag(&mut self, platform: &mut impl Platform) {
         let Some(drag) = self.pointer.drag else {
             return;
         };
         if let Some(screen) = self.screens.get_mut(&drag.pane) {
             screen.selection = select::range(screen, drag.kind, drag.anchor, drag.end);
-            self.request_redraw();
+            self.request_redraw(platform);
         }
     }
 
     /// Moves the drag's end to the pointer, as after the text scrolled.
-    pub fn follow_drag(&mut self) {
+    pub fn follow_drag(&mut self, platform: &mut impl Platform) {
         if let Some(cell) = self.cell_at(self.pointer.pos)
             && let Some(end) = self.text_end(cell)
             && let Some(drag) = &mut self.pointer.drag
         {
             drag.end = end;
         }
-        self.show_drag();
+        self.show_drag(platform);
     }
 
     /// Tells the daemon where the drag's end is, before a copy.
@@ -182,7 +183,7 @@ impl App {
         let Some(rect) = layout.panes.iter().find(|r| r.id == drag.pane) else {
             return 0;
         };
-        let scale = self.scaling.factor;
+        let scale = self.scale;
         let top =
             f64::from(self.pad() + self.top()) + f64::from(rect.y) * f64::from(self.glyphs.cell_h);
         let bottom = top + f64::from(rect.rows) * f64::from(self.glyphs.cell_h);
@@ -198,7 +199,7 @@ impl App {
     }
 
     /// Starts scrolling if a drag went past the pane's top or bottom.
-    fn autoscroll(&mut self) {
+    fn autoscroll(&mut self, platform: &mut impl Platform) {
         let Some(drag) = self.pointer.drag else {
             return;
         };
@@ -210,33 +211,29 @@ impl App {
             return;
         }
         self.pointer.autoscroll = true;
-        let timer = Timer::immediate();
-        let inserted = self
-            .loop_handle
-            .insert_source(timer, |_, _, app| app.autoscroll_tick());
-        if inserted.is_err() {
+        if !platform.schedule_timer(TimerKind::Autoscroll, Duration::ZERO) {
             self.pointer.autoscroll = false;
         }
     }
 
     /// One wheel step towards the pointer; faster the farther out it is.
-    fn autoscroll_tick(&mut self) -> TimeoutAction {
+    pub fn autoscroll_tick(&mut self, mods: Mods) -> Option<Duration> {
         let rows = self.rows_outside();
         let cell = self.cell_at(self.pointer.pos);
         let (Some(cell), true) = (cell, rows != 0 && self.pointer.drag.is_some()) else {
             self.pointer.autoscroll = false;
-            return TimeoutAction::Drop;
+            return None;
         };
         let button = if rows < 0 {
             MouseButton::WheelUp
         } else {
             MouseButton::WheelDown
         };
-        self.send_mouse(cell, Some(button), MouseAction::Press, 1);
+        self.send_mouse(cell, Some(button), MouseAction::Press, 1, mods);
         let ms = 100u64
             .saturating_sub(20 * u64::from(rows.unsigned_abs()))
             .max(15);
-        TimeoutAction::ToDuration(Duration::from_millis(ms))
+        Some(Duration::from_millis(ms))
     }
 
     fn send_mouse(
@@ -245,6 +242,7 @@ impl App {
         button: Option<MouseButton>,
         action: MouseAction,
         clicks: u8,
+        mods: Mods,
     ) {
         self.send(ClientMsg::Mouse(MouseInput {
             local: action == MouseAction::Press
@@ -257,7 +255,7 @@ impl App {
             button,
             action,
             clicks,
-            mods: keyboard::mods(self.mods),
+            mods,
         }));
     }
 
@@ -265,7 +263,7 @@ impl App {
     /// for a pointer. None while a button is held. The cell comes from the
     /// pointer's position each time, so text or a grid that moved under a
     /// still pointer counts.
-    pub fn update_hover(&mut self) {
+    pub fn update_hover(&mut self, platform: &mut impl Platform) {
         let hover = (self.pointer.inside && self.pointer.held.is_none())
             .then(|| self.cell_at(self.pointer.pos))
             .flatten()
@@ -276,51 +274,74 @@ impl App {
         if hover == self.pointer.hover {
             return;
         }
-        if let (Some(device), Some(serial)) = (&self.cursor_shape_device, self.pointer.enter_serial)
-        {
-            device.set_shape(
-                serial,
-                if hover.is_some() {
-                    Shape::Pointer
-                } else {
-                    Shape::Text
-                },
-            );
-        }
+        let shape = if hover.is_some() {
+            PointerShape::Pointer
+        } else {
+            PointerShape::Text
+        };
+        platform.set_pointer_shape(shape);
         self.pointer.hover = hover;
-        self.request_redraw();
+        self.request_redraw(platform);
     }
 
-    fn pointer_moved(&mut self) {
+    pub fn on_pointer_enter(&mut self, pos: (f64, f64), mods: Mods, platform: &mut impl Platform) {
+        self.pointer.pos = pos;
+        self.pointer.inside = true;
+        self.pointer.hover = None;
+        platform.set_pointer_shape(PointerShape::Text);
+        self.on_pointer_move(pos, mods, platform);
+    }
+
+    pub fn on_pointer_leave(&mut self, mods: Mods, platform: &mut impl Platform) {
+        self.pointer_cancel(mods);
+        self.pointer.last = None;
+        self.pointer.inside = false;
+        self.update_hover(platform);
+    }
+
+    pub fn on_pointer_move(&mut self, pos: (f64, f64), mods: Mods, platform: &mut impl Platform) {
+        self.pointer.pos = pos;
         let Some(cell) = self.cell_at(self.pointer.pos) else {
             // Over the padding or a gap: no link.
-            return self.update_hover();
+            return self.update_hover(platform);
         };
-        self.autoscroll();
+        self.autoscroll(platform);
         if self.pointer.last == Some(cell) {
             return;
         }
         self.pointer.last = Some(cell);
-        self.update_hover();
+        self.update_hover(platform);
         if self.pointer.drag.is_some() {
-            return self.follow_drag();
+            return self.follow_drag(platform);
         }
         let held = self.pointer.held.map(|(b, _)| b);
-        self.send_mouse(cell, held, MouseAction::Motion, 0);
+        self.send_mouse(cell, held, MouseAction::Motion, 0, mods);
     }
 
-    fn pointer_pressed(&mut self, time: u32, button: MouseButton) {
-        let Some(cell) = self.cell_at(self.pointer.pos) else {
+    pub fn on_pointer_press(
+        &mut self,
+        pos: (f64, f64),
+        time: u32,
+        button: MouseButton,
+        mods: Mods,
+        platform: &mut impl Platform,
+    ) {
+        self.pointer.pos = pos;
+        if self.on_banner(pos) {
+            self.dismiss_banner(platform);
+            return;
+        }
+        let Some(cell) = self.cell_at(pos) else {
             return;
         };
         // Ctrl+click opens the link, and the program does not see it.
-        self.update_hover();
+        self.update_hover(platform);
         if button == MouseButton::Left
-            && self.mods.ctrl
+            && mods.ctrl
             && let Some((_, link)) = &self.pointer.hover
         {
             if let Err(e) = links::open(&link.target) {
-                self.notify(e);
+                self.notify(e, platform);
             }
             return;
         }
@@ -338,16 +359,16 @@ impl App {
         self.pointer.last_click = Some((time, cell, clicks));
         self.pointer.held = Some((button, cell.pane));
         self.pointer.last = Some(cell);
-        self.update_hover();
+        self.update_hover(platform);
         if button == MouseButton::Left
-            && self.selects(cell.pane)
+            && self.selects(cell.pane, mods)
             && let Some(anchor) = self.text_end(cell)
         {
             // As the daemon does for a press it selects with.
             let kind = match clicks {
                 2 => Kind::Word,
                 3 => Kind::Line,
-                _ if self.mods.ctrl => Kind::Block,
+                _ if mods.ctrl => Kind::Block,
                 _ => Kind::Simple,
             };
             self.pointer.drag = Some(Drag {
@@ -357,46 +378,63 @@ impl App {
                 end: anchor,
             });
         }
-        self.send_mouse(cell, Some(button), MouseAction::Press, clicks);
-        self.show_drag();
+        self.send_mouse(cell, Some(button), MouseAction::Press, clicks, mods);
+        self.show_drag(platform);
     }
 
-    fn pointer_released(&mut self, button: MouseButton) {
+    pub fn on_pointer_release(
+        &mut self,
+        pos: (f64, f64),
+        button: MouseButton,
+        mods: Mods,
+        platform: &mut impl Platform,
+    ) {
+        self.pointer.pos = pos;
         if self.pointer.held.is_some_and(|(b, _)| b == button) {
             self.end_drag();
             if let Some(cell) = self.cell_at(self.pointer.pos).or(self.pointer.last) {
-                self.send_mouse(cell, Some(button), MouseAction::Release, 0);
+                self.send_mouse(cell, Some(button), MouseAction::Release, 0, mods);
             }
             self.pointer.held = None;
-            self.update_hover();
+            self.update_hover(platform);
         }
     }
 
     /// Releases a held button at the last cell sent: once the pointer has
     /// left or is gone, the compositor sends no release.
-    pub fn pointer_cancel(&mut self) {
+    pub fn pointer_cancel(&mut self, mods: Mods) {
         self.end_drag();
         if let Some((button, _)) = self.pointer.held.take()
             && let Some(cell) = self.pointer.last
         {
-            self.send_mouse(cell, Some(button), MouseAction::Release, 0);
+            self.send_mouse(cell, Some(button), MouseAction::Release, 0, mods);
         }
     }
 
-    fn pointer_scrolled(&mut self, vertical: AxisScroll) {
-        // Wheels give steps (in 120ths on newer compositors), touchpads
-        // pixels: those count a line per cell height.
-        let steps = if vertical.discrete != 0 && vertical.value120 == 0 {
-            f64::from(vertical.discrete)
-        } else {
-            self.pointer.scroll += if vertical.value120 != 0 {
-                f64::from(vertical.value120) / 120.0
-            } else {
-                vertical.absolute * self.scaling.factor / f64::from(self.glyphs.cell_h)
-            };
-            let whole = self.pointer.scroll.trunc();
-            self.pointer.scroll -= whole;
-            whole
+    pub fn reset_pointer(&mut self, mods: Mods) {
+        self.pointer_cancel(mods);
+        self.pointer = Pointer::default();
+    }
+
+    pub fn on_pointer_scroll(&mut self, pos: (f64, f64), delta: ScrollDelta, mods: Mods) {
+        self.pointer.pos = pos;
+        let steps = match delta {
+            ScrollDelta::Lines(lines) => {
+                if lines.fract() == 0.0 {
+                    lines
+                } else {
+                    self.pointer.scroll += lines;
+                    let whole = self.pointer.scroll.trunc();
+                    self.pointer.scroll -= whole;
+                    whole
+                }
+            }
+            ScrollDelta::Pixels(pixels) => {
+                self.pointer.scroll += pixels * self.scale / f64::from(self.glyphs.cell_h);
+                let whole = self.pointer.scroll.trunc();
+                self.pointer.scroll -= whole;
+                whole
+            }
         };
         let Some(cell) = self.cell_at(self.pointer.pos) else {
             return;
@@ -407,73 +445,7 @@ impl App {
             MouseButton::WheelDown
         };
         for _ in 0..steps.abs() as u32 {
-            self.send_mouse(cell, Some(button), MouseAction::Press, 1);
+            self.send_mouse(cell, Some(button), MouseAction::Press, 1, mods);
         }
-    }
-}
-
-impl PointerHandler for App {
-    fn pointer_frame(
-        &mut self,
-        _: &Connection,
-        qh: &QueueHandle<Self>,
-        pointer: &WlPointer,
-        events: &[PointerEvent],
-    ) {
-        for event in events {
-            if &event.surface != self.window.wl_surface() {
-                continue;
-            }
-            self.pointer.pos = event.position;
-            match event.kind {
-                PointerEventKind::Enter { serial } => {
-                    self.pointer.enter_serial = Some(serial);
-                    self.pointer.inside = true;
-                    // The shape is set again below if there is a link.
-                    self.pointer.hover = None;
-                    if let Some(manager) = &self.cursor_shapes {
-                        let device = self
-                            .cursor_shape_device
-                            .get_or_insert_with(|| manager.get_shape_device(pointer, qh));
-                        device.set_shape(serial, Shape::Text);
-                    }
-                    self.pointer_moved();
-                }
-                PointerEventKind::Leave { .. } => {
-                    self.pointer_cancel();
-                    self.pointer.last = None;
-                    self.pointer.inside = false;
-                    self.update_hover();
-                }
-                PointerEventKind::Motion { .. } => self.pointer_moved(),
-                PointerEventKind::Press {
-                    time,
-                    button,
-                    serial,
-                } => {
-                    self.serial = serial;
-                    if self.on_banner(event.position) {
-                        self.dismiss_banner();
-                    } else if let Some(button) = mouse_button(button) {
-                        self.pointer_pressed(time, button);
-                    }
-                }
-                PointerEventKind::Release { button, .. } => {
-                    if let Some(button) = mouse_button(button) {
-                        self.pointer_released(button);
-                    }
-                }
-                PointerEventKind::Axis { vertical, .. } => self.pointer_scrolled(vertical),
-            }
-        }
-    }
-}
-
-fn mouse_button(code: u32) -> Option<MouseButton> {
-    match code {
-        BTN_LEFT => Some(MouseButton::Left),
-        BTN_MIDDLE => Some(MouseButton::Middle),
-        BTN_RIGHT => Some(MouseButton::Right),
-        _ => None,
     }
 }

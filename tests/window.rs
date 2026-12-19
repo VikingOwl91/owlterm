@@ -10,7 +10,7 @@
 //!
 //! They need `cage` and `wtype`.
 
-#![cfg(feature = "wayland")]
+#![cfg(all(feature = "ui", target_os = "linux"))]
 
 mod common;
 

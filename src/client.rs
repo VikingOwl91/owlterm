@@ -58,7 +58,7 @@ pub async fn sessions(conn: &mut Conn) -> Result<Vec<SessionInfo>> {
 /// it to `wanted` (or the session detached last). Returns the session now
 /// shown, or None when not typed in a pane of the daemon on `conn` (or
 /// that daemon cannot switch), so the attach needs a window of its own.
-#[cfg_attr(not(feature = "wayland"), allow(dead_code))]
+#[cfg_attr(not(all(feature = "ui", target_os = "linux")), allow(dead_code))]
 pub async fn switch_here(
     conn: &mut Conn,
     wanted: Option<proto::SessionId>,

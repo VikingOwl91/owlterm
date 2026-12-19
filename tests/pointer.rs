@@ -6,7 +6,7 @@
 //! OWLTERM_E2E_COMPOSITOR=cage cargo test --test pointer -- --ignored
 //! ```
 
-#![cfg(feature = "wayland")]
+#![cfg(all(feature = "ui", target_os = "linux"))]
 
 mod common;
 

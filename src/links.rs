@@ -3,7 +3,7 @@
 //! across wrapped rows. The daemon finds them, a window opens them.
 
 use std::ops::Range;
-#[cfg(feature = "wayland")]
+#[cfg(feature = "ui")]
 use std::process::{Command, Stdio};
 
 use crate::proto::{FLAG_WIDE, Screen, SpanKind};
@@ -25,12 +25,12 @@ pub type Cells = Vec<(u16, Range<u16>)>;
 pub struct Link {
     pub target: String,
     /// Where a window underlines it.
-    #[cfg_attr(not(feature = "wayland"), allow(dead_code))]
+    #[cfg_attr(not(feature = "ui"), allow(dead_code))]
     pub cells: Cells,
 }
 
 /// Whether a link to `target` may be opened.
-#[cfg(any(feature = "wayland", test))]
+#[cfg(any(feature = "ui", test))]
 pub fn opens(target: &str) -> bool {
     let lower = target.to_ascii_lowercase();
     SCHEMES.iter().any(|s| lower.starts_with(s)) && !target.chars().any(char::is_control)
@@ -38,7 +38,7 @@ pub fn opens(target: &str) -> bool {
 
 /// Hands `target` to the desktop's handler for its scheme, if it may
 /// open; else says why not.
-#[cfg(feature = "wayland")]
+#[cfg(feature = "ui")]
 pub fn open(target: &str) -> Result<(), String> {
     if !opens(target) {
         return Err(format!(

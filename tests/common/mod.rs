@@ -9,9 +9,9 @@
 // Each test file uses its own part of this.
 #![allow(dead_code)]
 
-#[cfg(feature = "wayland")]
+#[cfg(all(feature = "ui", target_os = "linux"))]
 mod output;
-#[cfg(feature = "wayland")]
+#[cfg(all(feature = "ui", target_os = "linux"))]
 pub mod pointer;
 
 use std::io::Read;
@@ -623,7 +623,7 @@ impl Display<'_> {
 
     /// A pointer on this display. Make it before the windows: one that
     /// opens later learns of it at its start.
-    #[cfg(feature = "wayland")]
+    #[cfg(all(feature = "ui", target_os = "linux"))]
     pub fn pointer(&self) -> pointer::Pointer {
         pointer::Pointer::on(&self.scratch.dir.join("run").join(&self.name))
     }
@@ -639,7 +639,7 @@ impl Display<'_> {
     }
 
     /// Gives the output a scale, as a screen with small pixels has one.
-    #[cfg(feature = "wayland")]
+    #[cfg(all(feature = "ui", target_os = "linux"))]
     pub fn scales(&self, scale: f64) {
         output::scales(&self.scratch.dir.join("run").join(&self.name), scale);
     }

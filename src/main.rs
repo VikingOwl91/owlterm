@@ -26,10 +26,10 @@ mod palette;
 mod proto;
 mod ready;
 // The window's drag preview, checked against the daemon in tests.
-#[cfg(any(feature = "wayland", test))]
+#[cfg(any(feature = "ui", test))]
 mod select;
 mod transport;
-#[cfg(feature = "wayland")]
+#[cfg(feature = "ui")]
 mod ui;
 
 use std::ffi::OsString;
@@ -52,7 +52,7 @@ struct Cli {
     #[arg(long, global = true, env = "OWLTERM_SOCKET")]
     socket: Option<PathBuf>,
     /// Without a subcommand, owlterm opens a window: `owlterm ui`.
-    #[cfg(feature = "wayland")]
+    #[cfg(feature = "ui")]
     #[command(flatten)]
     ui: UiArgs,
     #[command(subcommand)]
@@ -62,11 +62,11 @@ struct Cli {
 #[derive(Subcommand)]
 enum Cmd {
     /// Open a Wayland window attached to the daemon (the default).
-    #[cfg(feature = "wayland")]
+    #[cfg(feature = "ui")]
     Ui(UiArgs),
     /// Open a window on a session left running when its window closed:
     /// SESSION, or the one detached last. `owlterm ctl sessions` lists them.
-    #[cfg(feature = "wayland")]
+    #[cfg(feature = "ui")]
     Attach {
         session: Option<proto::SessionId>,
         #[command(flatten)]
@@ -112,7 +112,7 @@ impl ConnArgs {
     }
 }
 
-#[cfg(feature = "wayland")]
+#[cfg(feature = "ui")]
 #[derive(Args)]
 pub struct UiArgs {
     #[command(flatten)]
@@ -238,16 +238,16 @@ fn main() -> Result<()> {
     let cli = parse_cli(std::env::args_os()).unwrap_or_else(|e| e.exit());
     let paths = Paths::new(cli.socket.clone());
     match cli.cmd {
-        #[cfg(feature = "wayland")]
+        #[cfg(feature = "ui")]
         None => ui::run(paths, cli.ui),
-        #[cfg(not(feature = "wayland"))]
+        #[cfg(not(feature = "ui"))]
         None => {
             Cli::parse_from(["owlterm", "--help"]);
             Ok(())
         }
-        #[cfg(feature = "wayland")]
+        #[cfg(feature = "ui")]
         Some(Cmd::Ui(args)) => ui::run(paths, args),
-        #[cfg(feature = "wayland")]
+        #[cfg(feature = "ui")]
         Some(Cmd::Attach { session, mut ui }) => {
             ui.attach = Some(session);
             ui::run(paths, ui)
@@ -281,7 +281,7 @@ where
     use clap::{CommandFactory, FromArgMatches};
     let mut command = Cli::command();
     let matches = command.try_get_matches_from_mut(args)?;
-    #[cfg(feature = "wayland")]
+    #[cfg(feature = "ui")]
     if let Some((name, _)) = matches.subcommand() {
         let window_args = UiArgs::augment_args(clap::Command::new("ui"));
         if let Some(arg) = window_args.get_arguments().find(|arg| {
@@ -448,7 +448,7 @@ mod tests {
         assert!(hidden.iter().all(|&h| h), "{hidden:?}");
     }
 
-    #[cfg(feature = "wayland")]
+    #[cfg(feature = "ui")]
     #[test]
     fn exec_takes_everything_after_it() {
         let cli = parse(&["--title", "t", "-e", "nvim", "-c", "foo", "--title", "x"]).unwrap();
@@ -457,7 +457,7 @@ mod tests {
         assert_eq!(cli.ui.exec, ["nvim", "-c", "foo", "--title", "x"]);
     }
 
-    #[cfg(feature = "wayland")]
+    #[cfg(feature = "ui")]
     #[test]
     fn double_dash_and_cwd() {
         let cli = parse(&["--cwd", "/tmp", "--app-id", "float", "--", "btop", "--help"]).unwrap();
@@ -467,7 +467,7 @@ mod tests {
         assert_eq!(parse(&[]).unwrap().ui.app_id, ui::APP_ID);
     }
 
-    #[cfg(feature = "wayland")]
+    #[cfg(feature = "ui")]
     #[test]
     fn window_options_rejected_before_subcommands() {
         assert!(parse(&["--title", "t", "daemon"]).is_err());
