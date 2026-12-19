@@ -46,6 +46,21 @@ jobs:
       - run: cargo clippy --locked --all-targets ${{ matrix.flags }} -- -D warnings
       - run: cargo test --locked ${{ matrix.flags }}
 
+  macos-headless:
+    name: macOS headless
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy
+          rustup default stable
+      - run: cargo clippy --locked --all-targets --no-default-features -- -D warnings
+      - run: cargo test --locked --no-default-features
+
   # The tests that need a window: each starts a cage without a screen,
   # wtype is their keyboard and grim takes their pictures.
   windows:

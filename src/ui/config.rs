@@ -137,6 +137,10 @@ const REMOTE_PROGRAMS: [&str; 7] = [
 /// `remote.color` unless configured: 7:1 on the default background.
 const REMOTE_COLOR: u32 = 0xff8700;
 /// The kernel keeps this much of a process name, in bytes.
+#[cfg(target_os = "macos")]
+const PROCESS_NAME: usize = 31;
+/// The kernel keeps this much of a process name, in bytes.
+#[cfg(not(target_os = "macos"))]
 const PROCESS_NAME: usize = 15;
 
 /// A colour written `"#rrggbb"`.
@@ -357,7 +361,11 @@ mod tests {
         let mark = config.mark().unwrap();
         assert!(mark.badge && mark.frame);
         assert_eq!(mark.color, 0x00ff00);
-        assert_eq!(config.remote_programs(), ["kubectl", "a-name-of-more-"]);
+        #[cfg(target_os = "macos")]
+        let expected = "a-name-of-more-than-15-bytes";
+        #[cfg(not(target_os = "macos"))]
+        let expected = "a-name-of-more-";
+        assert_eq!(config.remote_programs(), ["kubectl", expected]);
         let off = Config::parse("[remote]\nindicator = \"none\"\n").unwrap();
         assert_eq!(off.mark(), None);
         let err = Config::parse("[remote]\nprograms = [\"/usr/bin/ssh\"]\n").unwrap_err();

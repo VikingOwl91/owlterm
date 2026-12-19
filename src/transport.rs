@@ -2,6 +2,7 @@
 //! the daemon and clients speak the same framed protocol over either.
 
 use std::net::SocketAddr;
+#[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -30,12 +31,20 @@ pub fn socket_name() -> String {
     format!("owlterm-p{}.sock", crate::proto::MIN_PROTOCOL)
 }
 
-/// `$XDG_RUNTIME_DIR/owlterm`, falling back to `/tmp/owlterm-$UID`.
+/// `$XDG_RUNTIME_DIR/owlterm`, falling back to `$TMPDIR/owlterm` on macOS
+/// when it fits safely under the 104-byte `sun_path` limit, or `/tmp/owlterm-$UID`.
 pub fn runtime_dir() -> PathBuf {
-    match std::env::var_os("XDG_RUNTIME_DIR") {
-        Some(dir) => PathBuf::from(dir).join("owlterm"),
-        None => fallback_dir(),
+    if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR") {
+        return PathBuf::from(dir).join("owlterm");
     }
+    #[cfg(target_os = "macos")]
+    if let Some(dir) = std::env::var_os("TMPDIR") {
+        let candidate = PathBuf::from(dir).join("owlterm");
+        if candidate.as_os_str().as_encoded_bytes().len() <= 70 {
+            return candidate;
+        }
+    }
+    fallback_dir()
 }
 
 /// Anyone can create this one first: see `vet`.
@@ -134,16 +143,24 @@ impl Paths {
 /// Listens on a new socket at `path` that only this user can connect to.
 pub fn listen(path: &Path) -> Result<UnixListener> {
     let socket = UnixSocket::new_stream()?;
+    #[cfg(target_os = "linux")]
     // Linux gives the file the mode its socket has. Set on the file, it
     // would come too late for someone quick.
     // SAFETY: fchmod on our own fd.
     if unsafe { libc::fchmod(socket.as_raw_fd(), 0o600) } < 0 {
         return Err(std::io::Error::last_os_error()).context("making the socket private");
     }
-    socket
+    let listener = socket
         .bind(path)
         .and_then(|()| socket.listen(1024))
-        .with_context(|| format!("binding {}", path.display()))
+        .with_context(|| format!("binding {}", path.display()))?;
+    #[cfg(not(target_os = "linux"))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("making {} private", path.display()))?;
+    }
+    Ok(listener)
 }
 
 pub fn write_private(path: &Path, data: &[u8]) -> Result<()> {
@@ -278,14 +295,25 @@ pub async fn connect(target: &Target) -> Result<Conn> {
     }
 }
 
+fn hostname() -> Option<String> {
+    let mut buf = [0u8; 256];
+    // SAFETY: buf is writable for its length.
+    if unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) } != 0 {
+        return None;
+    }
+    let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    let host = std::str::from_utf8(&buf[..len]).ok()?.trim();
+    (!host.is_empty()).then(|| host.to_owned())
+}
+
 /// A fresh self-signed cert per daemon start. Clients pin it by reading the
 /// DER file, so no verification is ever skipped. Returns what is in that
 /// file as well.
 pub fn quic_server(addr: SocketAddr, paths: &Paths) -> Result<(quinn::Endpoint, Vec<u8>)> {
     install_crypto_provider();
     let mut names = vec![SERVER_NAME.to_owned()];
-    if let Ok(host) = std::fs::read_to_string("/etc/hostname") {
-        names.push(host.trim().to_owned());
+    if let Some(host) = hostname() {
+        names.push(host);
     }
     let ck = rcgen::generate_simple_self_signed(names)?;
     let cert = ck.cert.der().clone();

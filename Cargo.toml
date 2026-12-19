@@ -21,7 +21,7 @@ quinn = { version = "0.11", default-features = false, features = ["runtime-tokio
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "aws_lc_rs"] }
 alacritty_terminal = "0.26"
-nix = { version = "0.30", features = ["term", "inotify"] }
+nix = { version = "0.30", features = ["term"] }
 libc = "0.2"
 rand = "0.9"
 smithay-client-toolkit = { version = "0.21", default-features = false, features = ["calloop", "xkbcommon"], optional = true }
@@ -33,3 +33,6 @@ memchr = "2"
 regex-automata = "0.4"
 parking_lot = "0.12"
 subtle = "2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+nix = { version = "0.30", features = ["inotify"] }

@@ -121,7 +121,12 @@ impl Scratch {
     pub fn xdg_open(&self) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
         let asked = self.file("opened");
-        let stand_in = self.file("bin/xdg-open");
+        let name = if cfg!(target_os = "macos") {
+            "bin/open"
+        } else {
+            "bin/xdg-open"
+        };
+        let stand_in = self.file(name);
         let script = format!("#!/bin/sh\necho \"$1\" >> {}\n", asked.display());
         std::fs::write(&stand_in, script).unwrap();
         std::fs::set_permissions(&stand_in, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -221,6 +226,7 @@ impl Scratch {
     /// The daemons on this test's socket, by the arguments they were
     /// started with. The path is this test's alone, so no other owlterm
     /// has it.
+    #[cfg(target_os = "linux")]
     pub fn daemons(&self) -> Vec<u32> {
         let socket = self.socket();
         let socket = socket.as_os_str().as_encoded_bytes();
@@ -229,6 +235,34 @@ impl Scratch {
                 let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
                 let mut args = cmdline.split(|b| *b == 0);
                 args.clone().any(|arg| arg == socket) && args.any(|arg| arg == b"run")
+            })
+            .collect()
+    }
+
+    /// The daemons on this test's socket, by the arguments they were
+    /// started with. The path is this test's alone, so no other owlterm
+    /// has it.
+    #[cfg(target_os = "macos")]
+    pub fn daemons(&self) -> Vec<u32> {
+        let socket = self.socket();
+        let socket = socket.to_string_lossy();
+        let Ok(out) = Command::new("ps")
+            .args(["-ww", "-axo", "pid=,args="])
+            .output()
+        else {
+            return Vec::new();
+        };
+        if !out.status.success() {
+            return Vec::new();
+        }
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|line| {
+                let (pid, args) = line.trim_start().split_once(char::is_whitespace)?;
+                let mut words = args.split_whitespace();
+                let matches = words.clone().any(|arg| arg == socket.as_ref())
+                    && words.any(|arg| arg == "run");
+                matches.then(|| pid.parse().ok()).flatten()
             })
             .collect()
     }
@@ -782,6 +816,7 @@ impl Drop for Window {
 }
 
 /// Whether a process `pid` is there and has not ended.
+#[cfg(target_os = "linux")]
 pub fn runs(pid: u32) -> bool {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
     // After the name, which may hold anything: the state. Z is a process
@@ -789,6 +824,23 @@ pub fn runs(pid: u32) -> bool {
     stat.rsplit_once(')')
         .and_then(|(_, rest)| rest.split_whitespace().next())
         .is_some_and(|state| state != "Z")
+}
+
+/// Whether a process `pid` is there and has not ended.
+#[cfg(target_os = "macos")]
+pub fn runs(pid: u32) -> bool {
+    let Ok(out) = Command::new("ps")
+        .args(["-p", &pid.to_string(), "-o", "state="])
+        .output()
+    else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    let state = String::from_utf8_lossy(&out.stdout);
+    let state = state.trim();
+    !state.is_empty() && !state.starts_with('Z')
 }
 
 /// Calls `ready` until it returns something, and returns that.
@@ -831,15 +883,42 @@ fn start(mut cmd: Command, name: &str) -> Running {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn processes() -> impl Iterator<Item = u32> {
     let entries = std::fs::read_dir("/proc").unwrap();
     entries.filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
 }
 
+#[cfg(target_os = "macos")]
+fn processes() -> impl Iterator<Item = u32> {
+    let out = Command::new("ps")
+        .args(["-axo", "pid="])
+        .output()
+        .expect("ps runs");
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|line| line.trim().parse().ok())
+        .collect::<Vec<_>>()
+        .into_iter()
+}
+
+#[cfg(target_os = "linux")]
 fn parent_of(pid: u32) -> Option<u32> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     let (_, rest) = stat.rsplit_once(')')?;
     rest.split_whitespace().nth(1)?.parse().ok()
+}
+
+#[cfg(target_os = "macos")]
+fn parent_of(pid: u32) -> Option<u32> {
+    let out = Command::new("ps")
+        .args(["-p", &pid.to_string(), "-o", "ppid="])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&out.stdout).trim().parse().ok()
 }
 
 fn kill(pid: u32) {

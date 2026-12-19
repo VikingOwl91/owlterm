@@ -136,15 +136,37 @@ pub struct Reloaded {
     pub protocol: u16,
 }
 
+fn peer_pid(stream: &tokio::net::UnixStream) -> Option<i32> {
+    if let Some(pid) = stream.peer_cred().ok().and_then(|c| c.pid()) {
+        return Some(pid);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut pid: libc::pid_t = 0;
+        let mut len = std::mem::size_of::<libc::pid_t>() as libc::socklen_t;
+        // SAFETY: pid is writable for len bytes.
+        let rc = unsafe {
+            libc::getsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_LOCAL,
+                libc::LOCAL_PEERPID,
+                std::ptr::from_mut(&mut pid).cast(),
+                &mut len,
+            )
+        };
+        if rc == 0 && len == std::mem::size_of::<libc::pid_t>() as libc::socklen_t && pid > 0 {
+            return Some(pid);
+        }
+    }
+    None
+}
+
 /// The pid of the daemon listening on `socket`.
 async fn daemon_pid(socket: &Path) -> Result<i32> {
     let stream = tokio::net::UnixStream::connect(socket)
         .await
         .with_context(|| format!("no daemon on {}", socket.display()))?;
-    stream
-        .peer_cred()?
-        .pid()
-        .context("the daemon's pid is not known")
+    peer_pid(&stream).context("the daemon's pid is not known")
 }
 
 /// Has the daemon on `socket` replace itself with the installed owlterm,
@@ -262,11 +284,7 @@ async fn older_daemons(dir: &Path) -> Vec<String> {
         let Ok(stream) = tokio::net::UnixStream::connect(&socket).await else {
             continue;
         };
-        let pid = stream
-            .peer_cred()
-            .ok()
-            .and_then(|c| c.pid())
-            .map_or_else(|| "?".to_owned(), |p| p.to_string());
+        let pid = peer_pid(&stream).map_or_else(|| "?".to_owned(), |p| p.to_string());
         drop(stream);
         if epoch == 0 {
             notices.push(format!(

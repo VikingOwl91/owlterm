@@ -4,6 +4,8 @@
 
 use std::fs::File;
 use std::io::Write;
+#[cfg(not(target_os = "linux"))]
+use std::os::fd::AsRawFd;
 use std::os::fd::{FromRawFd, OwnedFd};
 
 use anyhow::Result;
@@ -14,6 +16,7 @@ pub const ENV: &str = "OWLTERM_READY_FD";
 pub const CHILD_FD: i32 = 3;
 
 /// A close-on-exec pipe: (read end, write end).
+#[cfg(target_os = "linux")]
 pub fn pipe() -> Result<(OwnedFd, OwnedFd)> {
     let mut fds = [0; 2];
     // SAFETY: pipe2 fills both fds on success; we own them afterwards.
@@ -22,6 +25,25 @@ pub fn pipe() -> Result<(OwnedFd, OwnedFd)> {
     }
     // SAFETY: fresh fds from pipe2, not owned by anything else.
     Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
+}
+
+/// A close-on-exec pipe: (read end, write end).
+#[cfg(not(target_os = "linux"))]
+pub fn pipe() -> Result<(OwnedFd, OwnedFd)> {
+    let mut fds = [0; 2];
+    // SAFETY: pipe fills both fds on success; we own them afterwards.
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } < 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    // SAFETY: fresh fds from pipe, not owned by anything else.
+    let (rd, wr) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+    for fd in [&rd, &wr] {
+        // SAFETY: fcntl on an open fd we own.
+        if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+    }
+    Ok((rd, wr))
 }
 
 /// In the daemon: claims the write end named by `ENV`, if any, and makes it

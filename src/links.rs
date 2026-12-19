@@ -45,14 +45,19 @@ pub fn open(target: &str) -> Result<(), String> {
             "not opened: {target:?} (only http, https and mailto links open)"
         ));
     }
-    let child = Command::new("xdg-open")
+    let opener = if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    let child = Command::new(opener)
         .arg(target)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn();
-    let mut child = child.map_err(|e| format!("could not run xdg-open: {e}"))?;
-    // Reaped on a thread of its own: xdg-open can take a while.
+    let mut child = child.map_err(|e| format!("could not run {opener}: {e}"))?;
+    // Reaped on a thread of its own: the opener can take a while.
     std::thread::spawn(move || child.wait());
     Ok(())
 }

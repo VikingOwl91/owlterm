@@ -242,9 +242,11 @@ struct Parts {
 
 /// A handle on the shell's process. Its pid names another process once
 /// the shell is reaped and the number is given out again; this never does.
+#[cfg(target_os = "linux")]
 #[derive(Clone)]
 struct Shell(Arc<OwnedFd>);
 
+#[cfg(target_os = "linux")]
 impl Shell {
     /// For a child that is not reaped yet. None if it is gone, or on a
     /// kernel before 5.3.
@@ -274,6 +276,76 @@ impl Shell {
     }
 }
 
+/// A handle on the shell's process. A `reaped` guard keeps `signal()` from
+/// hitting a recycled pid once `Exit::wait` has reaped the child.
+#[cfg(target_os = "macos")]
+#[derive(Clone)]
+struct Shell {
+    pid: u32,
+    reaped: Arc<Mutex<bool>>,
+    /// kqueue watching `EVFILT_PROC`/`NOTE_EXIT`; None if the child already exited.
+    kq: Option<Arc<OwnedFd>>,
+}
+
+#[cfg(target_os = "macos")]
+impl Shell {
+    fn open(pid: u32) -> Option<Shell> {
+        // SAFETY: kqueue returns a new fd or -1.
+        let raw = unsafe { libc::kqueue() };
+        if raw < 0 {
+            return None;
+        }
+        // SAFETY: a fresh fd nothing else owns.
+        let kq = unsafe { OwnedFd::from_raw_fd(raw) };
+        set_cloexec(&kq).ok()?;
+        let ev = libc::kevent {
+            ident: pid as libc::uintptr_t,
+            filter: libc::EVFILT_PROC,
+            flags: libc::EV_ADD | libc::EV_ONESHOT,
+            fflags: libc::NOTE_EXIT,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        };
+        // SAFETY: registering a single kevent on our own kqueue fd.
+        let rc = unsafe {
+            libc::kevent(
+                kq.as_raw_fd(),
+                &ev,
+                1,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null(),
+            )
+        };
+        let kq = if rc < 0 {
+            if std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+                None
+            } else {
+                return None;
+            }
+        } else {
+            Some(Arc::new(kq))
+        };
+        Some(Shell {
+            pid,
+            reaped: Arc::new(Mutex::new(false)),
+            kq,
+        })
+    }
+
+    fn signal(&self, signal: i32) -> std::io::Result<()> {
+        let reaped = self.reaped.lock();
+        if *reaped {
+            return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
+        }
+        // SAFETY: `pid` is unreaped while `reaped` is locked and false.
+        if unsafe { libc::kill(self.pid as libc::pid_t, signal) } < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+}
+
 /// How a pane learns that its shell is gone.
 enum Exit {
     /// Started here.
@@ -289,16 +361,72 @@ impl Exit {
         match self {
             Exit::Child(mut child) => {
                 let _ = child.wait().await;
+                #[cfg(target_os = "macos")]
+                if let Some(shell) = shell {
+                    *shell.reaped.lock() = true;
+                }
             }
             Exit::Adopted => {
-                // Readable once the process ends. Without one there is
-                // nothing to wait for.
-                // SAFETY: the AsyncFd shares the fd until drop.
-                if let Some(Ok(fd)) = shell.map(|shell| unsafe { AsyncFd::register(shell.0) }) {
-                    let _ = fd.readable().await;
+                #[cfg(target_os = "linux")]
+                {
+                    // Readable once the process ends. Without one there is
+                    // nothing to wait for.
+                    // SAFETY: the AsyncFd shares the fd until drop.
+                    if let Some(Ok(fd)) = shell.map(|shell| unsafe { AsyncFd::register(shell.0) }) {
+                        let _ = fd.readable().await;
+                    }
+                    // SAFETY: waitpid on a child of this process.
+                    unsafe { libc::waitpid(pid as i32, std::ptr::null_mut(), libc::WNOHANG) };
                 }
-                // SAFETY: waitpid on a child of this process.
-                unsafe { libc::waitpid(pid as i32, std::ptr::null_mut(), libc::WNOHANG) };
+                #[cfg(target_os = "macos")]
+                {
+                    if let Some(kq) = shell.as_ref().and_then(|s| s.kq.clone())
+                        && let Ok(mut sigchld) =
+                            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::child())
+                    {
+                        let zero = libc::timespec {
+                            tv_sec: 0,
+                            tv_nsec: 0,
+                        };
+                        loop {
+                            let rc = {
+                                let mut out = [std::mem::MaybeUninit::<libc::kevent>::uninit(); 1];
+                                // SAFETY: polling a single kevent on our own kqueue fd.
+                                unsafe {
+                                    libc::kevent(
+                                        kq.as_raw_fd(),
+                                        std::ptr::null(),
+                                        0,
+                                        out.as_mut_ptr().cast(),
+                                        1,
+                                        &zero,
+                                    )
+                                }
+                            };
+                            if rc > 0 {
+                                break;
+                            }
+                            if rc < 0
+                                && std::io::Error::last_os_error().raw_os_error()
+                                    != Some(libc::EINTR)
+                            {
+                                break;
+                            }
+                            if sigchld.recv().await.is_none() {
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(shell) = shell {
+                        let mut reaped = shell.reaped.lock();
+                        // SAFETY: waitpid on a child of this process.
+                        unsafe { libc::waitpid(pid as i32, std::ptr::null_mut(), libc::WNOHANG) };
+                        *reaped = true;
+                    } else {
+                        // SAFETY: waitpid on a child of this process.
+                        unsafe { libc::waitpid(pid as i32, std::ptr::null_mut(), libc::WNOHANG) };
+                    }
+                }
             }
         }
     }
@@ -1007,7 +1135,13 @@ impl Pane {
         term.resize(Size { cols, rows });
         let ws = winsize(cols, rows);
         // SAFETY: valid fd and a properly initialised winsize.
-        unsafe { libc::ioctl(self.master.get_ref().as_raw_fd(), libc::TIOCSWINSZ, &ws) };
+        unsafe {
+            libc::ioctl(
+                self.master.get_ref().as_raw_fd(),
+                libc::TIOCSWINSZ as _,
+                &ws,
+            )
+        };
         self.generation.fetch_add(1, Ordering::Relaxed);
         true
     }
@@ -1634,6 +1768,7 @@ struct Proc {
 
 /// The processes of the terminal session `session`, whose leader's pid
 /// that is. None if `/proc` cannot be read.
+#[cfg(target_os = "linux")]
 fn session_procs(session: u32) -> Option<Vec<Proc>> {
     let mut out = Vec::new();
     for entry in std::fs::read_dir("/proc").ok()?.flatten() {
@@ -1671,14 +1806,128 @@ fn session_procs(session: u32) -> Option<Vec<Proc>> {
     Some(out)
 }
 
+#[cfg(target_os = "macos")]
+const PROC_PIDFDVNODEINFO: libc::c_int = 1;
+
+#[cfg(target_os = "macos")]
+#[repr(C)]
+struct proc_fileinfo {
+    fi_openflags: u32,
+    fi_status: u32,
+    fi_offset: libc::off_t,
+    fi_type: i32,
+    fi_guardflags: u32,
+}
+
+#[cfg(target_os = "macos")]
+#[repr(C)]
+struct vnode_fdinfo {
+    pfi: proc_fileinfo,
+    pvi: libc::vnode_info,
+}
+
+#[cfg(target_os = "macos")]
+fn c_name(buf: &[libc::c_char]) -> String {
+    let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    // SAFETY: c_char and u8 have identical size and alignment.
+    let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), len) };
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// The processes of the terminal session `session`, whose leader's pid
+/// that is. None if the process list cannot be read.
+#[cfg(target_os = "macos")]
+fn session_procs(session: u32) -> Option<Vec<Proc>> {
+    // SAFETY: null buffer queries the current process count.
+    let count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
+    if count <= 0 {
+        return None;
+    }
+    let mut pids = vec![0 as libc::pid_t; (count as usize).max(64) * 2];
+    let byte_len = (pids.len() * std::mem::size_of::<libc::pid_t>()) as libc::c_int;
+    // SAFETY: pids buffer is sized to byte_len bytes.
+    let n = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), byte_len) };
+    if n <= 0 {
+        return None;
+    }
+    pids.truncate(n as usize);
+    let mut out = Vec::new();
+    let info_size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    for pid in pids {
+        if pid <= 0 {
+            continue;
+        }
+        // SAFETY: getsid only reads the process's session id.
+        let sid = unsafe { libc::getsid(pid) };
+        if sid < 0 || sid as u32 != session {
+            continue;
+        }
+        let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::zeroed();
+        // SAFETY: buffer is large enough for proc_bsdinfo.
+        let got = unsafe {
+            libc::proc_pidinfo(
+                pid,
+                libc::PROC_PIDTBSDINFO,
+                0,
+                info.as_mut_ptr().cast(),
+                info_size,
+            )
+        };
+        if got < info_size {
+            continue;
+        }
+        // SAFETY: proc_pidinfo filled the full proc_bsdinfo struct.
+        let info = unsafe { info.assume_init() };
+        let name = c_name(&info.pbi_name);
+        let name = if name.is_empty() {
+            c_name(&info.pbi_comm)
+        } else {
+            name
+        };
+        out.push(Proc {
+            pid: pid as u32,
+            name,
+            parent: info.pbi_ppid,
+            group: info.pbi_pgid,
+        });
+    }
+    Some(out)
+}
+
 /// Whether process `pid` has the terminal `tty` as its standard input, as
 /// far as can be told: another user's process, like one under sudo, does
 /// not show its files and counts as reading it.
+#[cfg(target_os = "linux")]
 fn reads(pid: u32, tty: u64) -> bool {
     match std::fs::metadata(format!("/proc/{pid}/fd/0")) {
         Ok(input) => input.rdev() == tty,
         Err(e) => e.kind() == std::io::ErrorKind::PermissionDenied,
     }
+}
+
+/// Whether process `pid` has the terminal `tty` as its standard input, as
+/// far as can be told: another user's process, like one under sudo, does
+/// not show its files and counts as reading it.
+#[cfg(target_os = "macos")]
+fn reads(pid: u32, tty: u64) -> bool {
+    let mut info = std::mem::MaybeUninit::<vnode_fdinfo>::zeroed();
+    let size = std::mem::size_of::<vnode_fdinfo>() as libc::c_int;
+    // SAFETY: buffer is large enough for vnode_fdinfo.
+    let got = unsafe {
+        libc::proc_pidfdinfo(
+            pid as libc::c_int,
+            0,
+            PROC_PIDFDVNODEINFO,
+            info.as_mut_ptr().cast(),
+            size,
+        )
+    };
+    if got < size {
+        return std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
+    }
+    // SAFETY: proc_pidfdinfo filled the full vnode_fdinfo struct.
+    let info = unsafe { info.assume_init() };
+    u64::from(info.pvi.vi_stat.vst_rdev) == tty
 }
 
 /// The programs of process group `group` in `session` that read the
@@ -1702,6 +1951,7 @@ fn job_programs(session: u32, group: u32, tty: u64) -> Option<Vec<proto::Program
 
 /// What process `pid` was started with, after its own name: as many
 /// whole arguments as fit `MAX_ARGS` bytes. None if it is gone already.
+#[cfg(target_os = "linux")]
 fn arguments(pid: u32) -> Vec<String> {
     let line = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
     let mut left = proto::MAX_ARGS;
@@ -1716,6 +1966,86 @@ fn arguments(pid: u32) -> Vec<String> {
             fits
         })
         .collect()
+}
+
+/// What process `pid` was started with, after its own name: as many
+/// whole arguments as fit `MAX_ARGS` bytes. Empty if it is gone already.
+#[cfg(target_os = "macos")]
+fn arguments(pid: u32) -> Vec<String> {
+    let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid as libc::c_int];
+    let mut len: libc::size_t = 0;
+    // SAFETY: querying the required buffer size with null oldp.
+    let rc = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            mib.len() as libc::c_uint,
+            std::ptr::null_mut(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc < 0 || len == 0 {
+        return Vec::new();
+    }
+    let mut buf = vec![0u8; len];
+    // SAFETY: buf is allocated with len bytes for sysctl output.
+    let rc = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            mib.len() as libc::c_uint,
+            buf.as_mut_ptr().cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc < 0 {
+        return Vec::new();
+    }
+    buf.truncate(len);
+    parse_procargs2(&buf)
+}
+
+/// Parses a Darwin `KERN_PROCARGS2` buffer into the process's arguments
+/// after `argv[0]`, keeping as many whole arguments as fit `MAX_ARGS` bytes.
+#[cfg(any(target_os = "macos", test))]
+fn parse_procargs2(buf: &[u8]) -> Vec<String> {
+    let Some((head, mut rest)) = buf.split_first_chunk::<4>() else {
+        return Vec::new();
+    };
+    let argc = i32::from_ne_bytes(*head);
+    if argc <= 1 {
+        return Vec::new();
+    }
+    let Some(exec_end) = rest.iter().position(|&b| b == 0) else {
+        return Vec::new();
+    };
+    rest = &rest[exec_end..];
+    let Some(args_start) = rest.iter().position(|&b| b != 0) else {
+        return Vec::new();
+    };
+    rest = &rest[args_start..];
+
+    let mut out = Vec::new();
+    let mut left = proto::MAX_ARGS;
+    for i in 0..argc as usize {
+        let Some(end) = rest.iter().position(|&b| b == 0) else {
+            break;
+        };
+        let arg = &rest[..end];
+        rest = &rest[end + 1..];
+        if i == 0 {
+            continue;
+        }
+        let arg = String::from_utf8_lossy(arg).into_owned();
+        if arg.len() > left {
+            break;
+        }
+        left -= arg.len();
+        out.push(arg);
+    }
+    out
 }
 
 /// When a pane's foreground job was last looked up.
@@ -1837,7 +2167,15 @@ mod tests {
 
     /// A pane that ran `printf text`, once `last` shows on its screen.
     async fn pane_showing(text: &str, last: &str) -> Arc<Pane> {
-        let argv = ["printf".to_string(), text.to_string()];
+        // Keep the slave open until the pane is dropped: on macOS, closing the
+        // last slave fd can flush unread PTY output before the reader drains it.
+        let argv = [
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            "printf -- \"$1\"; exec cat >/dev/null".to_string(),
+            "sh".to_string(),
+            text.to_string(),
+        ];
         let (exited, _gone) = mpsc::unbounded_channel();
         let pane = Pane::spawn(
             1,
@@ -2461,7 +2799,15 @@ mod tests {
             pane.write(b"\n".to_vec());
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
-        assert_eq!(job(&pane), [format!("sh -c {script}"), "sleep 30".into()]);
+        let found = job(&pane);
+        #[cfg(target_os = "macos")]
+        assert!(
+            found == [format!("sh -c {script}"), "sleep 30".into()]
+                || found == [format!("bash -c {script}"), "sleep 30".into()],
+            "unexpected foreground job: {found:?}"
+        );
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(found, [format!("sh -c {script}"), "sleep 30".into()]);
         pane.hangup();
     }
 
@@ -2783,6 +3129,35 @@ mod tests {
                 .iter()
                 .all(|c| c.bg != proto::Color::Rgb(MATCH_BG))
         );
+    }
+
+    #[test]
+    fn parse_procargs2_skips_exec_and_argv0_and_caps_bytes() {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&4i32.to_ne_bytes());
+        buf.extend_from_slice(b"/usr/bin/ssh\0\0\0\0");
+        buf.extend_from_slice(b"ssh\0-p\x002222\0host.example\0TERM=xterm\0");
+        assert_eq!(parse_procargs2(&buf), ["-p", "2222", "host.example"]);
+
+        // Empty, truncated, or argc <= 1 return nothing.
+        assert!(parse_procargs2(&[]).is_empty());
+        assert!(parse_procargs2(&1i32.to_ne_bytes()).is_empty());
+        let mut no_nul = 2i32.to_ne_bytes().to_vec();
+        no_nul.extend_from_slice(b"/bin/sh");
+        assert!(parse_procargs2(&no_nul).is_empty());
+
+        // Caps total bytes at proto::MAX_ARGS, keeping whole arguments only.
+        let half = "a".repeat(proto::MAX_ARGS / 2);
+        let mut capped = Vec::new();
+        capped.extend_from_slice(&4i32.to_ne_bytes());
+        capped.extend_from_slice(b"/bin/echo\0");
+        capped.extend_from_slice(b"echo\0");
+        capped.extend_from_slice(half.as_bytes());
+        capped.push(0);
+        capped.extend_from_slice(half.as_bytes());
+        capped.push(0);
+        capped.extend_from_slice(b"x\0");
+        assert_eq!(parse_procargs2(&capped), [half.clone(), half]);
     }
 
     #[test]

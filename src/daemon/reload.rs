@@ -16,7 +16,7 @@ use std::io::{Read, Seek, Write};
 use std::net::SocketAddr;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -87,10 +87,20 @@ pub fn forms() -> (u32, u32) {
     (HEADER, state::FORMAT)
 }
 
+/// The binary this process was started from, checked once and ready to
+/// be queried and exec'd.
+pub struct Binary {
+    #[cfg(target_os = "linux")]
+    file: File,
+    #[cfg(target_os = "macos")]
+    path: PathBuf,
+}
+
 /// The binary this process was started from, as it is on disk now: after
 /// an install that is the new one, and the kernel's name for ours says
 /// `(deleted)`.
-pub fn binary() -> Result<File> {
+#[cfg(target_os = "linux")]
+pub fn binary() -> Result<Binary> {
     let link = std::fs::read_link("/proc/self/exe").context("reading /proc/self/exe")?;
     let bytes = link.as_os_str().as_bytes();
     let path = bytes.strip_suffix(b" (deleted)").unwrap_or(bytes);
@@ -101,7 +111,69 @@ pub fn binary() -> Result<File> {
         .open(&path)
         .with_context(|| format!("opening {}", path.display()))?;
     vet(&file).with_context(|| format!("{} is not run", path.display()))?;
-    Ok(file)
+    Ok(Binary { file })
+}
+
+/// The binary this process was started from, resolved through dyld and
+/// checked together with its parent directory.
+#[cfg(target_os = "macos")]
+pub fn binary() -> Result<Binary> {
+    let path = exe_path().context("reading executable path")?;
+    let parent = path
+        .parent()
+        .context("executable path has no parent directory")?;
+    vet_dir(parent)?;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
+        .open(&path)
+        .with_context(|| format!("opening {}", path.display()))?;
+    vet(&file).with_context(|| format!("{} is not run", path.display()))?;
+    Ok(Binary { path })
+}
+
+#[cfg(target_os = "macos")]
+fn exe_path() -> Result<PathBuf> {
+    unsafe extern "C" {
+        fn _NSGetExecutablePath(buf: *mut libc::c_char, bufsize: *mut u32) -> libc::c_int;
+    }
+    let mut size: u32 = 1024;
+    loop {
+        let mut buf = vec![0u8; size as usize];
+        // SAFETY: buf has `size` writable bytes; `_NSGetExecutablePath`
+        // writes a NUL-terminated path or updates `size` and returns -1.
+        let rc = unsafe { _NSGetExecutablePath(buf.as_mut_ptr().cast(), &mut size) };
+        if rc == 0 {
+            let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+            buf.truncate(len);
+            return Ok(PathBuf::from(std::ffi::OsStr::from_bytes(&buf)));
+        }
+        if size as usize <= buf.len() {
+            bail!("_NSGetExecutablePath failed");
+        }
+    }
+}
+
+/// Whether `dir` is a directory only this user or root can have written.
+#[cfg(target_os = "macos")]
+fn vet_dir(dir: &std::path::Path) -> Result<()> {
+    let meta =
+        std::fs::symlink_metadata(dir).with_context(|| format!("checking {}", dir.display()))?;
+    ensure!(meta.is_dir(), "parent {} is not a directory", dir.display());
+    // SAFETY: geteuid has no failure mode.
+    let me = unsafe { libc::geteuid() };
+    ensure!(
+        meta.uid() == me || meta.uid() == 0,
+        "parent {} belongs to user {}",
+        dir.display(),
+        meta.uid()
+    );
+    ensure!(
+        meta.mode() & 0o022 == 0,
+        "others can write parent {}",
+        dir.display()
+    );
+    Ok(())
 }
 
 /// Whether `file` is a program only this user or root can have written.
@@ -120,8 +192,20 @@ fn vet(file: &File) -> Result<()> {
     Ok(())
 }
 
+/// File metadata of an open descriptor via `fstat`.
+fn fstat(fd: RawFd) -> std::io::Result<libc::stat> {
+    let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: fstat writes to `st` on success.
+    if unsafe { libc::fstat(fd, st.as_mut_ptr()) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: initialized by fstat above.
+    Ok(unsafe { st.assume_init() })
+}
+
 /// The path that names an open fd of this process, for a child or an
 /// exec: the file itself, whatever its path names by now.
+#[cfg(target_os = "linux")]
 fn fd_path(fd: RawFd) -> String {
     format!("/proc/self/fd/{fd}")
 }
@@ -129,8 +213,11 @@ fn fd_path(fd: RawFd) -> String {
 /// Asks `binary` which forms it reads, and says whether it reads our
 /// terminals. An error if it cannot take over at all: no reload in it,
 /// or another form of state.
-pub async fn asks(binary: &File) -> Result<bool> {
-    let mut command = tokio::process::Command::new(fd_path(binary.as_raw_fd()));
+pub async fn asks(binary: &Binary) -> Result<bool> {
+    #[cfg(target_os = "linux")]
+    let mut command = tokio::process::Command::new(fd_path(binary.file.as_raw_fd()));
+    #[cfg(target_os = "macos")]
+    let mut command = tokio::process::Command::new(&binary.path);
     command
         .args(["daemon", "state-format"])
         .stdin(std::process::Stdio::null())
@@ -161,6 +248,7 @@ fn reads(answer: &str) -> Result<bool> {
 }
 
 /// The state in a memfd nobody can change any more.
+#[cfg(target_os = "linux")]
 pub fn seal(saved: &Saved) -> Result<OwnedFd> {
     // SAFETY: memfd_create returns a new fd or -1.
     let fd = unsafe {
@@ -185,8 +273,51 @@ pub fn seal(saved: &Saved) -> Result<OwnedFd> {
     Ok(file.into())
 }
 
+#[cfg(target_os = "linux")]
 const SEALED: i32 =
     libc::F_SEAL_WRITE | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL;
+
+/// The state in a private, immediately unlinked temporary file.
+#[cfg(target_os = "macos")]
+pub fn seal(saved: &Saved) -> Result<OwnedFd> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+
+    let dir = crate::transport::runtime_dir();
+    let dir = if std::fs::create_dir_all(&dir).is_ok() {
+        dir
+    } else {
+        std::env::temp_dir()
+    };
+    let pid = std::process::id();
+    let mut attempt = 0;
+    let (path, mut file) = loop {
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = dir.join(format!(".owlterm-state-{pid}-{n}"));
+        match std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_CLOEXEC)
+            .open(&path)
+        {
+            Ok(file) => break (path, file),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempt < 16 => {
+                attempt += 1;
+            }
+            Err(e) => {
+                return Err(e).with_context(|| format!("creating {}", path.display()));
+            }
+        }
+    };
+    std::fs::remove_file(&path).with_context(|| format!("unlinking {}", path.display()))?;
+    file.write_all(&MAGIC)?;
+    file.write_all(&HEADER.to_be_bytes())?;
+    file.write_all(&postcard::to_stdvec(saved)?)?;
+    file.rewind()?;
+    Ok(file.into())
+}
 
 /// Sets or clears close-on-exec on `fd`.
 fn close_on_exec(fd: RawFd, on: bool) -> std::io::Result<()> {
@@ -201,38 +332,63 @@ fn close_on_exec(fd: RawFd, on: bool) -> std::io::Result<()> {
 /// Replaces this process with `binary`, which gets `memfd` and every fd
 /// `saved` names. Returns only if that failed: every fd is close-on-exec
 /// again and the daemon is what it was.
-pub fn exec(binary: &File, memfd: &OwnedFd, saved: &Saved) -> anyhow::Error {
+pub fn exec(binary: &Binary, memfd: &OwnedFd, saved: &Saved) -> anyhow::Error {
     let kept: Vec<RawFd> = saved.fds().into_iter().chain([memfd.as_raw_fd()]).collect();
     let args = ["owlterm", "daemon", "run", RESTORE_FLAG];
     let mut argv: Vec<CString> = args.map(|a| CString::new(a).unwrap()).to_vec();
     argv.push(CString::new(memfd.as_raw_fd().to_string()).unwrap());
     let mut pointers: Vec<*const libc::c_char> = argv.iter().map(|a| a.as_ptr()).collect();
     pointers.push(std::ptr::null());
-    unsafe extern "C" {
-        static environ: *const *const libc::c_char;
-    }
     let cleared = kept.iter().try_for_each(|fd| close_on_exec(*fd, false));
     let error = match cleared {
-        // SAFETY: argv is null-terminated and outlives the call; the
-        // environment is the process's own. On success this never
-        // returns.
-        Ok(()) => unsafe {
-            libc::syscall(
-                libc::SYS_execveat,
-                binary.as_raw_fd(),
-                c"".as_ptr(),
-                pointers.as_ptr(),
-                environ,
-                libc::AT_EMPTY_PATH,
-            );
-            std::io::Error::last_os_error()
-        },
+        Ok(()) => exec_image(binary, &pointers),
         Err(e) => e,
     };
     for fd in kept {
         let _ = close_on_exec(fd, true);
     }
     anyhow!(error).context("starting the installed owlterm")
+}
+
+#[cfg(target_os = "linux")]
+fn exec_image(binary: &Binary, pointers: &[*const libc::c_char]) -> std::io::Error {
+    unsafe extern "C" {
+        static environ: *const *const libc::c_char;
+    }
+    // SAFETY: argv is null-terminated and outlives the call; the
+    // environment is the process's own. On success this never returns.
+    unsafe {
+        libc::syscall(
+            libc::SYS_execveat,
+            binary.file.as_raw_fd(),
+            c"".as_ptr(),
+            pointers.as_ptr(),
+            environ,
+            libc::AT_EMPTY_PATH,
+        );
+    }
+    std::io::Error::last_os_error()
+}
+
+#[cfg(target_os = "macos")]
+fn exec_image(binary: &Binary, pointers: &[*const libc::c_char]) -> std::io::Error {
+    unsafe extern "C" {
+        fn _NSGetEnviron() -> *mut *mut *mut libc::c_char;
+    }
+    let path = match CString::new(binary.path.as_os_str().as_bytes()) {
+        Ok(p) => p,
+        Err(e) => return std::io::Error::new(std::io::ErrorKind::InvalidInput, e),
+    };
+    // SAFETY: path and argv are null-terminated and outlive the call;
+    // `_NSGetEnviron()` returns a pointer to the process's environ.
+    // On success this never returns.
+    unsafe {
+        let environ = (*_NSGetEnviron())
+            .cast_const()
+            .cast::<*const libc::c_char>();
+        libc::execve(path.as_ptr(), pointers.as_ptr(), environ);
+    }
+    std::io::Error::last_os_error()
 }
 
 /// What the new image is built from: the state, and the fds it names,
@@ -250,18 +406,7 @@ pub struct Taken {
 /// fds are inherited by any child.
 pub fn take(memfd: RawFd) -> Result<Taken> {
     ensure!(memfd > 2, "state in fd {memfd}");
-    // The number is from the command line: only a sealed memfd of the
-    // right kind is read, and it is closed once read.
-    // SAFETY: fcntl on an fd number; a bad one fails cleanly.
-    let seals = unsafe { libc::fcntl(memfd, libc::F_GET_SEALS) };
-    ensure!(seals >= 0, "fd {memfd} holds no state");
-    close_on_exec(memfd, true)?;
-    // SAFETY: open, checked above, and handed to this image alone.
-    let mut file = unsafe { File::from_raw_fd(memfd) };
-    ensure!(
-        seals & SEALED == SEALED,
-        "the state in fd {memfd} is not sealed"
-    );
+    let mut file = open_state(memfd)?;
     let mut bytes = Vec::new();
     file.rewind()?;
     file.read_to_end(&mut bytes)?;
@@ -271,19 +416,13 @@ pub fn take(memfd: RawFd) -> Result<Taken> {
     let listener = owned.next().context("no listener")?;
     let lock = owned.next().context("no lock")?;
     let masters: Vec<OwnedFd> = owned.collect();
-    let is = |fd: &OwnedFd, test: fn(&std::fs::FileType) -> bool| {
-        std::fs::metadata(fd_path(fd.as_raw_fd())).is_ok_and(|m| test(&m.file_type()))
+    let is = |fd: &OwnedFd, kind: libc::mode_t| {
+        fstat(fd.as_raw_fd()).is_ok_and(|st| st.st_mode & libc::S_IFMT == kind)
     };
-    ensure!(
-        is(&listener, FileTypeExt::is_socket),
-        "the listener is no socket"
-    );
-    ensure!(is(&lock, std::fs::FileType::is_file), "the lock is no file");
+    ensure!(is(&listener, libc::S_IFSOCK), "the listener is no socket");
+    ensure!(is(&lock, libc::S_IFREG), "the lock is no file");
     for master in &masters {
-        ensure!(
-            is(master, FileTypeExt::is_char_device),
-            "a pane's fd is no terminal"
-        );
+        ensure!(is(master, libc::S_IFCHR), "a pane's fd is no terminal");
     }
     Ok(Taken {
         saved,
@@ -291,6 +430,44 @@ pub fn take(memfd: RawFd) -> Result<Taken> {
         lock,
         masters,
     })
+}
+
+#[cfg(target_os = "linux")]
+fn open_state(memfd: RawFd) -> Result<File> {
+    // The number is from the command line: only a sealed memfd of the
+    // right kind is read, and it is closed once read.
+    // SAFETY: fcntl on an fd number; a bad one fails cleanly.
+    let seals = unsafe { libc::fcntl(memfd, libc::F_GET_SEALS) };
+    ensure!(seals >= 0, "fd {memfd} holds no state");
+    close_on_exec(memfd, true)?;
+    // SAFETY: open, checked above, and handed to this image alone.
+    let file = unsafe { File::from_raw_fd(memfd) };
+    ensure!(
+        seals & SEALED == SEALED,
+        "the state in fd {memfd} is not sealed"
+    );
+    Ok(file)
+}
+
+#[cfg(target_os = "macos")]
+fn open_state(memfd: RawFd) -> Result<File> {
+    let st = fstat(memfd).map_err(|_| anyhow!("fd {memfd} holds no state"))?;
+    close_on_exec(memfd, true)?;
+    // SAFETY: open, checked above, and handed to this image alone.
+    let file = unsafe { File::from_raw_fd(memfd) };
+    ensure!(
+        st.st_mode & libc::S_IFMT == libc::S_IFREG,
+        "fd {memfd} is not a regular file"
+    );
+    // SAFETY: geteuid has no failure mode.
+    let me = unsafe { libc::geteuid() };
+    ensure!(st.st_uid == me, "the state in fd {memfd} is not ours");
+    ensure!(
+        st.st_mode & 0o077 == 0,
+        "the state in fd {memfd} is accessible to others"
+    );
+    ensure!(st.st_nlink == 0, "the state in fd {memfd} is still linked");
+    Ok(file)
 }
 
 /// The state from the bytes of a memfd.
@@ -332,10 +509,14 @@ fn own(fds: &[RawFd], but: RawFd) -> Result<Vec<OwnedFd>> {
 
 /// The process is named by what it was started as; started from an fd,
 /// that is the fd's number. Gives the main thread its name back.
+#[cfg(target_os = "linux")]
 pub fn name_process() {
     // SAFETY: a null-terminated name of under 16 bytes.
     unsafe { libc::prctl(libc::PR_SET_NAME, c"owlterm".as_ptr()) };
 }
+
+#[cfg(target_os = "macos")]
+pub fn name_process() {}
 
 #[cfg(test)]
 mod tests {
@@ -405,6 +586,32 @@ mod tests {
         binary().unwrap();
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn only_a_private_parent_directory_is_trusted() {
+        let (dir, file) = file_with(0o755);
+        drop(file);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(vet_dir(&dir).is_ok());
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(vet_dir(&dir).is_ok());
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o775)).unwrap();
+        assert!(
+            vet_dir(&dir)
+                .unwrap_err()
+                .to_string()
+                .contains("others can write parent")
+        );
+        let file_path = dir.join("owlterm");
+        assert!(
+            vet_dir(&file_path)
+                .unwrap_err()
+                .to_string()
+                .contains("not a directory")
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn the_installed_binary_says_what_it_reads() {
         let ours = format!("{HEADER} {}\n", state::FORMAT);
@@ -428,13 +635,25 @@ mod tests {
         let (listener, _) = std::os::unix::net::UnixStream::pair().unwrap();
         let before = saved([listener.as_raw_fd(), lock.as_raw_fd()]);
         let memfd = seal(&before).unwrap();
-        // Sealed: no write, no truncation, no unsealing.
-        let mut again = File::from(memfd.try_clone().unwrap());
-        assert!(again.write_all(b"x").is_err());
-        assert!(again.set_len(0).is_err());
-        // SAFETY: fcntl on our own fd.
-        let seals = unsafe { libc::fcntl(memfd.as_raw_fd(), libc::F_GET_SEALS) };
-        assert_eq!(seals & SEALED, SEALED);
+        #[cfg(target_os = "linux")]
+        {
+            // Sealed: no write, no truncation, no unsealing.
+            let mut again = File::from(memfd.try_clone().unwrap());
+            assert!(again.write_all(b"x").is_err());
+            assert!(again.set_len(0).is_err());
+            // SAFETY: fcntl on our own fd.
+            let seals = unsafe { libc::fcntl(memfd.as_raw_fd(), libc::F_GET_SEALS) };
+            assert_eq!(seals & SEALED, SEALED);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let st = fstat(memfd.as_raw_fd()).unwrap();
+            assert_eq!(st.st_mode & libc::S_IFMT, libc::S_IFREG);
+            // SAFETY: geteuid has no failure mode.
+            assert_eq!(st.st_uid, unsafe { libc::geteuid() });
+            assert_eq!(st.st_mode & 0o077, 0);
+            assert_eq!(st.st_nlink, 0);
+        }
 
         // As the next image finds them: the numbers, and none of them
         // close-on-exec.
@@ -464,11 +683,30 @@ mod tests {
 
     #[test]
     fn what_is_no_state_is_not_taken() {
-        // Not sealed, so anyone with the fd could still change it.
-        // SAFETY: memfd_create returns a new fd or -1.
-        let open = unsafe { libc::memfd_create(c"t".as_ptr(), libc::MFD_ALLOW_SEALING) };
-        let error = take(open).err().unwrap().to_string();
-        assert!(error.contains("not sealed"), "{error}");
+        #[cfg(target_os = "linux")]
+        {
+            // Not sealed, so anyone with the fd could still change it.
+            // SAFETY: memfd_create returns a new fd or -1.
+            let open = unsafe { libc::memfd_create(c"t".as_ptr(), libc::MFD_ALLOW_SEALING) };
+            let error = take(open).err().unwrap().to_string();
+            assert!(error.contains("not sealed"), "{error}");
+        }
+        #[cfg(target_os = "macos")]
+        {
+            // Still linked to a path.
+            let (dir, file) = file_with(0o600);
+            let linked = std::os::fd::IntoRawFd::into_raw_fd(file);
+            let error = take(linked).err().unwrap().to_string();
+            assert!(error.contains("still linked"), "{error}");
+            // Unlinked, but readable by others.
+            let (dir2, file2) = file_with(0o644);
+            std::fs::remove_file(dir2.join("owlterm")).unwrap();
+            let loose = std::os::fd::IntoRawFd::into_raw_fd(file2);
+            let error = take(loose).err().unwrap().to_string();
+            assert!(error.contains("accessible to others"), "{error}");
+            std::fs::remove_dir_all(dir).unwrap();
+            std::fs::remove_dir_all(dir2).unwrap();
+        }
         // No memfd at all (a file in a tmpfs has seals too, but not
         // these), and no fd at all.
         let (dir, file) = file_with(0o600);
@@ -496,7 +734,12 @@ mod tests {
         // Executable by its mode, but no program.
         let (other, _) = file_with(0o700);
         std::fs::write(other.join("owlterm"), [0x7f, 1, 2, 3]).unwrap();
-        let no_program = File::open(other.join("owlterm")).unwrap();
+        let no_program = Binary {
+            #[cfg(target_os = "linux")]
+            file: File::open(other.join("owlterm")).unwrap(),
+            #[cfg(target_os = "macos")]
+            path: other.join("owlterm"),
+        };
         let error = exec(&no_program, &memfd, &state);
         assert!(error.to_string().contains("starting the installed owlterm"));
         for fd in [listener.as_raw_fd(), lock.as_raw_fd(), memfd.as_raw_fd()] {
