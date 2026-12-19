@@ -19,6 +19,25 @@ pub struct Config {
     pub scrollback: Scrollback,
     pub cursor: Cursor,
     pub remote: Remote,
+    pub keyboard: Keyboard,
+}
+
+#[derive(Deserialize, Debug, Default)]
+#[serde(deny_unknown_fields, default)]
+pub struct Keyboard {
+    /// Whether Option acts as Alt/Meta instead of composing layout characters
+    /// on macOS.
+    pub option_as_alt: Option<OptionAsAlt>,
+}
+
+#[derive(Deserialize, Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum OptionAsAlt {
+    #[default]
+    None,
+    Left,
+    Right,
+    Both,
 }
 
 #[derive(Deserialize, Debug, Default)]
@@ -417,5 +436,20 @@ mod tests {
         assert_eq!(config.window.opacity, Some(0.8));
         assert_eq!(config.window.blur, Some(true));
         assert!(Config::parse("[window]\nblur = 1\n").is_err());
+    }
+
+    #[test]
+    fn keyboard_option_as_alt_parses() {
+        assert_eq!(Config::parse("").unwrap().keyboard.option_as_alt, None);
+        for (raw, expected) in [
+            ("none", OptionAsAlt::None),
+            ("left", OptionAsAlt::Left),
+            ("right", OptionAsAlt::Right),
+            ("both", OptionAsAlt::Both),
+        ] {
+            let cfg = Config::parse(&format!("[keyboard]\noption_as_alt = \"{raw}\"\n")).unwrap();
+            assert_eq!(cfg.keyboard.option_as_alt, Some(expected));
+        }
+        assert!(Config::parse("[keyboard]\noption_as_alt = \"invalid\"\n").is_err());
     }
 }

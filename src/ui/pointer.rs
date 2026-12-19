@@ -334,10 +334,16 @@ impl AppCore {
         let Some(cell) = self.cell_at(pos) else {
             return;
         };
-        // Ctrl+click opens the link, and the program does not see it.
+        // Cmd+click (macOS) or Ctrl+click (Linux) opens the link, and the
+        // program does not see it.
         self.update_hover(platform);
+        let open_mod = if cfg!(target_os = "macos") {
+            mods.logo
+        } else {
+            mods.ctrl
+        };
         if button == MouseButton::Left
-            && mods.ctrl
+            && open_mod
             && let Some((_, link)) = &self.pointer.hover
         {
             if let Err(e) = links::open(&link.target) {
@@ -411,6 +417,7 @@ impl AppCore {
         }
     }
 
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn reset_pointer(&mut self, mods: Mods) {
         self.pointer_cancel(mods);
         self.pointer = Pointer::default();

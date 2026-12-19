@@ -24,6 +24,7 @@ use crate::proto::{
 /// How often to look whether the config file changed: a stat call.
 pub const CONFIG_POLL: Duration = Duration::from_secs(1);
 /// How long a config file must stay unchanged before it is read.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 const RELOAD_DELAY: Duration = Duration::from_millis(50);
 
 /// A blinking cursor's half period, and how long it blinks after the
@@ -34,6 +35,7 @@ const BLINK_FOR: Duration = Duration::from_secs(5);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TimerKind {
     Blink,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     ConfigReload,
     Autoscroll,
 }
@@ -153,6 +155,7 @@ pub struct AppCore {
     blink: Blink,
     /// `window.blur`: blur what shows through a translucent background.
     blur_wanted: bool,
+    option_as_alt: config::OptionAsAlt,
     /// The config file as last read, to see when it changes.
     config_stamp: Option<config::Stamp>,
     /// When to read the config, once it stops changing.
@@ -217,6 +220,7 @@ impl AppCore {
             focused: false,
             blink: Blink::default(),
             blur_wanted: config.window.blur.unwrap_or(false),
+            option_as_alt: config.keyboard.option_as_alt.unwrap_or_default(),
             config_stamp: init.config.stamp,
             reload_at: None,
             config_problems: init.config.problems,
@@ -242,6 +246,33 @@ impl AppCore {
             exit_after_screenshot: init.exit_after_screenshot,
             exit: false,
         })
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn option_as_alt(&self) -> config::OptionAsAlt {
+        self.option_as_alt
+    }
+
+    /// Focused cursor cell rectangle in top-left logical window pixels, for
+    /// positioning IME and accent popovers.
+    #[cfg(target_os = "macos")]
+    pub fn cursor_rect_logical(&self) -> (f64, f64, f64, f64) {
+        let scale = self.scale.max(0.1);
+        let cw = f64::from(self.glyphs.cell_w) / scale;
+        let ch = f64::from(self.glyphs.cell_h) / scale;
+        let pad = f64::from(self.padding);
+        let top = f64::from(self.top()) / scale;
+        if let Some(layout) = &self.layout
+            && let Some(focused) = layout.focused
+            && let Some(rect) = layout.panes.iter().find(|r| r.id == focused)
+            && let Some(screen) = self.screens.get(&focused)
+            && let Some(cursor) = screen.cursor
+        {
+            let x = pad + f64::from(rect.x + cursor.col) * cw;
+            let y = top + pad + f64::from(rect.y + cursor.row) * ch;
+            return (x, y, cw, ch);
+        }
+        (pad, top + pad, cw, ch)
     }
 
     pub fn send(&self, msg: ClientMsg) {
@@ -434,6 +465,7 @@ impl AppCore {
         );
     }
 
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn on_frame(&mut self, platform: &mut impl Platform) {
         self.frame_pending = false;
         if self.dirty {
@@ -525,6 +557,21 @@ impl AppCore {
                     self.send(ClientMsg::Copy);
                 }
                 Shortcut::Paste => platform.paste(),
+                Shortcut::Search => self.send(ClientMsg::Key(KeyInput {
+                    key: proto::Key::Char('f'),
+                    shifted: Some('F'),
+                    keypad: false,
+                    mods: Mods {
+                        ctrl: true,
+                        shift: true,
+                        alt: false,
+                        logo: false,
+                        caps_lock: false,
+                        num_lock: false,
+                    },
+                    action: KeyAction::Press,
+                    text: String::new(),
+                })),
             }
             return;
         }
@@ -538,6 +585,7 @@ impl AppCore {
         }
     }
 
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn on_paste(&self, text: String) {
         self.send(ClientMsg::Paste(text));
     }
@@ -664,6 +712,7 @@ impl AppCore {
 
     /// Reloads the config once saves have settled: an editor may write
     /// the file in steps, each a change.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn on_config_touched(&mut self, platform: &mut impl Platform) {
         let waiting = self.reload_at.is_some();
         self.reload_at = Some(Instant::now() + RELOAD_DELAY);
@@ -723,6 +772,7 @@ impl AppCore {
         self.palette = Palette::new(&config.term());
         self.alpha = alpha(config);
         self.blur_wanted = config.window.blur.unwrap_or(false);
+        self.option_as_alt = config.keyboard.option_as_alt.unwrap_or_default();
         self.cursor_shape = config.cursor_shape();
         self.cursor_blink = config.cursor.blink.unwrap_or(false);
         self.mark = config.mark();

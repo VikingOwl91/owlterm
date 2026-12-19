@@ -119,7 +119,6 @@ impl Paths {
 
     /// A private instance for one window, removed when its daemon exits.
     #[cfg(feature = "ui")]
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn standalone() -> Self {
         let dir = runtime_dir().join(format!("window-{}", std::process::id()));
         Self::new(Some(dir.join("owlterm.sock")))

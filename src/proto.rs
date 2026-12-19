@@ -19,7 +19,7 @@ pub const PROTOCOL: u16 = 16;
 /// same panes.
 pub const SESSIONS: u16 = 10;
 /// The first protocol with `Switch`.
-#[cfg_attr(not(all(feature = "ui", target_os = "linux")), allow(dead_code))]
+#[cfg_attr(not(feature = "ui"), allow(dead_code))]
 pub const SWITCH: u16 = 11;
 /// The first protocol with `Watch`.
 pub const WATCH: u16 = 12;

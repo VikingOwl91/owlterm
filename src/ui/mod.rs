@@ -1,12 +1,15 @@
 //! Window UI entry point: connects to the daemon, spawns the network thread,
 //! and hands off to the platform window backend.
 
-#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
-
 mod app;
 mod config;
 mod fonts;
 mod host;
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(all(test, not(target_os = "macos")))]
+#[path = "macos/keyboard.rs"]
+mod macos_keyboard;
 mod net;
 mod pointer;
 mod render;
@@ -14,21 +17,15 @@ mod shortcuts;
 #[cfg(target_os = "linux")]
 mod wayland;
 
-#[cfg(target_os = "linux")]
 use std::ffi::OsString;
 
 use anyhow::Result;
-#[cfg(target_os = "linux")]
 use tokio::sync::mpsc;
 
 use crate::UiArgs;
-#[cfg(target_os = "linux")]
 use crate::client;
-#[cfg(target_os = "linux")]
 use crate::proto::{self, ClientMsg, SessionId};
-use crate::transport::Paths;
-#[cfg(target_os = "linux")]
-use crate::transport::{Conn, Target};
+use crate::transport::{Conn, Paths, Target};
 
 pub const APP_ID: &str = "dev.owlterm.Owlterm";
 
@@ -36,7 +33,6 @@ pub const APP_ID: &str = "dev.owlterm.Owlterm";
 pub const FONT_SIZE: f32 = 16.0;
 
 /// The session `owlterm attach` asked for, or the one detached last.
-#[cfg(target_os = "linux")]
 async fn pick_session(conn: &mut Conn, wanted: Option<SessionId>) -> Result<SessionId> {
     let sessions = client::sessions(conn).await?;
     let found = match wanted {
@@ -55,13 +51,11 @@ async fn pick_session(conn: &mut Conn, wanted: Option<SessionId>) -> Result<Sess
 
 /// Tells the daemon that the window goes, when it does: at its end, and
 /// when something ended it before, as a compositor that left.
-#[cfg(target_os = "linux")]
 struct Goodbye<'a> {
     rt: &'a tokio::runtime::Runtime,
     current: net::Current,
 }
 
-#[cfg(target_os = "linux")]
 impl Drop for Goodbye<'_> {
     fn drop(&mut self) {
         self.rt.block_on(self.current.close());
@@ -69,17 +63,17 @@ impl Drop for Goodbye<'_> {
 }
 
 pub fn run(paths: Paths, args: UiArgs) -> Result<()> {
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = (paths, args);
         anyhow::bail!("window UI is not implemented for this platform yet")
     }
-    #[cfg(target_os = "linux")]
-    run_linux(paths, args)
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    run_platform(paths, args)
 }
 
-#[cfg(target_os = "linux")]
-fn run_linux(paths: Paths, args: UiArgs) -> Result<()> {
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn run_platform(paths: Paths, args: UiArgs) -> Result<()> {
     let command = if args.exec.is_empty() {
         args.trailing
     } else {
@@ -93,10 +87,14 @@ fn run_linux(paths: Paths, args: UiArgs) -> Result<()> {
     if standalone && args.attach.is_some() {
         anyhow::bail!("attach opens a session as it is, without a command or a directory");
     }
-    let wl = match args.attach {
+    #[cfg(target_os = "linux")]
+    let prepared = match args.attach {
         None => Some(wayland::prepare()?),
         Some(_) => None,
     };
+    #[cfg(target_os = "macos")]
+    let prepared = macos::prepare()?;
+
     let mut notices = Vec::new();
     let paths = if !standalone {
         if matches!(args.conn.target(&paths), Target::Unix(_))
@@ -164,13 +162,16 @@ fn run_linux(paths: Paths, args: UiArgs) -> Result<()> {
         notices.push("Older daemon: windows share panes until it restarts".to_owned());
     }
 
+    #[cfg(target_os = "linux")]
     let (ui_tx, ui_rx, ping_rx) = wayland::make_ui_channel()?;
+    #[cfg(target_os = "macos")]
+    let (ui_tx, ui_rx) = macos::make_ui_channel()?;
+
     let (net_tx, net_rx) = mpsc::unbounded_channel::<ClientMsg>();
     std::thread::Builder::new()
         .name("owlterm-net".into())
         .spawn(move || runtime.block_on(net::network(conn, target, ui_tx, net_rx, current)))?;
 
-    let wl = wl.map_or_else(wayland::prepare, Ok)?;
     let loaded = config::Config::load();
     let init = app::Init {
         config: loaded,
@@ -184,9 +185,21 @@ fn run_linux(paths: Paths, args: UiArgs) -> Result<()> {
         screenshot: args.screenshot,
         exit_after_screenshot: args.exit_after_screenshot,
     };
-    let opts = wayland::WindowOpts {
-        app_id: args.app_id,
-        title: args.title.unwrap_or_else(|| "owlterm".to_owned()),
-    };
-    wayland::run_loop(wl, init, ui_rx, ping_rx, opts)
+
+    #[cfg(target_os = "linux")]
+    {
+        let wl = prepared.map_or_else(wayland::prepare, Ok)?;
+        let opts = wayland::WindowOpts {
+            app_id: args.app_id,
+            title: args.title.unwrap_or_else(|| "owlterm".to_owned()),
+        };
+        wayland::run_loop(wl, init, ui_rx, ping_rx, opts)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let opts = macos::WindowOpts {
+            title: args.title.unwrap_or_else(|| "owlterm".to_owned()),
+        };
+        macos::run_loop(prepared, init, ui_rx, opts)
+    }
 }
