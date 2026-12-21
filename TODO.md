@@ -1,6 +1,6 @@
 # TODO
 
-What is open, as of 2026-12-13. Fixes come first, then features by area. Nothing
+What is open, as of 2026-12-21. Fixes come first, then features by area. Nothing
 under [Features](#features) is scheduled: pick an area before starting one.
 
 Remove an item in the commit that finishes it. What users should know about
@@ -45,11 +45,16 @@ missing things is in [docs/limits.md](docs/limits.md).
   daemon.
 - [ ] That a window opens no more links than keys were pressed in it. The key
   that opens one is tested, the limit is not.
+- [ ] macOS UI on real Intel and Apple Silicon hardware: international keyboard
+  layouts, `keyboard.option_as_alt`, IME and dead keys, Retina scaling,
+  `NSVisualEffectView` blur, `Owlterm.app` login-shell startup and `daemon reload`.
 
 ## Project
 
 - [ ] The test of an output with a scale does not run on GitHub: the cage 0.1.5 of
   Ubuntu 24.04 ends when it is given one. It runs once the job has a newer cage.
+- [ ] Mention supported terminal protocols (kitty keyboard, styled underlines,
+  OSC 8/52) in `README.md` so they are visible before opening `docs/programs.md`.
 
 ## Features
 
@@ -80,11 +85,16 @@ missing things is in [docs/limits.md](docs/limits.md).
 - [ ] Progress (OSC 9;4)
 - [ ] Light or dark theme queries (`CSI ? 996 n`, mode 2031)
 - [ ] Grapheme clusters (mode 2027)
-- [ ] Maybe: in-band resize (mode 2048), kitty graphics, sixel
+- [ ] Maybe: in-band resize (mode 2048), pointer shapes (OSC 22), text sizing
+  (OSC 66), kitty graphics (needs daemon-side image storage and cached wire
+  transfer), sixel
 
 ### Looks
 
 - [ ] Colours for the cursor and the selection, built-in light and dark palettes
+- [ ] Named themes (e.g. reading `owlnest` theme TOMLs, or optional
+  `owlkit::theme` if split from its `ui` feature)
+- [ ] An app icon (`AppIcon.icns`) for `Owlterm.app`
 - [ ] A switch for bold text in bright colours (always on now), minimum contrast
 - [ ] Own bold and italic families, a fallback list, line height, baseline offset
 - [ ] Box-drawing characters that join between cells
@@ -94,7 +104,7 @@ missing things is in [docs/limits.md](docs/limits.md).
 
 ### Attention
 
-- [ ] Marking panes that want attention (bell, OSC 9, OSC 777, OSC 133)
+- [ ] Marking panes that want attention (bell, OSC 9, OSC 99, OSC 777, OSC 133)
 - [ ] Notifications when no window is in use
 
 ### Scripting
