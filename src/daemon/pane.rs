@@ -1316,9 +1316,12 @@ impl Pane {
                 if dim {
                     out.flags |= proto::FLAG_DIM;
                 }
-                if cell
-                    .flags
-                    .intersects(Flags::HIDDEN | Flags::WIDE_CHAR_SPACER)
+                // The engine keeps a tab in the cell it started in, for copying.
+                // Some fonts have a glyph for it.
+                if cell.c == '\t'
+                    || cell
+                        .flags
+                        .intersects(Flags::HIDDEN | Flags::WIDE_CHAR_SPACER)
                 {
                     out.ch = ' ';
                 }
@@ -2548,6 +2551,16 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn tabs_are_blank_on_screen_and_copied_as_tabs() {
+        let pane = pane_showing("\\tgo\\tx", "x").await;
+        let row: String = pane.snapshot().cells[..20].iter().map(|c| c.ch).collect();
+        assert_eq!(row, format!("{:8}{:8}{:4}", "", "go", "x"));
+        assert_eq!(pane.text(), "        go      x\n");
+        pane.select(SelectionType::Lines, 0, 0, false);
+        assert_eq!(pane.selection_text().as_deref(), Some("\tgo\tx\n"));
     }
 
     #[tokio::test]
