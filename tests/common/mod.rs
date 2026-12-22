@@ -20,6 +20,7 @@ use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 /// How long anything may take: a command to finish, a screen to show a
@@ -65,8 +66,8 @@ pub struct Done {
 pub struct Running {
     child: std::process::Child,
     name: String,
-    stdout: std::thread::JoinHandle<String>,
-    stderr: std::thread::JoinHandle<String>,
+    stdout: mpsc::Receiver<String>,
+    stderr: mpsc::Receiver<String>,
 }
 
 impl Running {
@@ -76,7 +77,8 @@ impl Running {
     }
 
     /// Waits for its end and collects what it printed. One that hangs is
-    /// killed, and the test fails.
+    /// killed, and the test fails. So it does if the output stays open: a
+    /// process that goes on has it then.
     pub fn ends(mut self) -> Done {
         let deadline = Instant::now() + PATIENCE;
         let status = loop {
@@ -90,11 +92,16 @@ impl Running {
             }
             std::thread::sleep(Duration::from_millis(2));
         };
+        let printed = |output: mpsc::Receiver<String>| {
+            output.recv_timeout(PATIENCE).unwrap_or_else(|_| {
+                panic!("owlterm {} ended, but its output stays open", self.name)
+            })
+        };
         Done {
             ok: status.success(),
             code: status.code(),
-            stdout: self.stdout.join().unwrap(),
-            stderr: self.stderr.join().unwrap(),
+            stdout: printed(self.stdout),
+            stderr: printed(self.stderr),
         }
     }
 }
@@ -205,7 +212,7 @@ impl Scratch {
             cmd.arg("--no-quic");
         }
         cmd.args(flags).stdout(log.try_clone().unwrap()).stderr(log);
-        let mut child = cmd.spawn().unwrap();
+        let mut child = spawn(&mut cmd).unwrap();
         eventually("the daemon to listen", || {
             if let Some(status) = child.try_wait().unwrap() {
                 panic!("the daemon left ({status}): {}", self.daemon_log());
@@ -246,16 +253,8 @@ impl Scratch {
     pub fn daemons(&self) -> Vec<u32> {
         let socket = self.socket();
         let socket = socket.to_string_lossy();
-        let Ok(out) = Command::new("ps")
-            .args(["-ww", "-axo", "pid=,args="])
-            .output()
-        else {
-            return Vec::new();
-        };
-        if !out.status.success() {
-            return Vec::new();
-        }
-        String::from_utf8_lossy(&out.stdout)
+        ps(&["-ww", "-axo", "pid=,args="])
+            .unwrap_or_default()
             .lines()
             .filter_map(|line| {
                 let (pid, args) = line.trim_start().split_once(char::is_whitespace)?;
@@ -355,7 +354,7 @@ impl Scratch {
             .process_group(0)
             .stdout(log.try_clone().unwrap())
             .stderr(log);
-        let mut cage = cmd.spawn().expect("cage is installed");
+        let mut cage = spawn(&mut cmd).expect("cage is installed");
         let run = self.dir.join("run");
         let name = eventually("the compositor's display", || {
             if let Some(status) = cage.try_wait().unwrap() {
@@ -379,7 +378,7 @@ impl Scratch {
         // between two keys typed, and misses the first of the next.
         let mut hold = display.wtype();
         hold.args(["-s", "600000", ""]);
-        display.keyboard = Some(hold.spawn().expect("wtype is installed"));
+        display.keyboard = Some(spawn(&mut hold).expect("wtype is installed"));
         display
     }
 
@@ -607,7 +606,7 @@ impl Display<'_> {
             .stdout(out.try_clone().unwrap())
             .stderr(out);
         Window {
-            child: cmd.spawn().unwrap(),
+            child: spawn(&mut cmd).unwrap(),
             log,
         }
     }
@@ -712,7 +711,7 @@ impl Display<'_> {
         // goes takes its keys along, so ending wtype lets go of this one.
         let mut cmd = self.wtype();
         cmd.args(["-M", held, "-s", "600000"]);
-        let mut wtype = cmd.spawn().unwrap();
+        let mut wtype = spawn(&mut cmd).unwrap();
         during();
         let _ = wtype.kill();
         let _ = wtype.wait();
@@ -725,7 +724,7 @@ impl Display<'_> {
     pub fn held(&self, held: &str, key: &str) -> Held {
         let mut cmd = self.wtype();
         cmd.args(["-M", held, "-k", key, "-k", key, "-s", "600000"]);
-        Held(cmd.spawn().unwrap())
+        Held(spawn(&mut cmd).unwrap())
     }
 
     /// Waits until keys reach `pane`, which the window with the keyboard
@@ -829,16 +828,7 @@ pub fn runs(pid: u32) -> bool {
 /// Whether a process `pid` is there and has not ended.
 #[cfg(target_os = "macos")]
 pub fn runs(pid: u32) -> bool {
-    let Ok(out) = Command::new("ps")
-        .args(["-p", &pid.to_string(), "-o", "state="])
-        .output()
-    else {
-        return false;
-    };
-    if !out.status.success() {
-        return false;
-    }
-    let state = String::from_utf8_lossy(&out.stdout);
+    let state = ps(&["-p", &pid.to_string(), "-o", "state="]).unwrap_or_default();
     let state = state.trim();
     !state.is_empty() && !state.starts_with('Z')
 }
@@ -861,17 +851,29 @@ pub fn finish(cmd: Command, name: &str) -> Done {
     start(cmd, name).ends()
 }
 
+/// Starts `cmd`. Every process of these tests starts here, one at a time:
+/// macOS has no pipe2, so a pipe is open to other processes for a moment
+/// before it is close-on-exec. A daemon started in that moment by another
+/// thread keeps the pipe, and who reads it waits for as long as it runs.
+fn spawn(cmd: &mut Command) -> std::io::Result<Child> {
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+    let _guard = ONE_AT_A_TIME.lock().unwrap();
+    cmd.spawn()
+}
+
 /// Starts `cmd`, with what it prints collected for its end.
 fn start(mut cmd: Command, name: &str) -> Running {
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = cmd.spawn().unwrap();
+    let mut child = spawn(&mut cmd).unwrap();
     // Read while it runs: a full pipe would stop it.
     let read = |mut from: Box<dyn Read + Send>| {
+        let (printed, output) = mpsc::channel();
         std::thread::spawn(move || {
             let mut text = String::new();
             let _ = from.read_to_string(&mut text);
-            text
-        })
+            let _ = printed.send(text);
+        });
+        output
     };
     let stdout = read(Box::new(child.stdout.take().unwrap()));
     let stderr = read(Box::new(child.stderr.take().unwrap()));
@@ -883,6 +885,19 @@ fn start(mut cmd: Command, name: &str) -> Running {
     }
 }
 
+/// What `ps` prints, if it finds anything.
+#[cfg(target_os = "macos")]
+fn ps(args: &[&str]) -> Option<String> {
+    let mut cmd = Command::new("ps");
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let out = spawn(&mut cmd).ok()?.wait_with_output().ok()?;
+    let printed = String::from_utf8_lossy(&out.stdout).into_owned();
+    out.status.success().then_some(printed)
+}
+
 #[cfg(target_os = "linux")]
 fn processes() -> impl Iterator<Item = u32> {
     let entries = std::fs::read_dir("/proc").unwrap();
@@ -891,11 +906,8 @@ fn processes() -> impl Iterator<Item = u32> {
 
 #[cfg(target_os = "macos")]
 fn processes() -> impl Iterator<Item = u32> {
-    let out = Command::new("ps")
-        .args(["-axo", "pid="])
-        .output()
-        .expect("ps runs");
-    String::from_utf8_lossy(&out.stdout)
+    ps(&["-axo", "pid="])
+        .expect("ps runs")
         .lines()
         .filter_map(|line| line.trim().parse().ok())
         .collect::<Vec<_>>()
@@ -911,14 +923,10 @@ fn parent_of(pid: u32) -> Option<u32> {
 
 #[cfg(target_os = "macos")]
 fn parent_of(pid: u32) -> Option<u32> {
-    let out = Command::new("ps")
-        .args(["-p", &pid.to_string(), "-o", "ppid="])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    String::from_utf8_lossy(&out.stdout).trim().parse().ok()
+    ps(&["-p", &pid.to_string(), "-o", "ppid="])?
+        .trim()
+        .parse()
+        .ok()
 }
 
 fn kill(pid: u32) {
