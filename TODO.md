@@ -26,6 +26,9 @@ missing things is in [docs/limits.md](docs/limits.md).
   of all tests under load: after 2 seconds the pane showed 4 of 30 lines. The
   cause is unknown. Showing the 30 lines alone did not fail in 15000 runs, 48 at
   a time: it takes more than that step.
+- [ ] Combining characters (`cell.zerowidth()`) are dropped when building the
+  wire `Cell` in `src/daemon/pane.rs`, so decomposed accents and emoji
+  ZWJ/VS16 sequences lose their trailing codepoints.
 
 ## To test
 
@@ -77,6 +80,8 @@ missing things is in [docs/limits.md](docs/limits.md).
 - [ ] Primary selection and middle-click paste
 - [ ] A mark for the link under the vi cursor, and showing where an OSC 8 link
   leads
+- [ ] Kitty keyboard protocol base-layout key (flag 4 third field, for
+  physical key bindings on QWERTZ and non-Latin layouts)
 
 ### Terminal standards
 
@@ -86,14 +91,14 @@ missing things is in [docs/limits.md](docs/limits.md).
 - [ ] Light or dark theme queries (`CSI ? 996 n`, mode 2031)
 - [ ] Grapheme clusters (mode 2027)
 - [ ] Maybe: in-band resize (mode 2048), pointer shapes (OSC 22), text sizing
-  (OSC 66), kitty graphics (needs daemon-side image storage and cached wire
-  transfer), sixel
+  (OSC 66), clipboard (OSC 5522), kitty graphics (needs daemon-side image
+  storage and cached wire transfer), sixel
 
 ### Looks
 
 - [ ] Colours for the cursor and the selection, built-in light and dark palettes
 - [ ] Named themes (e.g. reading `owlnest` theme TOMLs, or optional
-  `owlkit::theme` if split from its `ui` feature)
+  `owlkit::theme` if split from its `ui` feature with a 16-colour ANSI table)
 - [ ] An app icon (`AppIcon.icns`) for `Owlterm.app`
 - [ ] A switch for bold text in bright colours (always on now), minimum contrast
 - [ ] Own bold and italic families, a fallback list, line height, baseline offset
