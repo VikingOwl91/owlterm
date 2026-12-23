@@ -25,11 +25,41 @@ can run it again at any time.
   it is reached at with `--address IP`.
 - A firewall is never changed. If nothing answers, you get the rule to add.
 - A daemon that is already running stays as it is, with its shells.
-- The daemon doesn't start again by itself when the server does: run the command
-  again. When you log out of a server with systemd, its socket goes away, and on some
-  systems the daemon too, unless `loginctl enable-linger` was run there.
+- On a server with systemd the daemon [starts again after a reboot](#after-a-reboot)
+  and stays when you log out. Elsewhere, run the command again after a reboot.
 
 The name works wherever `--quic` does, as for `owlterm attach` and `owlterm ctl`.
+
+### After a reboot
+
+`owlterm setup` makes the daemon a systemd service of your user on the server. Shells
+don't survive a reboot, but the daemon is back without anyone logging in, and paired
+computers get in as before. By hand, on the server:
+
+```sh
+owlterm daemon enable --listen-quic 192.0.2.10:7271    # start at boot, and now if none runs
+owlterm daemon disable                                 # no longer start at boot
+```
+
+- **A daemon that is already running** keeps its shells and its address. The service
+  takes over at the next boot. Until then a logout can still end that daemon on systems
+  that end all programs of a login.
+- **It needs lingering**, which lets your services run while you are not logged in.
+  Most systems let you turn it on yourself, and setup does. If not, the daemon is
+  started as on a server without systemd, and setup names the command for an
+  administrator: `sudo loginctl enable-linger USER`.
+- **`owlterm daemon reload`** works as always and keeps the shells.
+- **After `owlterm daemon stop`** it stays off until the next boot.
+  `systemctl --user start owlterm` starts it before that.
+- **If it crashes** or its address isn't there yet at boot, systemd tries again every
+  five seconds. Its log is in `journalctl --user -u owlterm`.
+- **`owlterm daemon disable`** leaves a running daemon and lingering as they are.
+  `loginctl disable-linger` turns lingering off; the service's daemon then ends, with
+  its shells, when you log out.
+
+The service is `~/.config/systemd/user/owlterm.service`. It keeps the options given to
+`owlterm daemon enable`, such as `--shell`. To change them or the address, stop the
+daemon and enable it again.
 
 ## Connecting
 

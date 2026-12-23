@@ -16,6 +16,8 @@ owlterm daemon start     # start in the background
 owlterm daemon status    # is it running, and with which panes?
 owlterm daemon reload    # switch to a newly installed owlterm
 owlterm daemon stop      # exit, and end every shell
+owlterm daemon enable    # start at every boot (Linux with systemd)
+owlterm daemon disable   # no longer do that
 owlterm daemon           # run in the foreground
 ```
 
@@ -32,7 +34,8 @@ owlterm daemon           # run in the foreground
 | `-e CMD...` | run `CMD` in the first pane |
 
 These count when the daemon starts. `daemon start` leaves a daemon that is already
-running as it is, and says so.
+running as it is, and says so. `daemon enable` takes them too, for the
+[service it sets up](remote.md#after-a-reboot).
 
 ## Updating with `daemon reload`
 
@@ -92,6 +95,7 @@ local socket. Over QUIC on the same machine, only `ctl` has been tried.
 | `quic-cert.der`, `quic-key.der`, `paired`, `trusted/` in `$XDG_DATA_HOME/owlterm` | the same, usually in `~/.local/share` |
 | `$XDG_RUNTIME_DIR/owlterm/window-<PID>/` | private daemon of an `-e` or `--cwd` window |
 | `$XDG_STATE_HOME/owlterm/daemon.log` | log of a background daemon, usually in `~/.local/state` |
+| `~/.config/systemd/user/owlterm.service` | from `daemon enable`; its log is in `journalctl --user -u owlterm` |
 
 `N` is the oldest protocol the build speaks, currently 9. Without
 `XDG_RUNTIME_DIR`, macOS tries `$TMPDIR/owlterm` when it is short enough for
