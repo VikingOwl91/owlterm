@@ -189,6 +189,33 @@ impl Scratch {
         cmd
     }
 
+    /// Installs owlterm in this test's directory, over the one that is
+    /// there: the same program as another file, as an update leaves it.
+    pub fn installs(&self) {
+        self.installs_file(env!("CARGO_BIN_EXE_owlterm").as_ref());
+    }
+
+    /// The same with `file` as the program.
+    pub fn installs_file(&self, file: &std::path::Path) {
+        let new = self.file("installed.new");
+        std::fs::copy(file, &new).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::rename(new, self.file("installed")).unwrap();
+    }
+
+    /// The windows that run the owlterm installed last, by their processes.
+    #[cfg(target_os = "linux")]
+    pub fn updated(&self) -> Vec<u32> {
+        let installed = self.file("installed");
+        processes()
+            .filter(|pid| {
+                let exe = std::fs::read_link(format!("/proc/{pid}/exe"));
+                exe.is_ok_and(|exe| exe == installed) && runs(*pid)
+            })
+            .collect()
+    }
+
     /// Runs owlterm with `args` to its end.
     pub fn run(&self, args: &[&str]) -> Done {
         self.starts(args).ends()
@@ -598,13 +625,24 @@ impl Display<'_> {
         self.window_with(&[], args)
     }
 
+    /// The same, of the owlterm that `Scratch::installs` put there.
+    pub fn installed(&self, args: &[&str]) -> Window {
+        let program = self.scratch.file("installed");
+        let mut cmd = self.scratch.command(program.to_str().unwrap());
+        cmd.arg("--socket").arg(self.scratch.socket());
+        self.opens(cmd, &[], args)
+    }
+
     /// The same, with `env` in its environment: names and values.
     pub fn window_with(&self, env: &[(&str, &str)], args: &[&str]) -> Window {
+        self.opens(self.scratch.owlterm(), env, args)
+    }
+
+    fn opens(&self, mut cmd: Command, env: &[(&str, &str)], args: &[&str]) -> Window {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
         let log = self.scratch.dir.join(format!("window-{n}.out"));
         let out = std::fs::File::create(&log).unwrap();
-        let mut cmd = self.scratch.owlterm();
         cmd.env("WAYLAND_DISPLAY", &self.name)
             .envs(env.iter().copied())
             .args(args)

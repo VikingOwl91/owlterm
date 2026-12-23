@@ -89,6 +89,10 @@ pub struct UiArgs {
     /// Fixed window title, which programs in the terminal cannot change.
     #[arg(long)]
     pub title: Option<String>,
+    /// Go on for a window of an older owlterm, which says on stdin what it
+    /// shows. Set by that window after an update, never by hand.
+    #[arg(long, hide = true)]
+    pub take_over: bool,
     /// Set by `owlterm attach`: the session to show, or None for the one
     /// detached last.
     #[arg(skip)]

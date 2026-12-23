@@ -55,6 +55,12 @@ pub enum NetEvent {
     /// This window asked for its session again, after the daemon replaced
     /// itself or the connection was lost: the answer is on its way.
     Rejoined,
+    /// A daemon this window is connected to has replaced itself, and the
+    /// connection to it stands again.
+    Reloaded,
+    /// What became of the process that was to go on for this window: it
+    /// shows the session, or why it does not.
+    Succeeded(Result<(), String>),
     /// The window shows another daemon from now on: one elsewhere that it
     /// visits, on `host` if that is another machine, or its own again.
     Moved {
@@ -66,19 +72,64 @@ pub enum NetEvent {
 
 /// The QUIC connection a window has now: its first, or the one to the
 /// daemon that came out of the last reload. None over a Unix socket.
+/// And what the window shows through its connection.
 #[derive(Clone, Default)]
-pub struct Current(Arc<Mutex<Option<(quinn::Endpoint, quinn::Connection)>>>);
+pub struct Current {
+    quic: Arc<Mutex<Option<(quinn::Endpoint, quinn::Connection)>>>,
+    shown: Arc<Mutex<Option<Shown>>>,
+}
+
+/// What a window shows: a session of a daemon, and on a visit the session
+/// here that waits behind it.
+#[derive(Clone)]
+pub struct Shown {
+    pub target: Target,
+    /// The machine of the daemon, if that is another one.
+    pub host: Option<String>,
+    /// None until the daemon has named it.
+    pub session: Option<SessionId>,
+    home: Option<watch::Receiver<SessionId>>,
+}
+
+impl Shown {
+    pub fn home(&self) -> Option<SessionId> {
+        self.home.as_ref().map(|session| *session.borrow())
+    }
+}
 
 impl Current {
-    pub fn new(conn: &Conn) -> Self {
+    pub fn new(conn: &Conn, target: &Target, host: Option<String>, home: Option<&Home>) -> Self {
         let current = Self::default();
         current.is(conn);
+        current.shows(Shown {
+            target: target.clone(),
+            host,
+            session: None,
+            home: home.map(|home| home.session.clone()),
+        });
         current
     }
 
     fn is(&self, conn: &Conn) {
-        let mut current = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut current = self.quic.lock().unwrap_or_else(PoisonError::into_inner);
         *current = conn.quic.clone();
+    }
+
+    pub fn shown(&self) -> Option<Shown> {
+        let shown = self.shown.lock().unwrap_or_else(PoisonError::into_inner);
+        shown.clone()
+    }
+
+    fn shows(&self, now: Shown) {
+        let mut shown = self.shown.lock().unwrap_or_else(PoisonError::into_inner);
+        *shown = Some(now);
+    }
+
+    fn shows_session(&self, session: SessionId) {
+        let mut shown = self.shown.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(shown) = &mut *shown {
+            shown.session = Some(session);
+        }
     }
 
     /// Closes it and waits a moment for the close to go out: a QUIC peer
@@ -86,7 +137,10 @@ impl Current {
     /// and its session would not show as detached until then. A daemon
     /// that does not answer is not waited for.
     pub async fn close(&self) {
-        let current = self.0.lock().unwrap_or_else(PoisonError::into_inner).take();
+        let current = {
+            let mut quic = self.quic.lock().unwrap_or_else(PoisonError::into_inner);
+            quic.take()
+        };
         let Some((endpoint, conn)) = current else {
             return;
         };
@@ -127,10 +181,10 @@ const LISTEN: Duration = Duration::from_millis(250);
 const INPUT_LOST: &str = "Reconnected: what you typed meanwhile may be missing";
 
 /// What the window has told its daemon that the next one must hear too.
-#[derive(Default)]
-struct Said {
-    config: Option<TermConfig>,
-    size: Option<(u16, u16)>,
+#[derive(Default, Clone)]
+pub struct Said {
+    pub config: Option<TermConfig>,
+    pub size: Option<(u16, u16)>,
 }
 
 impl Said {
@@ -386,24 +440,56 @@ async fn listen(conn: &quinn::Connection, ask: &Notify, ui: &UiSender) {
 
 /// The session a window goes back to when it is done with a daemon
 /// elsewhere. Its connection stays open meanwhile, unread by the window: the
-/// session keeps its place, and does not count as detached.
-struct Home {
+/// session keeps its place, and does not count as detached. That daemon can
+/// replace itself meanwhile: then it is asked for the session again.
+pub struct Home {
     target: Target,
     session: watch::Receiver<SessionId>,
     kept: tokio::task::JoinHandle<()>,
 }
 
 impl Home {
-    fn new(conn: Conn, target: Target, session: SessionId) -> Self {
+    /// For a window that starts on a visit: connects to the daemon here and
+    /// asks for `session`, to come back to.
+    pub async fn open(
+        target: Target,
+        session: SessionId,
+        said: Said,
+        ui: UiSender,
+    ) -> anyhow::Result<Self> {
+        let conn = go(&target, Some(session), &said).await?;
+        Ok(Self::new(conn, target, session, said, ui))
+    }
+
+    fn new(conn: Conn, target: Target, session: SessionId, said: Said, ui: UiSender) -> Self {
         let (now, session) = watch::channel(session);
+        let here = target.clone();
         let kept = tokio::spawn(async move {
-            let Conn { mut rd, wr, .. } = conn;
-            // Closed with the reading end only.
-            let _wr = wr;
-            while let Ok(Some(msg)) = proto::read_msg::<_, ServerMsg>(&mut rd).await {
-                // An `owlterm attach` can switch it meanwhile.
-                if let ServerMsg::Session(id) = msg {
-                    now.send_replace(id);
+            // Both ends: it closes with them.
+            let mut conn = conn;
+            loop {
+                let mut reloading = false;
+                while let Ok(Some(msg)) = proto::read_msg::<_, ServerMsg>(&mut conn.rd).await {
+                    match msg {
+                        // An `owlterm attach` can switch it meanwhile.
+                        ServerMsg::Session(id) => {
+                            now.send_replace(id);
+                        }
+                        ServerMsg::Reloading => reloading = true,
+                        _ => {}
+                    }
+                }
+                if !reloading {
+                    return;
+                }
+                let session = *now.borrow();
+                // What is wrong with it is told on the way back.
+                let Ok(new) = rejoin(&here, session, &said).await else {
+                    return;
+                };
+                conn = new;
+                if !ui.send(NetEvent::Reloaded) {
+                    return;
                 }
             }
         });
@@ -475,7 +561,7 @@ async fn go(target: &Target, session: Option<SessionId>, said: &Said) -> anyhow:
 }
 
 /// Carries the window's connection until it is over. `leave` brings the
-/// window back from a daemon elsewhere.
+/// window back from a daemon elsewhere, to `home` if it starts there.
 pub async fn network(
     mut conn: Conn,
     mut target: Target,
@@ -483,11 +569,10 @@ pub async fn network(
     out: mpsc::UnboundedReceiver<ClientMsg>,
     mut leave: mpsc::UnboundedReceiver<()>,
     current: Current,
+    mut home: Option<Home>,
 ) {
     let mut outbox = Outbox::new(out);
     let mut session = None;
-    // Where to go back to, on a visit.
-    let mut home: Option<Home> = None;
     // The connection kept there, until the one that replaces it shows the
     // session: a window's own daemon ends when no window is left.
     let mut kept: Option<Home> = None;
@@ -509,7 +594,10 @@ pub async fn network(
                     Err(e) => return End::Connection(format!("connection lost: {e:#}")),
                 };
                 match msg {
-                    ServerMsg::Session(id) => session = Some(id),
+                    ServerMsg::Session(id) => {
+                        session = Some(id);
+                        current.shows_session(id);
+                    }
                     ServerMsg::Reloading => reloading = true,
                     // Only the daemon here has a say in where to connect to.
                     ServerMsg::Visit(place) => {
@@ -571,9 +659,17 @@ pub async fn network(
                     Ok(new) => {
                         let old = std::mem::replace(&mut conn, new);
                         let old_target = std::mem::replace(&mut target, there);
-                        home = Some(Home::new(old, old_target, here));
+                        let said = outbox.said.clone();
+                        let back = Home::new(old, old_target, here, said, ui.clone());
                         session = None;
                         current.is(&conn);
+                        current.shows(Shown {
+                            target: target.clone(),
+                            host: host.clone(),
+                            session: None,
+                            home: Some(back.session.clone()),
+                        });
+                        home = Some(back);
                         // Pressed too late for the last visit.
                         while leave.try_recv().is_ok() {}
                         let visiting = true;
@@ -664,7 +760,7 @@ pub async fn network(
                             Some(Ok(new)) => {
                                 conn = new;
                                 current.is(&conn);
-                                if !ui.send(NetEvent::Rejoined) {
+                                if !ui.send(NetEvent::Rejoined) || !ui.send(NetEvent::Reloaded) {
                                     return;
                                 }
                                 continue;
@@ -711,6 +807,12 @@ pub async fn network(
         session = Some(here);
         kept = Some(back);
         current.is(&conn);
+        current.shows(Shown {
+            target: target.clone(),
+            host: None,
+            session,
+            home: None,
+        });
         let moved = NetEvent::Moved {
             visiting: false,
             host: None,
@@ -814,7 +916,7 @@ mod tests {
         let (say, out) = mpsc::unbounded_channel();
         let (leave, left) = mpsc::unbounded_channel();
         let current = Current::default();
-        tokio::spawn(network(conn.unwrap(), target, ui, out, left, current));
+        tokio::spawn(network(conn.unwrap(), target, ui, out, left, current, None));
         Window {
             leave,
             listener,
@@ -869,6 +971,7 @@ mod tests {
         let typed = ClientMsg::Paste("typed".into());
         assert_eq!(said(&mut daemon).await, bytes(&typed));
         assert!(matches!(heard(&mut w.events).await, NetEvent::Rejoined));
+        assert!(matches!(heard(&mut w.events).await, NetEvent::Reloaded));
         // And it goes on as before.
         proto::write_msg(&mut daemon, &ServerMsg::Pong)
             .await
@@ -1176,7 +1279,7 @@ mod tests {
         let target = remote.target.clone();
         let (_leave, left) = mpsc::unbounded_channel();
         let current = Current::default();
-        tokio::spawn(network(conn.unwrap(), target, ui, out, left, current));
+        tokio::spawn(network(conn.unwrap(), target, ui, out, left, current, None));
         say.send(ClientMsg::Attach { cols: 80, rows: 24 }).unwrap();
         said(&mut daemon.rd).await;
         proto::write_msg(&mut daemon.wr, &ServerMsg::Session(7))
@@ -1257,7 +1360,7 @@ mod tests {
         let (_leave, left) = mpsc::unbounded_channel();
         let target = remote.target.clone();
         let current = Current::default();
-        tokio::spawn(network(conn.unwrap(), target, ui, out, left, current));
+        tokio::spawn(network(conn.unwrap(), target, ui, out, left, current, None));
 
         // Idle, it is asked now and then, and QUIC confirms that by itself.
         for _ in 0..2 {

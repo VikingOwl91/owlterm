@@ -48,6 +48,29 @@ session they showed before, and what you type in the meantime is sent afterwards
 Programs on the alternate screen, such as editors and pagers, are asked to redraw.
 When the new daemon answers, the command prints its pid and pane count.
 
+### Open windows
+
+On Linux an open window switches to the new owlterm after the reload, too: a new
+window opens on the same session and the old one closes. That happens once you use
+the window. The one you type `daemon reload` in switches at once, the others when
+they next get the keyboard, so that each stays on its workspace.
+
+The new window has the size, `--title`, `--app-id` and `--font-size` of the old one.
+It is maximized or full screen if that was, and has the text you copied there. One
+that shows a [daemon elsewhere](remote.md#in-the-window-you-are-in) shows it again,
+with your own session behind it.
+
+If the new owlterm doesn't start, the old window stays and says why at its top.
+
+These windows stay as they are:
+
+- windows opened by an owlterm from before this was added. Open a new window, close
+  the old one, and type `owlterm attach ID` in the new one. `owlterm ctl sessions`
+  lists the IDs
+- windows with no session of this daemon, as one opened with `--quic` and
+  `--new-window`, until the daemon they show reloads
+- windows on macOS. Close them and get them back with `owlterm attach`
+
 ### When it refuses
 
 The daemon runs the file it was started from, as it is on disk now, and takes no
@@ -71,6 +94,11 @@ The private daemons of `-e` and `--cwd` windows don't reload.
   right away, the remainder as it comes.
 - Input a program hasn't read within a second. The log says for which pane.
 - Possibly keys on their way to the daemon at the moment it lets its windows go.
+- Where a floating window was: Wayland lets no window choose its place. In a tiling
+  compositor the new window opens beside the old one and takes its tile when that
+  closes. Rules for a single window, such as one you pinned by hand, are lost.
+- Messages at the top of a window, and the process number of the window. A shell or
+  script that waits for the old one goes on.
 - The order in which sessions were last used. Those that had windows count as
   detached until the windows are back, ordered by number.
 

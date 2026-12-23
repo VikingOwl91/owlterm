@@ -56,7 +56,7 @@ the rest, also in the build without the window.
 | `tests/common/mod.rs` | a daemon on a socket of its own, and waiting for what a pane shows |
 | `tests/ctl.rs` | start, stop, reload (also refused and forced), QUIC and the steps of `docs/remote.md`, through `owlterm ctl`; `ctl expect` and `ctl wait-for` |
 | `tests/deploy.rs` | `owlterm deploy` with a stand-in for `ssh`, and what the headless binary links |
-| `tests/window.rs` | windows: keys, sessions, a reload under them (also over QUIC), windows from elsewhere, scrolling, search, vi mode and its links, config reload |
+| `tests/window.rs` | windows: keys, sessions, a reload under them (also over QUIC), an update under them, windows from elsewhere, scrolling, search, vi mode and its links, config reload |
 | `tests/pointer.rs` | windows under a pointer: focus, the wheel, selections, links, the message, programs that take the mouse |
 | `tests/picture.rs` | what only the picture shows: colours, the cursor's shape, opacity, the line under a link, the lines of the focused pane, an output with a scale |
 | `tests/common/output.rs` | gives the output a scale: a client of the compositor that asks for it |
@@ -82,6 +82,10 @@ A reload into a build that keeps terminals in another form needs two builds. The
 tests have one, so a debug build takes `daemon run --state-form N` and then says
 that its terminals have form N. The binary it reloads into is not told. A release
 build has no such flag, and `cargo test --release` leaves those two tests out.
+
+A window takes another file at the path of its program for an update. The tests of
+that copy owlterm with `Scratch::installs` and open windows with
+`Display::installed`; a second `Scratch::installs` is the update.
 
 When you write one:
 
@@ -164,6 +168,7 @@ When you write one:
 | `src/ui/mod.rs` | window entry point and shared channel setup |
 | `src/ui/app.rs`, `shortcuts.rs`, `pointer.rs` | platform-independent UI core, shortcuts and pointer logic |
 | `src/ui/net.rs` | the window's connection |
+| `src/ui/handover.rs` | a window that goes on as a process of the installed owlterm |
 | `src/ui/render.rs` | drawing |
 | `src/ui/config.rs` | the config file |
 | `src/ui/fonts/` | font discovery (`fontconfig.rs` on Linux, `coretext.rs` on macOS) |

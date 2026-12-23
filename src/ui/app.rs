@@ -9,11 +9,11 @@ use anyhow::Result;
 use tokio::sync::mpsc;
 
 use super::config;
-use super::net::NetEvent;
+use super::net::{Current, NetEvent, UiSender};
 use super::pointer::{self, PointerShape};
 use super::render::{self, Canvas, Glyphs};
 use super::shortcuts::{self, Shortcut};
-use super::{FONT_SIZE, host};
+use super::{FONT_SIZE, handover, host};
 use crate::links;
 use crate::palette::Palette;
 use crate::proto::{
@@ -31,6 +31,9 @@ const RELOAD_DELAY: Duration = Duration::from_millis(50);
 /// last key, output or focus.
 const BLINK_INTERVAL: Duration = Duration::from_millis(530);
 const BLINK_FOR: Duration = Duration::from_secs(5);
+/// How long a window that took over waits for the keyboard before it lets
+/// the old one go: with both there, no key goes astray.
+const TAKE_OVER: Duration = Duration::from_millis(500);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TimerKind {
@@ -38,6 +41,17 @@ pub enum TimerKind {
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     ConfigReload,
     Autoscroll,
+    /// The compositor had time to give a window that took over the keyboard.
+    TakeOver,
+}
+
+/// What a window hands on that only its platform knows.
+#[derive(Default)]
+pub struct Kept {
+    pub maximized: bool,
+    pub fullscreen: bool,
+    /// The text it offers as the clipboard, which goes with it.
+    pub clipboard: Option<String>,
 }
 
 /// Platform-specific window operations driven by `AppCore`.
@@ -60,6 +74,9 @@ pub trait Platform {
     /// after `after`. Returns `false` if the timer could not be registered.
     fn schedule_timer(&mut self, kind: TimerKind, after: Duration) -> bool;
     fn start_config_poll(&mut self, interval: Duration) -> Result<()>;
+    fn kept(&self) -> Kept {
+        Kept::default()
+    }
 }
 
 pub struct Blink {
@@ -110,7 +127,12 @@ fn window_bg(config: &config::Config) -> u32 {
 
 pub struct Init {
     pub config: config::Loaded,
-    pub font_flag: Option<f32>,
+    pub options: handover::Options,
+    /// The window this one goes on for.
+    pub taken: Option<handover::Taken>,
+    pub ui: UiSender,
+    pub shown: Current,
+    pub visiting: bool,
     pub daemon_host: Option<String>,
     pub notices: Vec<String>,
     pub join: Option<SessionId>,
@@ -196,6 +218,21 @@ pub struct AppCore {
     /// Shows a daemon elsewhere, and goes back when told so here.
     visiting: bool,
     leave: mpsc::UnboundedSender<()>,
+    options: handover::Options,
+    ui: UiSender,
+    shown: Current,
+    /// Another owlterm is installed than the one this process runs, seen
+    /// when a daemon had reloaded: the next one goes on for this window.
+    outdated: bool,
+    /// The process that is to do that is starting.
+    succeeding: bool,
+    /// The window this one goes on for, until this one shows its session.
+    old: Option<handover::Old>,
+    /// What that one offers as the clipboard.
+    clipboard: Option<String>,
+    /// Whether the wait for the keyboard, to let that one go, is over; None
+    /// before it starts.
+    waited: Option<bool>,
     screenshot: Option<PathBuf>,
     exit_after_screenshot: bool,
     pub exit: bool,
@@ -204,17 +241,26 @@ pub struct AppCore {
 impl AppCore {
     pub fn new(init: Init) -> Result<Self> {
         let config = &init.config.config;
-        let font_size = init.font_flag.or(config.font.size).unwrap_or(FONT_SIZE);
+        let font_size = init
+            .options
+            .font_size
+            .or(config.font.size)
+            .unwrap_or(FONT_SIZE);
         let glyphs = Glyphs::load(font_size, config.font.family.as_deref())?;
         // The daemon's part: colours and history, before the first Attach.
         let _ = init.net.send(ClientMsg::Config(config.term()));
+        let size = init.taken.as_ref().map(|taken| taken.state.size);
+        let (old, clipboard) = init
+            .taken
+            .map(|taken| (taken.old, taken.state.clipboard))
+            .unzip();
         Ok(Self {
             pointer: pointer::Pointer::default(),
             swallowed_keys: Vec::new(),
             may_open: false,
             glyphs,
             font_size,
-            font_flag: init.font_flag,
+            font_flag: init.options.font_size,
             font_family: config.font.family.clone(),
             padding: config.window.padding.unwrap_or(render::PADDING),
             window_bg: window_bg(config),
@@ -235,8 +281,8 @@ impl AppCore {
             config_problems: init.config.problems,
             notices: init.notices,
             scale: 1.0,
-            width: 800,
-            height: 600,
+            width: size.map_or(800, |(width, _)| width.max(1)),
+            height: size.map_or(600, |(_, height)| height.max(1)),
             configured: false,
             join: init.join,
             attached: false,
@@ -252,8 +298,16 @@ impl AppCore {
             fixed_title: init.fixed_title,
             standalone: init.standalone,
             net: init.net,
-            visiting: false,
+            visiting: init.visiting,
             leave: init.leave,
+            options: init.options,
+            ui: init.ui,
+            shown: init.shown,
+            outdated: false,
+            succeeding: false,
+            old,
+            clipboard: clipboard.flatten(),
+            waited: None,
             screenshot: init.screenshot,
             exit_after_screenshot: init.exit_after_screenshot,
             exit: false,
@@ -308,6 +362,18 @@ impl AppCore {
                 self.rejoining = true;
                 self.found(platform);
             }
+            NetEvent::Reloaded => match handover::is_outdated() {
+                Ok(outdated) => {
+                    self.outdated |= outdated;
+                    self.hand_over(platform);
+                }
+                Err(e) => self.stays(&format!("{e:#}"), platform),
+            },
+            NetEvent::Succeeded(Ok(())) => self.exit = true,
+            NetEvent::Succeeded(Err(e)) => {
+                self.succeeding = false;
+                self.stays(&e, platform);
+            }
             NetEvent::Moved { visiting, host } => {
                 self.visiting = visiting;
                 self.daemon_host = host;
@@ -330,6 +396,66 @@ impl AppCore {
                 }
                 self.exit = true;
             }
+        }
+    }
+
+    fn stays(&mut self, why: &str, platform: &mut impl Platform) {
+        let message = format!("Not updated, this window stays on the old owlterm: {why}");
+        self.notify(message, platform);
+    }
+
+    /// Whether it shows a session, with all its panes.
+    fn is_complete(&self) -> bool {
+        let layout = self.layout.as_ref().filter(|_| !self.rejoining);
+        layout.is_some_and(|l| l.panes.iter().all(|r| self.screens.contains_key(&r.id)))
+    }
+
+    /// After an update: has the installed owlterm go on for this window, as
+    /// a process and a window of its own. This one stays until that one
+    /// shows the session. Only with the keyboard, as a compositor opens a
+    /// window on the workspace in use: a window elsewhere waits for its turn.
+    fn hand_over(&mut self, platform: &mut impl Platform) {
+        let ready = self.focused && self.is_complete() && self.old.is_none();
+        if !self.outdated || self.succeeding || !ready {
+            return;
+        }
+        let kept = platform.kept();
+        let state = self.shown.shown().and_then(|shown| {
+            handover::State::new(
+                &self.options,
+                &shown,
+                (self.width, self.height),
+                self.grid,
+                kept,
+            )
+        });
+        let Some(state) = state else { return };
+        self.outdated = false;
+        self.succeeding = true;
+        handover::start(state, self.ui.clone());
+    }
+
+    /// Lets the old window go that this one goes on for, once this one shows
+    /// the session and has the keyboard, or was not given it.
+    fn take_over(&mut self, platform: &mut impl Platform) {
+        if self.old.is_none() || !self.configured || !self.is_complete() {
+            return;
+        }
+        if self.focused {
+            // While the old one offers it: later it could be another's.
+            if let Some(text) = self.clipboard.take() {
+                platform.copy(text);
+            }
+        } else if self.waited != Some(true) {
+            if self.waited.is_none() {
+                self.waited = Some(!platform.schedule_timer(TimerKind::TakeOver, TAKE_OVER));
+            }
+            if self.waited == Some(false) {
+                return;
+            }
+        }
+        if let Some(old) = self.old.take() {
+            old.shows();
         }
     }
 
@@ -412,6 +538,8 @@ impl AppCore {
         }
         self.update_title(platform);
         self.request_redraw(platform);
+        self.take_over(platform);
+        self.hand_over(platform);
     }
 
     fn update_title(&mut self, platform: &mut impl Platform) {
@@ -550,6 +678,8 @@ impl AppCore {
             self.restart_blink(platform);
         }
         self.request_redraw(platform);
+        self.take_over(platform);
+        self.hand_over(platform);
     }
 
     /// Follows a new output scale: glyphs at the new size, and the grid
@@ -698,6 +828,10 @@ impl AppCore {
                     self.check_config(false, platform);
                 }
             },
+            TimerKind::TakeOver => {
+                self.waited = Some(true);
+                self.take_over(platform);
+            }
             TimerKind::Autoscroll => {
                 if let Some(next) = self.autoscroll_tick(mods) {
                     platform.schedule_timer(TimerKind::Autoscroll, next);

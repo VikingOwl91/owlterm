@@ -84,6 +84,9 @@ pub struct DaemonOpts {
     pub restore: Option<i32>,
 }
 
+#[cfg(feature = "ui")]
+#[allow(unused_imports)] // Not in owlterm-headless.
+pub use reload::{Binary, binary};
 pub use reload::{forms as state_forms, name_process};
 #[cfg(debug_assertions)]
 pub use state::says as says_state_form;

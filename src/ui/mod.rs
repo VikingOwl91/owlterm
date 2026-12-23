@@ -4,6 +4,7 @@
 mod app;
 mod config;
 mod fonts;
+mod handover;
 mod host;
 #[cfg(target_os = "macos")]
 mod macos;
@@ -25,6 +26,7 @@ use tokio::sync::mpsc;
 use crate::UiArgs;
 use crate::cli::Place;
 use crate::client;
+use crate::daemon;
 use crate::proto::{self, ClientMsg, SessionId};
 use crate::transport::{Conn, Paths, Target};
 
@@ -70,11 +72,32 @@ pub fn run(paths: Paths, args: UiArgs) -> Result<()> {
         anyhow::bail!("window UI is not implemented for this platform yet")
     }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    run_platform(paths, args)
+    {
+        if !args.take_over {
+            return run_platform(paths, args, None);
+        }
+        daemon::name_process();
+        let taken = handover::Taken::read()?;
+        let old = taken.old.try_clone()?;
+        let done = run_platform(paths, args, Some(taken));
+        if let Err(e) = &done {
+            old.fails(e);
+        }
+        done
+    }
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn run_platform(paths: Paths, args: UiArgs) -> Result<()> {
+fn run_platform(mut paths: Paths, mut args: UiArgs, taken: Option<handover::Taken>) -> Result<()> {
+    if let Some(taken) = &taken {
+        let state = &taken.state;
+        paths = Paths::new(Some(state.socket.clone()));
+        args.app_id.clone_from(&state.app_id);
+        args.title.clone_from(&state.title);
+        args.font_size = state.font_size;
+        args.attach = Some(Some(state.session));
+        args.new_window = true;
+    }
     let command = if args.exec.is_empty() {
         args.trailing
     } else {
@@ -130,8 +153,14 @@ fn run_platform(paths: Paths, args: UiArgs) -> Result<()> {
         .into_iter()
         .map(|n| n.replacen("older", "Older", 1))
         .collect();
-    let target = args.conn.target(&paths)?;
+    let there = taken.as_ref().and_then(|taken| taken.state.there.clone());
+    let named = there.as_ref().and_then(|place| place.host.clone());
+    let target = match there {
+        Some(place) => place.into(),
+        None => args.conn.target(&paths)?,
+    };
     let daemon_host = match (&args.conn.quic, &target) {
+        _ if taken.is_some() => named,
         // Without the user, as for a pane with ssh.
         (Some(Place::Host(name)), _) => Some(name.rsplit('@').next().unwrap_or(name).to_owned()),
         (_, Target::Quic { addr, .. }) if !addr.ip().is_loopback() => Some(addr.ip().to_string()),
@@ -165,7 +194,24 @@ fn run_platform(paths: Paths, args: UiArgs) -> Result<()> {
             return Ok(());
         }
     }
-    let current = net::Current::new(&conn);
+    #[cfg(target_os = "linux")]
+    let (ui_tx, ui_rx, ping_rx) = wayland::make_ui_channel()?;
+    #[cfg(target_os = "macos")]
+    let (ui_tx, ui_rx) = macos::make_ui_channel()?;
+
+    let loaded = config::Config::load();
+    let home = match taken.as_ref().and_then(|t| Some((t.state.home?, t))) {
+        Some((session, taken)) => {
+            let here = Target::Unix(paths.socket.clone());
+            let said = net::Said {
+                config: Some(loaded.config.term()),
+                size: Some(taken.state.grid),
+            };
+            Some(rt.block_on(net::Home::open(here, session, said, ui_tx.clone()))?)
+        }
+        None => None,
+    };
+    let current = net::Current::new(&conn, &target, daemon_host.clone(), home.as_ref());
     let _goodbye = Goodbye {
         rt: &rt,
         current: current.clone(),
@@ -180,23 +226,35 @@ fn run_platform(paths: Paths, args: UiArgs) -> Result<()> {
         notices.push("Older daemon: windows share panes until it restarts".to_owned());
     }
 
-    #[cfg(target_os = "linux")]
-    let (ui_tx, ui_rx, ping_rx) = wayland::make_ui_channel()?;
-    #[cfg(target_os = "macos")]
-    let (ui_tx, ui_rx) = macos::make_ui_channel()?;
-
+    let visiting = home.is_some();
+    let options = handover::Options {
+        socket: std::path::absolute(&paths.socket)?,
+        app_id: args.app_id.clone(),
+        title: args.title.clone(),
+        font_size: args.font_size,
+    };
+    let (ui, shown) = (ui_tx.clone(), current.clone());
     let (net_tx, net_rx) = mpsc::unbounded_channel::<ClientMsg>();
     let (leave_tx, leave_rx) = mpsc::unbounded_channel();
     std::thread::Builder::new()
         .name("owlterm-net".into())
         .spawn(move || {
-            runtime.block_on(net::network(conn, target, ui_tx, net_rx, leave_rx, current))
+            runtime.block_on(net::network(
+                conn, target, ui_tx, net_rx, leave_rx, current, home,
+            ))
         })?;
 
-    let loaded = config::Config::load();
+    #[cfg(target_os = "linux")]
+    let (maximized, fullscreen) = taken
+        .as_ref()
+        .map_or((false, false), |t| (t.state.maximized, t.state.fullscreen));
     let init = app::Init {
         config: loaded,
-        font_flag: args.font_size,
+        options,
+        taken,
+        ui,
+        shown,
+        visiting,
         daemon_host,
         notices,
         join,
@@ -214,6 +272,8 @@ fn run_platform(paths: Paths, args: UiArgs) -> Result<()> {
         let opts = wayland::WindowOpts {
             app_id: args.app_id,
             title: args.title.unwrap_or_else(|| "owlterm".to_owned()),
+            maximized,
+            fullscreen,
         };
         wayland::run_loop(wl, init, ui_rx, ping_rx, opts)
     }

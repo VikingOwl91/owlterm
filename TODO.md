@@ -51,6 +51,8 @@ missing things is in [docs/limits.md](docs/limits.md).
   daemon.
 - [ ] That a window opens no more links than keys were pressed in it. The key
   that opens one is tested, the limit is not.
+- [ ] A window that updates itself after `daemon reload` on GNOME and KDE. Tried on
+  cage and sway, without a screen.
 - [ ] macOS UI on real Intel and Apple Silicon hardware: international keyboard
   layouts, `keyboard.option_as_alt`, IME and dead keys, Retina scaling,
   `NSVisualEffectView` blur, `Owlterm.app` login-shell startup and `daemon reload`.
@@ -73,6 +75,7 @@ missing things is in [docs/limits.md](docs/limits.md).
 - [ ] Size follows the window in use; other windows get a view they can scroll
 - [ ] Restoring layout and directories after a crash or reboot
 - [ ] Offering a reload when a window meets an older daemon
+- [ ] On macOS, open windows that update themselves after `daemon reload`, as on Linux
 - [ ] `owlterm lock` / `unlock`: the daemon withholds a session until you
   authenticate (PAM or a session password), by hand or when idle. Pane ids are
   global and any client can address any pane, so this needs a check per pane.
