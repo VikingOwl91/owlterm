@@ -82,6 +82,26 @@ owlterm --quic 192.0.2.10:7271
 This token is a new one after every start of the daemon. Set, `OWLTERM_TOKEN` also
 goes before the token from pairing.
 
+## Deploying a headless build
+
+`owlterm deploy [USER@]HOST` copies a headless build to a machine over SSH and
+installs it in `~/.local/bin/owlterm`, without root:
+
+```sh
+cargo build --release --no-default-features
+target/release/owlterm deploy alice@192.0.2.10
+```
+
+- It runs `ssh` (or the program `OWLTERM_SSH` names), so the host's entry in
+  `~/.ssh/config`, its keys and its host key checks all apply.
+- It refuses a host whose platform (OS and CPU) is not the one this binary was
+  built for. Copy a binary built for that platform with `--binary PATH`.
+- Without `--binary` it copies the running owlterm, which must have been built
+  with `--no-default-features`.
+- `--dir DIR` installs elsewhere: an absolute path, or one under `~/`.
+- The copy is written under a temporary name and renamed into place, and the
+  installed binary's `--version` must match the local one.
+
 ## Checking
 
 `owlterm doctor` checks this machine: the daemon's socket answers, the certificate

@@ -21,6 +21,7 @@ macro_rules! outln {
 mod client;
 mod ctl;
 mod daemon;
+mod deploy;
 mod doctor;
 mod links;
 mod pair;
@@ -90,6 +91,8 @@ enum Cmd {
     /// Give another computer access to this one with a code that works once:
     /// `owlterm pair` here prints it, `owlterm pair CODE` there uses it.
     Pair(pair::PairArgs),
+    /// Install a headless build on a machine over SSH, without root.
+    Deploy(deploy::DeployArgs),
     /// Trust a daemon on another machine over QUIC.
     Remote {
         #[command(subcommand)]
@@ -323,6 +326,7 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
+        Some(Cmd::Deploy(args)) => deploy::run(args),
     }
 }
 

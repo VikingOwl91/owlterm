@@ -119,7 +119,6 @@ missing things is in [docs/limits.md](docs/limits.md).
 
 ### Remote
 
-- [ ] `owlterm deploy [USER@]HOST`: install a headless build over SSH, without root
 - [ ] Permanent host keys (Ed25519 with ML-DSA-44) instead of a certificate per
   start, with `owlterm remote trust`
 - [ ] A QR code of `owlterm pair`, for a client with a camera
