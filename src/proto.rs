@@ -517,6 +517,8 @@ pub struct Place {
     pub token_file: PathBuf,
     /// A session that runs there, or a new one.
     pub session: Option<SessionId>,
+    /// What its panes are marked with, if it is on another machine.
+    pub host: Option<String>,
 }
 
 impl std::fmt::Debug for Place {

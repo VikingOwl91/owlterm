@@ -23,6 +23,7 @@ mod pair;
 mod palette;
 mod proto;
 mod ready;
+mod setup;
 // The daemon's tests check it.
 #[cfg(test)]
 mod select;

@@ -509,12 +509,11 @@ pub async fn network(
                 outbox = back;
                 conn.wr = wr;
                 let Some(here) = session else { continue };
-                let wanted = place.session;
+                let (wanted, host) = (place.session, place.host.clone());
                 let there = Target::from(place);
                 match go(&there, wanted, &outbox.said).await {
                     Ok(new) => {
                         let old = std::mem::replace(&mut conn, new);
-                        let host = there.host();
                         let old_target = std::mem::replace(&mut target, there);
                         home = Some(Home::new(old, old_target, here));
                         session = None;
@@ -954,7 +953,10 @@ mod tests {
 
     async fn moved(events: &mut mpsc::UnboundedReceiver<NetEvent>) -> bool {
         match heard(events).await {
-            NetEvent::Moved { visiting, .. } => visiting,
+            NetEvent::Moved { visiting, host } => {
+                assert_eq!(host.as_deref(), visiting.then_some("server"));
+                visiting
+            }
             NetEvent::Notice(notice) => panic!("notice: {notice}"),
             NetEvent::Closed(reason) => panic!("closed: {reason}"),
             _ => panic!("something else"),
@@ -986,7 +988,11 @@ mod tests {
         let attach = ClientMsg::Attach { cols, rows };
         w.say.send(attach.clone()).unwrap();
         assert_eq!(said(&mut w.daemon).await, bytes(&attach));
-        let place = remote.target.place(None).unwrap().unwrap();
+        let place = remote
+            .target
+            .place(None, Some("server".into()))
+            .unwrap()
+            .unwrap();
         for msg in [ServerMsg::Session(7), ServerMsg::Visit(place.clone())] {
             proto::write_msg(&mut w.daemon, &msg).await.unwrap();
         }

@@ -174,5 +174,6 @@ mod tests {
         assert!(parse(&["-e", "true", "--", "x"]).is_ok_and(|c| c.ui.exec == ["true", "--", "x"]));
         assert!(parse(&["--quic", "127.0.0.1:1", "-e", "true"]).is_err());
         assert!(parse(&["--socket", "/s", "ctl", "list"]).is_ok());
+        assert!(parse(&["--quic", "server"]).is_ok());
     }
 }

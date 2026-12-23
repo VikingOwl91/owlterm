@@ -33,9 +33,9 @@ of the system.
 cargo build --release     # the binary is target/release/owlterm
 ```
 
-Next to it is `owlterm-headless`, the same without the window. `owlterm deploy HOST`
-[installs that one](docs/remote.md#deploying-a-headless-build) on a server over SSH,
-so keep the two together.
+Next to it is `owlterm-headless`, the same without the window. `owlterm setup HOST`
+puts that one [on a server](docs/remote.md#setting-up-a-server), so keep the two
+together.
 
 On macOS you can also wrap the binary in an `.app` bundle:
 
@@ -60,6 +60,7 @@ owlterm attach           # bring back the window you closed last
 owlterm ctl sessions     # list what is running
 owlterm attach 3         # open session 3
 owlterm -e btop          # run one command in a window of its own
+owlterm setup server     # over SSH, once; then: owlterm --quic server
 ```
 
 Typing `exit` in the last pane ends the session. Closing the window doesn't.

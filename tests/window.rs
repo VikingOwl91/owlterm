@@ -502,9 +502,9 @@ fn a_window_shows_a_daemon_elsewhere_and_comes_back() {
     let token = std::fs::read_to_string(file("quic-token")).unwrap();
     // The shell has no display to open a window on: nothing but this window
     // can show what it asks for.
-    let go = |command: &str| {
+    let go = |command: &str, place: &str| {
         let line = format!(
-            "OWLTERM_TOKEN={} {} --socket {} {command} --quic {addr} --cert {}\\n",
+            "OWLTERM_TOKEN={} {} --socket {} {command} --quic {place} --cert {}\\n",
             token.trim(),
             env!("CARGO_BIN_EXE_owlterm"),
             home.socket().display(),
@@ -514,7 +514,7 @@ fn a_window_shows_a_daemon_elsewhere_and_comes_back() {
     };
 
     // The first takes the session the daemon there started with.
-    go("");
+    go("", &addr);
     server.has_sessions(&[(1, 1, 1)]);
     display.reaches_in(&server, 1);
     // Its session here still counts as shown.
@@ -527,15 +527,16 @@ fn a_window_shows_a_daemon_elsewhere_and_comes_back() {
     assert_eq!(shell_pid(&home, 1, "after"), shell);
 
     // Left with the shortcut, the session there goes on without a window.
-    go("");
+    go("", &addr);
     server.has_sessions(&[(2, 1, 1)]);
     display.reaches_in(&server, 2);
     display.presses(&["ctrl", "shift"], "d");
     server.has_sessions(&[(2, 1, 0)]);
     display.reaches(1);
 
-    // And attach shows that one.
-    go("attach");
+    // And attach shows that one, by the name `owlterm setup` keeps.
+    std::fs::write(home.file("hosts"), format!("{addr} homeserver\n")).unwrap();
+    go("attach", "homeserver");
     server.has_sessions(&[(2, 1, 1)]);
     display.reaches_in(&server, 2);
     // Closed there, the window leaves both sessions behind.

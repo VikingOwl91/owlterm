@@ -2350,6 +2350,7 @@ mod tests {
             token: None,
             token_file: "/t".into(),
             session: None,
+            host: None,
         };
         let a = srv.attach_new(80, 24).unwrap();
         let cat = srv.pane(None, Some(1)).unwrap().pid();
