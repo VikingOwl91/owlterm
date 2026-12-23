@@ -165,6 +165,7 @@ fn run_platform(paths: Paths, args: UiArgs) -> Result<()> {
             return Ok(());
         }
     }
+    let remote = matches!(target, Target::Quic { .. });
     let current = net::Current::new(&conn);
     let _goodbye = Goodbye {
         rt: &rt,
@@ -199,6 +200,7 @@ fn run_platform(paths: Paths, args: UiArgs) -> Result<()> {
         font_flag: args.font_size,
         daemon_host,
         notices,
+        count_detached: remote && join.is_none() && version >= proto::SESSIONS,
         join,
         standalone,
         fixed_title: args.title.is_some(),

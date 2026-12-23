@@ -295,8 +295,8 @@ pub fn run(cmd: Cmd, socket: Option<PathBuf>) -> Result<()> {
         Cmd::Pair(args) => runtime()?.block_on(pair::run(&paths, args)),
         Cmd::Ctl { conn, cmd } => {
             let ended = runtime()?.block_on(ctl::run(conn.target(&paths)?, cmd))?;
-            if ended == ctl::Ended::TimedOut {
-                std::process::exit(ctl::Ended::TIMED_OUT);
+            if ended != ctl::Ended::Done {
+                std::process::exit(ended.status());
             }
             Ok(())
         }

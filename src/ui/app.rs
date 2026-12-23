@@ -113,6 +113,8 @@ pub struct Init {
     pub font_flag: Option<f32>,
     pub daemon_host: Option<String>,
     pub notices: Vec<String>,
+    /// Starts a session on a daemon elsewhere: tell of those left there.
+    pub count_detached: bool,
     pub join: Option<SessionId>,
     pub standalone: bool,
     pub fixed_title: bool,
@@ -168,6 +170,9 @@ pub struct AppCore {
     config_problems: Vec<String>,
     /// Other things to tell, shown in the banner after those.
     notices: Vec<String>,
+    count_detached: bool,
+    /// The notice about detached sessions, which is about one daemon.
+    detached: Option<String>,
     /// Display scale factor (buffer pixels per logical pixel).
     pub scale: f64,
     /// Window size in logical pixels; the buffer is this times the scale.
@@ -234,6 +239,8 @@ impl AppCore {
             reload_at: None,
             config_problems: init.config.problems,
             notices: init.notices,
+            count_detached: init.count_detached,
+            detached: None,
             scale: 1.0,
             width: 800,
             height: 600,
@@ -322,6 +329,9 @@ impl AppCore {
                 self.silent = false;
                 self.may_open = false;
                 self.found(platform);
+                if let Some(notice) = self.detached.take() {
+                    self.withdraw(&notice, platform);
+                }
             }
             NetEvent::Closed(reason) => {
                 // A standalone daemon ends with its command; nothing to report.
@@ -335,7 +345,12 @@ impl AppCore {
 
     /// The lost connection is no more, one way or the other.
     fn found(&mut self, platform: &mut impl Platform) {
-        if let Some(i) = self.notices.iter().position(|n| n == RECONNECTING) {
+        self.withdraw(RECONNECTING, platform);
+    }
+
+    /// Takes a notice back that no longer holds.
+    fn withdraw(&mut self, notice: &str, platform: &mut impl Platform) {
+        if let Some(i) = self.notices.iter().position(|n| n == notice) {
             self.notices.remove(i);
             self.banner_changed(platform);
         }
@@ -370,6 +385,15 @@ impl AppCore {
                 }
                 // The text under the pointer may have changed.
                 self.update_hover(platform);
+            }
+            // Asked for only with a new session on a daemon elsewhere.
+            ServerMsg::Sessions(sessions) => {
+                let detached = sessions.iter().filter(|s| s.detached.is_some()).count();
+                if let Some(notice) = left_there(detached, self.daemon_host.as_deref()) {
+                    self.detached = Some(notice.clone());
+                    self.notify(notice, platform);
+                }
+                return;
             }
             ServerMsg::Foreground { pane, programs } => {
                 self.foreground.insert(pane, programs);
@@ -862,6 +886,9 @@ impl AppCore {
                 None => ClientMsg::Attach { cols, rows },
             });
             self.attached = true;
+            if self.count_detached {
+                self.send(ClientMsg::Sessions);
+            }
         } else if grid != self.grid {
             self.send(ClientMsg::Resize {
                 cols: grid.0,
@@ -874,9 +901,34 @@ impl AppCore {
     }
 }
 
+/// What to tell of `detached` sessions on `host` when a window starts one
+/// more there: they pile up unseen otherwise.
+fn left_there(detached: usize, host: Option<&str>) -> Option<String> {
+    let sessions = match detached {
+        0 => return None,
+        1 => "1 detached session".to_owned(),
+        n => format!("{n} detached sessions"),
+    };
+    let host = host.map(|host| format!(" on {host}")).unwrap_or_default();
+    Some(format!("{sessions}{host}: see `owlterm ctl sessions`"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detached_sessions_elsewhere_are_told_of() {
+        assert_eq!(left_there(0, Some("server")), None);
+        assert_eq!(
+            left_there(1, Some("server")).as_deref(),
+            Some("1 detached session on server: see `owlterm ctl sessions`")
+        );
+        assert_eq!(
+            left_there(4, None).as_deref(),
+            Some("4 detached sessions: see `owlterm ctl sessions`")
+        );
+    }
 
     #[test]
     fn a_pane_runs_through_its_remote_program_or_the_daemons_host() {

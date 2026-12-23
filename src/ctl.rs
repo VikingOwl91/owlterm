@@ -9,7 +9,8 @@ use regex_automata::util::syntax;
 
 use crate::client;
 use crate::proto::{
-    self, ClientMsg, Direction, Key, KeyInput, Mods, NamedKey, PaneId, ServerMsg, SplitDir,
+    self, ClientMsg, Direction, Ending, Key, KeyInput, Mods, NamedKey, PaneDetail, PaneId,
+    ServerMsg, SessionId, SplitDir,
 };
 use crate::transport::{Conn, Target};
 
@@ -18,8 +19,22 @@ pub enum CtlCmd {
     /// List panes.
     List,
     /// List sessions: a window's panes, kept while no window shows them.
-    /// `owlterm attach ID` opens one.
+    /// `owlterm attach ID` opens one, `owlterm ctl end ID` ends it.
     Sessions,
+    /// End sessions by number, as closing their panes would. One that a
+    /// window shows or that runs a program is kept, unless --force.
+    End {
+        /// Their numbers, as `owlterm ctl sessions` lists them.
+        #[arg(value_name = "ID", required_unless_present = "detached")]
+        sessions: Vec<SessionId>,
+        /// All sessions that no window shows, instead of some by number.
+        #[arg(long, conflicts_with = "sessions")]
+        detached: bool,
+        /// End them also when a program runs in them, and those named also
+        /// when a window shows them.
+        #[arg(long)]
+        force: bool,
+    },
     /// Split the focused pane.
     Split {
         #[arg(value_enum, default_value_t = Split::Right)]
@@ -165,11 +180,20 @@ pub enum Ended {
     Done,
     /// What it waited for did not come in its time.
     TimedOut,
+    /// Some of it was not done, and that has been said.
+    Partly,
 }
 
 impl Ended {
-    /// The status of a command that waited in vain, as `timeout` has it.
-    pub const TIMED_OUT: i32 = 124;
+    /// The status to exit with. For a command that waited in vain it is
+    /// the one `timeout` has.
+    pub fn status(&self) -> i32 {
+        match self {
+            Ended::Done => 0,
+            Ended::Partly => 1,
+            Ended::TimedOut => 124,
+        }
+    }
 }
 
 /// What `ctl expect` waits for: a regex over the text `ctl dump` prints.
@@ -215,10 +239,117 @@ pub async fn run(target: Target, cmd: CtlCmd) -> Result<Ended> {
             timeout,
         } => expect(&mut conn, &pattern, pane, timeout, local).await,
         CtlCmd::WaitFor { what } => wait_for(&mut conn, what, local).await,
+        CtlCmd::End {
+            sessions,
+            detached,
+            force,
+        } => end(&mut conn, sessions, detached, force).await,
         cmd => command(&mut conn, cmd).await.map(|()| Ended::Done),
     };
     conn.close().await;
     result
+}
+
+/// Ends the sessions named, or all `detached` ones, and says what became
+/// of each.
+async fn end(
+    conn: &mut Conn,
+    mut sessions: Vec<SessionId>,
+    detached: bool,
+    force: bool,
+) -> Result<Ended> {
+    if conn.agreed.is_none_or(|a| a.caps & proto::CAP_END == 0) {
+        bail!(
+            "the daemon is an older owlterm, which cannot end sessions by number. Install \
+             this version on its machine and run `owlterm daemon reload` there, or attach \
+             to the session and type `exit`"
+        );
+    }
+    if detached {
+        let all = client::sessions(conn).await?;
+        sessions = all
+            .iter()
+            .filter(|s| s.windows == 0)
+            .map(|s| s.id)
+            .collect();
+        if sessions.is_empty() {
+            outln!("no detached sessions");
+            return Ok(Ended::Done);
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    sessions.retain(|id| seen.insert(*id));
+    let msg = ClientMsg::End {
+        sessions,
+        running: force,
+        // One of the detached that a window shows by now is none of them.
+        shown: force && !detached,
+    };
+    let ended = match ask(conn, msg).await? {
+        ServerMsg::Ended(ended) => ended,
+        other => bail!("the daemon answered {other:?}"),
+    };
+    let (mut all, mut left) = (true, false);
+    for (id, ending) in ended {
+        let kept = match ending {
+            Ending::Ended(panes) => {
+                outln!("ended {id}: {}", describe(&panes));
+                continue;
+            }
+            Ending::Running(panes) => {
+                format!("kept {id}, a program runs in it: {}", describe(&panes))
+            }
+            Ending::Shown => format!("kept {id}, a window shows it"),
+            Ending::Unknown => {
+                all = false;
+                eprintln!("owlterm: no session {id}");
+                continue;
+            }
+        };
+        (all, left) = (false, true);
+        eprintln!("owlterm: {kept}");
+    }
+    if left && !force {
+        eprintln!("owlterm: --force ends what was kept too");
+    }
+    // Of all the detached, those that are idle were asked for.
+    Ok(if all || detached {
+        Ended::Done
+    } else {
+        Ended::Partly
+    })
+}
+
+/// The longest description of a pane, in characters.
+const DESCRIBED: usize = 60;
+
+/// What runs in a session's panes and where: `vim notes in ~/src, zsh in ~`.
+fn describe(panes: &[PaneDetail]) -> String {
+    let pane = |pane: &PaneDetail| {
+        let line = |p: &proto::Program| [&[p.name.clone()][..], &p.args].concat().join(" ");
+        let what = match &pane.running[..] {
+            [] => pane.shell.clone(),
+            running => running.iter().map(line).collect::<Vec<_>>().join(" & "),
+        };
+        let what = shorten(&what);
+        match &pane.dir {
+            Some(dir) => format!("{what} in {}", shorten(dir)),
+            None => what,
+        }
+    };
+    panes.iter().map(pane).collect::<Vec<_>>().join(", ")
+}
+
+/// `text` on one line of at most `DESCRIBED` characters, without what a
+/// terminal would act on: a program's arguments can hold anything.
+fn shorten(text: &str) -> String {
+    let plain = |c: char| if c.is_control() { ' ' } else { c };
+    let mut out: String = text.chars().take(DESCRIBED).map(plain).collect();
+    if text.chars().nth(DESCRIBED).is_some() {
+        out.pop();
+        out.push('…');
+    }
+    out
 }
 
 /// Looks at a pane until it shows what `pattern` matches. The pane is
@@ -426,7 +557,11 @@ async fn command(conn: &mut Conn, cmd: CtlCmd) -> Result<()> {
             return Ok(());
         }
         CtlCmd::Sessions => {
-            for s in client::sessions(conn).await? {
+            let sessions = client::sessions(conn).await?;
+            // An older daemon gives the title alone, which many shells
+            // never set.
+            let details = client::details(conn).await?.unwrap_or_default();
+            for s in sessions {
                 let mark = if s.active { "*" } else { " " };
                 let shown = match s.windows {
                     0 => "detached".to_owned(),
@@ -434,12 +569,15 @@ async fn command(conn: &mut Conn, cmd: CtlCmd) -> Result<()> {
                     n => format!("{n} windows"),
                 };
                 let panes = if s.panes == 1 { "pane " } else { "panes" };
-                outln!(
-                    "{mark}{:>3}  {} {panes}  {shown:<9}  {}",
-                    s.id,
-                    s.panes,
-                    s.title
-                );
+                let runs = details.iter().find(|d| d.id == s.id);
+                let mut line = format!("{mark}{:>3}  {} {panes}  {shown:<9}", s.id, s.panes);
+                for part in [runs.map(|d| describe(&d.panes)), Some(shorten(&s.title))] {
+                    if let Some(part) = part.filter(|part| !part.is_empty()) {
+                        line.push_str("  ");
+                        line.push_str(&part);
+                    }
+                }
+                outln!("{}", line.trim_end());
             }
             return Ok(());
         }
@@ -455,7 +593,9 @@ async fn command(conn: &mut Conn, cmd: CtlCmd) -> Result<()> {
                 .await
                 .unwrap_or_else(|_| bail!("timed out"));
         }
-        CtlCmd::Expect { .. } | CtlCmd::WaitFor { .. } => unreachable!("`run` waits for it"),
+        CtlCmd::Expect { .. } | CtlCmd::WaitFor { .. } | CtlCmd::End { .. } => {
+            unreachable!("`run` does it")
+        }
         CtlCmd::Split { dir: Split::Right } => ClientMsg::Split(SplitDir::Horizontal),
         CtlCmd::Split { dir: Split::Down } => ClientMsg::Split(SplitDir::Vertical),
         CtlCmd::Focus { dir } => ClientMsg::Focus(match dir {
@@ -654,6 +794,31 @@ mod tests {
         // What is wrong with a pattern is said, not only that it is.
         let wrong = Pattern::new("a(").err().unwrap();
         assert!(wrong.contains("unclosed group"), "{wrong}");
+    }
+
+    #[test]
+    fn a_session_is_described_by_what_runs_where() {
+        let pane = |running: &[(&str, &[&str])], dir: Option<&str>| PaneDetail {
+            shell: "zsh".into(),
+            dir: dir.map(str::to_owned),
+            running: running
+                .iter()
+                .map(|(name, args)| proto::Program {
+                    name: (*name).into(),
+                    args: args.iter().map(|arg| (*arg).into()).collect(),
+                })
+                .collect(),
+        };
+        let idle = pane(&[], Some("~"));
+        let busy = pane(&[("vim", &["a b"]), ("make", &[])], Some("~/src"));
+        assert_eq!(describe(&[busy, idle]), "vim a b & make in ~/src, zsh in ~");
+        // Nothing in it reaches the terminal as a command to it.
+        let odd = pane(&[("x", &["\x1b]0;owned\x07"])], None);
+        assert_eq!(describe(&[odd]), "x  ]0;owned ");
+        let long = shorten(&"é".repeat(DESCRIBED + 1));
+        assert_eq!(long.chars().count(), DESCRIBED);
+        assert!(long.ends_with('…'));
+        assert_eq!(shorten(&"é".repeat(DESCRIBED)), "é".repeat(DESCRIBED));
     }
 
     #[test]

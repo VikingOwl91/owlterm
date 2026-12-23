@@ -1199,6 +1199,35 @@ impl Pane {
         parents.is_empty()
     }
 
+    /// What runs in the pane, and where. Reads `/proc`.
+    pub fn detail(&self) -> proto::PaneDetail {
+        let Some(procs) = session_procs(self.pid) else {
+            // Not known to be idle.
+            let unknown = proto::Program {
+                name: "unknown program".into(),
+                args: Vec::new(),
+            };
+            return proto::PaneDetail {
+                shell: String::new(),
+                dir: directory(self.pid),
+                running: vec![unknown],
+            };
+        };
+        let group = self.foreground_group();
+        let leader = procs.iter().find(|p| p.pid == self.pid);
+        proto::PaneDetail {
+            shell: leader.map(|p| p.name.clone()).unwrap_or_default(),
+            dir: directory(self.pid),
+            running: jobs(&procs, self.pid, group)
+                .into_iter()
+                .map(|p| proto::Program {
+                    name: p.name.clone(),
+                    args: arguments(p.pid),
+                })
+                .collect(),
+        }
+    }
+
     /// Runs `f` with the terminal locked.
     #[cfg(test)]
     pub fn while_locked(&self, f: impl FnOnce()) {
@@ -1808,6 +1837,10 @@ fn session_procs(session: u32) -> Option<Vec<Proc>> {
             continue;
         };
         let fields: Vec<&str> = rest.split_whitespace().collect();
+        // Ended, and its parent has not asked yet: nothing runs there.
+        if fields.first() == Some(&"Z") {
+            continue;
+        }
         let number = |i: usize| fields.get(i).and_then(|f| f.parse::<u32>().ok());
         if let (Some(parent), Some(group), Some(of)) = (number(1), number(2), number(3))
             && of == session
@@ -1946,6 +1979,78 @@ fn reads(pid: u32, tty: u64) -> bool {
     // SAFETY: proc_pidfdinfo filled the full vnode_fdinfo struct.
     let info = unsafe { info.assume_init() };
     u64::from(info.pvi.vi_stat.vst_rdev) == tty
+}
+
+/// Shells, as `Proc::name` has them: one of these at its prompt is idle,
+/// any other program that a pane was started with, or that took its
+/// shell's place, is at work.
+const SHELLS: [&str; 16] = [
+    "sh", "ash", "bash", "csh", "dash", "elvish", "fish", "ksh", "ksh93", "mksh", "nu", "pwsh",
+    "tcsh", "xonsh", "yash", "zsh",
+];
+
+/// The jobs among `procs`, the processes of the terminal session `leader`
+/// leads: what its shell started and what outlived its parent, but not
+/// what those run. The foreground `group` first, then by pid. The leader
+/// itself is one unless it is a shell that runs no script or command.
+fn jobs(procs: &[Proc], leader: u32, group: Option<u32>) -> Vec<&Proc> {
+    let idle = |p: &Proc| {
+        let shell = p.name.trim_start_matches('-');
+        SHELLS.contains(&shell) && arguments(p.pid).iter().all(|arg| arg.starts_with('-'))
+    };
+    let mut jobs: Vec<&Proc> = procs
+        .iter()
+        .filter(|p| match p.pid == leader {
+            true => !idle(p),
+            false => p.parent == leader || procs.iter().all(|other| other.pid != p.parent),
+        })
+        .collect();
+    jobs.sort_by_key(|p| (Some(p.group) != group, p.pid));
+    jobs
+}
+
+/// The directory process `pid` is in, with `~` for the home directory.
+fn directory(pid: u32) -> Option<String> {
+    let dir = working_dir(pid)?;
+    // The kernel names directories without symbolic links.
+    let home = std::env::var_os("HOME").and_then(|home| std::fs::canonicalize(home).ok());
+    let below = home
+        .as_deref()
+        .filter(|home| home.parent().is_some())
+        .and_then(|home| dir.strip_prefix(home).ok());
+    Some(match below {
+        Some(rest) if rest.as_os_str().is_empty() => "~".to_owned(),
+        Some(rest) => format!("~/{}", rest.display()),
+        None => dir.display().to_string(),
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn working_dir(pid: u32) -> Option<std::path::PathBuf> {
+    std::fs::read_link(format!("/proc/{pid}/cwd")).ok()
+}
+
+#[cfg(target_os = "macos")]
+fn working_dir(pid: u32) -> Option<std::path::PathBuf> {
+    let mut info = std::mem::MaybeUninit::<libc::proc_vnodepathinfo>::zeroed();
+    let size = std::mem::size_of::<libc::proc_vnodepathinfo>() as libc::c_int;
+    // SAFETY: buffer is large enough for proc_vnodepathinfo.
+    let got = unsafe {
+        libc::proc_pidinfo(
+            pid as libc::c_int,
+            libc::PROC_PIDVNODEPATHINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            size,
+        )
+    };
+    if got < size {
+        return None;
+    }
+    // SAFETY: proc_pidinfo filled the full proc_vnodepathinfo struct.
+    let info = unsafe { info.assume_init() };
+    let path = c_name(info.pvi_cdir.vip_path.as_flattened());
+    (!path.is_empty()).then(|| path.into())
 }
 
 /// The programs of process group `group` in `session` that read the

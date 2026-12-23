@@ -66,7 +66,6 @@ missing things is in [docs/limits.md](docs/limits.md).
 
 ### Sessions and panes
 
-- [ ] A command to end a detached session
 - [ ] Resizing panes; splits are always half and half
 - [ ] Named sessions and saved layouts
 - [ ] New splits start in the directory of the pane they came from (OSC 7)

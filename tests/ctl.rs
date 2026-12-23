@@ -695,3 +695,82 @@ fn wait_for_quiet_hears_output_the_screen_does_not_show() {
         "quiet after {took} ms of 3 s of output and 1 s"
     );
 }
+
+#[test]
+fn sessions_are_ended_by_number() {
+    let scratch = Scratch::new();
+    let free = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let addr = free.local_addr().unwrap().to_string();
+    drop(free);
+    let _daemon = scratch.daemon(&["--listen-quic", &addr]);
+    let first = shell_pid(&scratch, 1, "first");
+
+    // At its prompt, in the directory it went to.
+    std::fs::create_dir(scratch.file("home/notes")).unwrap();
+    scratch.send(1, "cd ~/notes; echo $((6*7))-there\\n");
+    scratch.shows(1, "42-there");
+    let list = scratch.ok(&["ctl", "sessions"]);
+    assert!(list.contains("sh in ~/notes"), "{list}");
+    assert_eq!(over_quic(&scratch, &addr, &["sessions"]).stdout, list);
+
+    // At work: kept, and it says by what.
+    scratch.send(1, "sleep 600\\n");
+    eventually("the program to be listed", || {
+        let list = scratch.ok(&["ctl", "sessions"]);
+        list.contains("sleep 600 in ~/notes").then_some(())
+    });
+    for kept in [
+        scratch.run(&["ctl", "end", "1"]),
+        over_quic(&scratch, &addr, &["end", "1"]),
+    ] {
+        assert_eq!(kept.code, Some(1), "{}", kept.stderr);
+        assert!(kept.stderr.contains("sleep 600"), "{}", kept.stderr);
+        assert!(kept.stderr.contains("--force"), "{}", kept.stderr);
+        assert_eq!(kept.stdout, "");
+    }
+    // Of all that are detached, that is no failure.
+    let kept = scratch.run(&["ctl", "end", "--detached"]);
+    assert_eq!(kept.code, Some(0), "{}", kept.stderr);
+    assert!(kept.stderr.contains("kept 1"), "{}", kept.stderr);
+    assert!(runs(first));
+
+    // Stopped, a job is still there.
+    scratch.ok(&["ctl", "send", "\u{1a}"]);
+    scratch.send(1, "echo $((6*7))-stopped\\n");
+    scratch.shows(1, "42-stopped");
+    assert_eq!(scratch.run(&["ctl", "end", "1"]).code, Some(1));
+    scratch.send(1, "kill -9 %1; wait; echo $((6*7))-gone\\n");
+    scratch.shows(1, "42-gone");
+    eventually("the job to be gone", || {
+        let list = scratch.ok(&["ctl", "sessions"]);
+        (!list.contains("sleep")).then_some(())
+    });
+
+    // One that is there and one that is not: said of each.
+    let some = over_quic(&scratch, &addr, &["end", "9", "1", "1"]);
+    assert_eq!(some.code, Some(1));
+    // On macOS /bin/sh becomes bash.
+    let shells = ["sh", "bash"].map(|sh| format!("ended 1: {sh} in ~/notes\n"));
+    assert!(shells.contains(&some.stdout), "{}", some.stdout);
+    assert_eq!(some.stderr, "owlterm: no session 9\n");
+    eventually("its shell to end", || (!runs(first)).then_some(()));
+    assert_eq!(scratch.ok(&["ctl", "sessions"]), "");
+    let none = scratch.ok(&["ctl", "end", "--detached"]);
+    assert_eq!(none, "no detached sessions\n");
+    assert!(!scratch.run(&["ctl", "end"]).ok, "nothing named");
+}
+
+#[test]
+fn force_ends_what_runs() {
+    let scratch = Scratch::new();
+    let _daemon = scratch.daemon(&[]);
+    let shell = shell_pid(&scratch, 1, "pid");
+    scratch.send(1, "sleep 600\\n");
+    eventually("the program to be listed", || {
+        let list = scratch.ok(&["ctl", "sessions"]);
+        list.contains("sleep 600").then_some(())
+    });
+    let ended = scratch.ok(&["ctl", "end", "--detached", "--force"]);
+    assert!(ended.starts_with("ended 1: sleep 600 in "), "{ended}");
+    eventually("its shell to end", || (!runs(shell)).then_some(()));
+}

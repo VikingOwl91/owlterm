@@ -4,7 +4,6 @@ owlterm is a proof of concept. This is what is missing or may surprise you.
 
 ## Sessions and windows
 
-- No command ends a detached session. Attach to it and type `exit`.
 - Scroll position, selection, vi mode and search belong to the pane, so all windows
   on a session share them.
 - A window is at most 1000 by 500 cells. A larger one leaves the rest empty.

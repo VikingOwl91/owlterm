@@ -437,6 +437,29 @@ fn o_in_vi_mode_opens_the_link_at_its_cursor() {
     assert_eq!(opened(), "https://example.com/42\n");
 }
 
+/// A new window on a daemon over QUIC tells how many sessions were left
+/// there. One that opens a session again does not.
+#[test]
+#[ignore = "starts a compositor: OWLTERM_E2E_COMPOSITOR=cage and --ignored"]
+fn a_new_window_over_quic_tells_of_detached_sessions() {
+    let scratch = Scratch::new();
+    let addr = free_port();
+    let _daemon = scratch.daemon(&["--listen-quic", &addr]);
+    let display = scratch.display();
+    let first = display.window(&["ui", "--no-spawn"]);
+    scratch.has_sessions(&[(1, 1, 1)]);
+    first.close();
+    scratch.has_sessions(&[(1, 1, 0)]);
+    let new = display.window(&["ui", "--no-spawn", "--quic", &addr]);
+    eventually("the window to tell of the session left", || {
+        new.log().contains("1 detached session").then_some(())
+    });
+    scratch.has_sessions(&[(1, 1, 0), (2, 1, 1)]);
+    let back = display.window(&["attach", "--quic", &addr, "1"]);
+    scratch.has_sessions(&[(1, 1, 1), (2, 1, 1)]);
+    assert!(!back.log().contains("detached"), "{}", back.log());
+}
+
 /// The windows of docs/remote.md: from a place that has copies of the
 /// daemon's certificate and token, and a compositor of its own.
 #[test]
@@ -531,6 +554,19 @@ fn a_window_shows_a_daemon_elsewhere_and_comes_back() {
     server.has_sessions(&[(2, 1, 1)]);
     display.reaches_in(&server, 2);
     display.presses(&["ctrl", "shift"], "d");
+    server.has_sessions(&[(2, 1, 0)]);
+    display.reaches(1);
+    assert!(!window.log().contains("detached"), "{}", window.log());
+
+    // One more there tells of it, on the way in and only then.
+    go("", &addr);
+    server.has_sessions(&[(2, 1, 0), (3, 1, 1)]);
+    eventually("the window to tell of the session left", || {
+        window.log().contains("1 detached session").then_some(())
+    });
+    display.reaches_in(&server, 3);
+    display.types("exit");
+    display.presses(&[], "Return");
     server.has_sessions(&[(2, 1, 0)]);
     display.reaches(1);
 

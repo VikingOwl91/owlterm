@@ -467,6 +467,10 @@ async fn go(target: &Target, session: Option<SessionId>, said: &Said) -> anyhow:
     let ask = async {
         let mut conn = client::connect(target).await?;
         open(&mut conn, session, said).await?;
+        // The window tells of those left there, when it starts one more.
+        if session.is_none() && conn.agreed.is_some_and(|a| a.version >= proto::SESSIONS) {
+            proto::write_msg(&mut conn.wr, &ClientMsg::Sessions).await?;
+        }
         anyhow::Ok(conn)
     };
     tokio::time::timeout(TRY, ask)
@@ -1082,6 +1086,7 @@ mod tests {
         // session here is asked for again.
         let mut there = remote.serve(&ServerMsg::Welcome).await;
         assert_eq!(said(&mut there.rd).await, bytes(&attach));
+        assert_eq!(said(&mut there.rd).await, bytes(&ClientMsg::Sessions));
         assert!(moved(&mut w.events).await);
         let typed = ClientMsg::Paste("typed".into());
         w.say.send(typed.clone()).unwrap();
@@ -1107,6 +1112,7 @@ mod tests {
             proto::write_msg(&mut again, &visit).await.unwrap();
             let mut there = remote.serve(&ServerMsg::Welcome).await;
             assert_eq!(said(&mut there.rd).await, bytes(&attach));
+            assert_eq!(said(&mut there.rd).await, bytes(&ClientMsg::Sessions));
             assert!(moved(&mut w.events).await);
             match ending {
                 "ends" => proto::write_msg(&mut there.wr, &layout(true))
