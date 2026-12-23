@@ -17,7 +17,7 @@ pub type BoxWrite = Box<dyn AsyncWrite + Send + Unpin>;
 
 pub const ALPN: &[u8] = b"owlterm/1";
 pub const DEFAULT_QUIC_ADDR: &str = "127.0.0.1:7271";
-const QUIC_PORT: u16 = 7271;
+pub const QUIC_PORT: u16 = 7271;
 pub const SERVER_NAME: &str = "localhost";
 
 pub fn install_crypto_provider() {
@@ -304,12 +304,25 @@ fn any_local(addr: SocketAddr) -> SocketAddr {
     SocketAddr::new(ip, 0)
 }
 
-/// The server's address in an `SSH_CONNECTION`: `CLIENT PORT SERVER PORT`.
-/// None if other computers do not reach it, as through a tunnel.
-pub fn ssh_server(connection: &str) -> Option<std::net::IpAddr> {
-    let ip: std::net::IpAddr = connection.split_whitespace().nth(2)?.parse().ok()?;
-    let ip = ip.to_canonical();
-    (!ip.is_loopback() && !ip.is_unspecified()).then_some(ip)
+/// Both ends of the connection that ssh made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SshEnds {
+    pub client: std::net::IpAddr,
+    pub server: std::net::IpAddr,
+}
+
+impl SshEnds {
+    /// Reads an `SSH_CONNECTION`: `CLIENT PORT SERVER PORT`. None if other
+    /// computers do not reach the server there, as through a tunnel.
+    pub fn parse(connection: &str) -> Option<Self> {
+        let words: Vec<&str> = connection.split_whitespace().collect();
+        let ip = |at: usize| -> Option<std::net::IpAddr> {
+            let ip: std::net::IpAddr = words.get(at)?.parse().ok()?;
+            Some(ip.to_canonical())
+        };
+        let (client, server) = (ip(0)?, ip(2)?);
+        (!server.is_loopback() && !server.is_unspecified()).then_some(Self { client, server })
+    }
 }
 
 /// What to show after `--listen-quic`: `ip`, or else an address that stands
@@ -557,7 +570,7 @@ mod tests {
 
     #[test]
     fn an_ssh_connection_names_the_server() {
-        let server = |s| ssh_server(s).map(|ip| ip.to_string());
+        let server = |s| SshEnds::parse(s).map(|ends| ends.server.to_string());
         assert_eq!(
             server("192.0.2.7 50000 192.0.2.10 22").unwrap(),
             "192.0.2.10"

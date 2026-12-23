@@ -23,6 +23,7 @@ use anyhow::Result;
 use tokio::sync::mpsc;
 
 use crate::UiArgs;
+use crate::cli::Place;
 use crate::client;
 use crate::proto::{self, ClientMsg, SessionId};
 use crate::transport::{Conn, Paths, Target};
@@ -97,10 +98,7 @@ fn run_platform(paths: Paths, args: UiArgs) -> Result<()> {
 
     let mut notices = Vec::new();
     let paths = if !standalone {
-        if matches!(args.conn.target(&paths), Target::Unix(_))
-            && !args.no_spawn
-            && args.attach.is_none()
-        {
+        if args.conn.quic.is_none() && !args.no_spawn && args.attach.is_none() {
             notices = rt
                 .block_on(client::start_daemon(&paths, Some(&paths.socket), &[]))?
                 .notices;
@@ -130,9 +128,11 @@ fn run_platform(paths: Paths, args: UiArgs) -> Result<()> {
         .into_iter()
         .map(|n| n.replacen("older", "Older", 1))
         .collect();
-    let target = args.conn.target(&paths);
-    let daemon_host = match &target {
-        Target::Quic { addr, .. } if !addr.ip().is_loopback() => Some(addr.ip().to_string()),
+    let target = args.conn.target(&paths)?;
+    let daemon_host = match (&args.conn.quic, &target) {
+        // Without the user, as for a pane with ssh.
+        (Some(Place::Host(name)), _) => Some(name.rsplit('@').next().unwrap_or(name).to_owned()),
+        (_, Target::Quic { addr, .. }) if !addr.ip().is_loopback() => Some(addr.ip().to_string()),
         _ => None,
     };
     let mut conn = rt.block_on(client::connect(&target))?;

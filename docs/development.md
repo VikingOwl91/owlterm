@@ -148,7 +148,7 @@ When you write one:
 | `src/main.rs`, `src/headless.rs` | the two binaries: with the window and without |
 | `src/cli.rs` | command line of both |
 | `src/window.rs` | command line of the window |
-| `src/deploy.rs` | `owlterm deploy` |
+| `src/deploy.rs`, `src/setup.rs` | `owlterm deploy`; `owlterm setup` and the hosts it knows |
 | `src/proto.rs` | protocol: messages, frames, versions |
 | `src/transport.rs` | Unix socket, QUIC, file paths |
 | `src/pair.rs` | `owlterm pair`: the code, both sides of the exchange, the paired computers |
