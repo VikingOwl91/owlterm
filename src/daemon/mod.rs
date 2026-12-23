@@ -25,16 +25,18 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use parking_lot::Mutex;
+use subtle::ConstantTimeEq;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixListener;
 use tokio::sync::{broadcast, mpsc, watch};
 
+use crate::pair;
 use crate::proto::{
     self, Bootstrap, ClientMsg, Key, KeyAction, KeyInput, Layout, Mods, MouseAction, MouseButton,
     MouseInput, NamedKey, PaneId, PaneInfo, Request, ServerMsg, SessionId, SessionInfo, Status,
     TermConfig,
 };
-use crate::transport::{self, BoxRead, BoxWrite, Paths};
+use crate::transport::{self, BoxRead, BoxWrite, Paths, random_hex};
 use alacritty_terminal::grid::Scroll;
 use alacritty_terminal::selection::SelectionType;
 use alacritty_terminal::term::TermMode;
@@ -216,6 +218,10 @@ pub struct Server {
     standalone: bool,
     token: String,
     guesses: Mutex<guesses::Guesses>,
+    /// Where QUIC listens and the fingerprint of the certificate there.
+    quic: Option<(SocketAddr, pair::Fingerprint)>,
+    offer: Mutex<pair::Offer>,
+    paired: pair::Paired,
     /// Tells this daemon's panes from another's: panes get it as
     /// OWLTERM_DAEMON, `owlterm attach` typed in one sends it back.
     instance: String,
@@ -257,6 +263,36 @@ impl Drop for WindowGuard {
 }
 
 impl Server {
+    /// Whether `token` is this daemon's or that of a paired computer.
+    fn lets_in(&self, token: &str) -> bool {
+        // Takes as long for a token that is nearly right.
+        token.as_bytes().ct_eq(self.token.as_bytes()).into() || self.paired.has(token)
+    }
+
+    /// Trades the secret of a pairing code for a token. Wrong ones count
+    /// like wrong tokens.
+    fn pair(&self, from: IpAddr, request: pair::PairRequest) -> pair::PairReply {
+        let now = std::time::Instant::now();
+        let redeem = |_: &str| self.offer.lock().redeem(&request.secret, now);
+        let checked = self.guesses.lock().check(from, Some(""), redeem, now);
+        checked.map_err(|why| match why {
+            guesses::WRONG => "the code was used, replaced by a newer one or is too old; \
+                 `owlterm pair` on the server makes a new one"
+                .to_owned(),
+            wait => wait.to_owned(),
+        })?;
+        match self.paired.add(&request.name) {
+            Ok((token, name)) => {
+                eprintln!("owlterm daemon: paired with {name} at {from}");
+                Ok(token)
+            }
+            Err(e) => {
+                eprintln!("owlterm daemon: pairing: {e:#}");
+                Err("the server could not store the pairing; its log says why".into())
+            }
+        }
+    }
+
     /// The sessions as the next image gets them, each with a place among
     /// the detached: those a window shows after all that are detached
     /// already, in their own order. Taken before the windows are sent
@@ -1189,6 +1225,13 @@ pub async fn run(opts: DaemonOpts) -> Result<()> {
         Some((_, Err(e))) => return Err(e),
         None => None,
     };
+    let listens = match &quic {
+        Some(ep) => Some((
+            ep.local_addr()?,
+            pair::fingerprint(&std::fs::read(&paths.cert)?),
+        )),
+        None => None,
+    };
     eprintln!("owlterm daemon: socket {}", paths.socket.display());
 
     let (exited_tx, mut exited_rx) = mpsc::unbounded_channel();
@@ -1206,6 +1249,9 @@ pub async fn run(opts: DaemonOpts) -> Result<()> {
         standalone: opts_standalone,
         token,
         guesses: Default::default(),
+        quic: listens,
+        offer: Default::default(),
+        paired: pair::Paired::new(paths.paired()),
         instance: instance.unwrap_or_else(random_hex),
         leaving: watch::channel(false).0,
         clients: Default::default(),
@@ -1469,6 +1515,38 @@ async fn handle(
             let _ = rd.read_u8().await;
             return Ok(());
         }
+        Some(Request::PairCode) if from.is_some() => bail!("control request over QUIC"),
+        Some(Request::PairCode) => {
+            let reply: pair::PairCodeReply = match srv.quic {
+                Some((listen, fingerprint)) => Ok(pair::NewCode {
+                    listen,
+                    fingerprint,
+                    secret: srv.offer.lock().renew(std::time::Instant::now()),
+                }),
+                None => Err("the daemon does not listen over QUIC".into()),
+            };
+            return proto::write_msg(&mut wr, &reply).await;
+        }
+        Some(Request::Pair) => {
+            let Some(from) = from else {
+                bail!("pairing over the local socket")
+            };
+            let Some(request) = proto::read_msg(&mut rd).await? else {
+                return Ok(());
+            };
+            let reply = srv.pair(from, request);
+            proto::write_msg(&mut wr, &reply).await?;
+            return match reply {
+                Ok(_) => {
+                    // The connection is closed once this returns, which
+                    // would cut the token off: the client ends its side when
+                    // it has it.
+                    let _ = rd.read_u8().await;
+                    Ok(())
+                }
+                Err(why) => bail!("did not pair with {from}: {why}"),
+            };
+        }
         Some(Request::Session) => {}
         None => bail!("unknown request"),
     }
@@ -1480,7 +1558,10 @@ async fn handle(
         Some(ClientMsg::Hello { token }) => {
             if let Some(from) = from {
                 let (token, now) = (token.as_deref(), std::time::Instant::now());
-                let checked = srv.guesses.lock().check(from, token, &srv.token, now);
+                let checked = srv
+                    .guesses
+                    .lock()
+                    .check(from, token, |t| srv.lets_in(t), now);
                 if let Err(why) = checked {
                     proto::write_msg(&mut wr, &ServerMsg::Error(why.into())).await?;
                     bail!("rejected a client from {from}: {why}");
@@ -1724,12 +1805,6 @@ async fn handle(
 }
 
 /// 16 random bytes in hex.
-fn random_hex() -> String {
-    use rand::Rng;
-    let bytes: [u8; 16] = rand::rng().random();
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
 fn in_use(e: &anyhow::Error) -> bool {
     e.chain().any(|cause| {
         cause
@@ -1902,6 +1977,9 @@ mod tests {
             standalone: false,
             token: "secret".into(),
             guesses: Default::default(),
+            quic: None,
+            offer: Default::default(),
+            paired: pair::Paired::new("/nonexistent/paired".into()),
             instance: "test".into(),
             leaving: watch::channel(false).0,
             clients: Default::default(),

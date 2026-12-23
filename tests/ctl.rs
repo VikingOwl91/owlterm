@@ -208,8 +208,7 @@ fn quic_answers_again_after_a_reload() {
     let token = scratch.socket().with_file_name("quic-token");
     let before = std::fs::read(&token).unwrap();
     scratch.ok(&["daemon", "reload"]);
-    // The token is the one from before, for clients that hold it. The
-    // certificate is new with every start; ctl reads it beside the socket.
+    // The token is the one from before, for clients that hold it.
     assert_eq!(std::fs::read(&token).unwrap(), before);
     let done = over_quic(
         &scratch,
@@ -231,6 +230,106 @@ fn quic_answers_again_after_a_reload() {
     let refused = common::finish(cmd, "ctl with a wrong token");
     assert!(!refused.ok, "{}", refused.stdout);
     drop(daemon);
+}
+
+/// An address nothing listens on; a daemon takes it a moment later.
+fn free_addr() -> String {
+    let free = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    free.local_addr().unwrap().to_string()
+}
+
+/// The code `owlterm pair` prints on `server`, for `addr`.
+fn pairing_code(server: &Scratch, addr: &str) -> String {
+    let printed = server.ok(&["pair", "--address", addr]);
+    let code = printed
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("owlterm pair "));
+    code.unwrap_or_else(|| panic!("no code: {printed}")).into()
+}
+
+#[test]
+fn a_paired_computer_gets_in_until_it_is_removed() {
+    let (server, laptop, other) = (Scratch::new(), Scratch::new(), Scratch::new());
+    let addr = free_addr();
+    let daemon = server.daemon(&["--listen-quic", &addr]);
+    assert!(!over_quic(&laptop, &addr, &["sessions"]).ok, "not yet");
+
+    let code = pairing_code(&server, &addr);
+    laptop.ok(&["pair", &code]);
+    let gets_in = |when: &str| {
+        let sessions = over_quic(&laptop, &addr, &["sessions"]);
+        assert!(sessions.ok, "{when}: {}", sessions.stderr);
+    };
+    gets_in("after pairing");
+    let again = other.run(&["pair", &code]);
+    assert!(
+        again.stderr.contains("the code was used"),
+        "{}",
+        again.stderr
+    );
+    assert!(!over_quic(&other, &addr, &["sessions"]).ok);
+
+    // Neither a reload nor a new daemon ends it.
+    server.ok(&["daemon", "reload"]);
+    gets_in("after a reload");
+    daemon.stop();
+    let _daemon = server.daemon(&["--listen-quic", &addr]);
+    gets_in("after a restart");
+
+    let listed = server.ok(&["pair", "--list"]);
+    assert_eq!(listed.lines().count(), 1, "{listed}");
+    let name = listed.split('\t').next().unwrap();
+    server.ok(&["pair", "--remove", name]);
+    let refused = over_quic(&laptop, &addr, &["sessions"]);
+    assert!(refused.stderr.contains("bad token"), "{}", refused.stderr);
+    assert!(!server.run(&["pair", "--remove", name]).ok, "gone already");
+}
+
+#[test]
+fn a_code_is_not_told_to_another_daemon() {
+    let (server, stranger, laptop) = (Scratch::new(), Scratch::new(), Scratch::new());
+    let (ours, theirs) = (free_addr(), free_addr());
+    let _server = server.daemon(&["--listen-quic", &ours]);
+    let _stranger = stranger.daemon(&["--listen-quic", &theirs]);
+    // The address leads to someone who has another certificate.
+    let code = pairing_code(&server, &theirs);
+    let refused = laptop.run(&["pair", &code]);
+    assert!(
+        refused
+            .stderr
+            .contains("is not the daemon this code is from"),
+        "{}",
+        refused.stderr
+    );
+    assert!(!laptop.file("trusted").exists(), "nothing is trusted");
+
+    // Another certificate for a paired address needs a word from the user,
+    // and asking for it does not use the code up.
+    laptop.ok(&["pair", &pairing_code(&server, &ours)]);
+    let trusted = std::fs::read_dir(laptop.file("trusted")).unwrap();
+    let cert = trusted
+        .map(|file| file.unwrap().path())
+        .find(|path| path.extension().is_some_and(|e| e == "der"))
+        .unwrap();
+    std::fs::write(&cert, b"another").unwrap();
+    let code = pairing_code(&server, &ours);
+    let refused = laptop.run(&["pair", &code]);
+    assert!(refused.stderr.contains("--replace"), "{}", refused.stderr);
+    laptop.ok(&["pair", "--replace", &code]);
+    assert!(over_quic(&laptop, &ours, &["sessions"]).ok);
+}
+
+#[test]
+fn there_is_no_code_for_a_daemon_out_of_reach() {
+    let scratch = Scratch::new();
+    assert!(scratch.run(&["pair"]).stderr.contains("no daemon"));
+    let daemon = scratch.daemon(&[]);
+    let refused = scratch.run(&["pair"]);
+    assert!(refused.stderr.contains("over QUIC"), "{}", refused.stderr);
+    daemon.stop();
+    let _daemon = scratch.daemon(&["--listen-quic", &free_addr()]);
+    let refused = scratch.run(&["pair"]);
+    assert!(refused.stderr.contains("--address"), "{}", refused.stderr);
 }
 
 /// The steps of docs/remote.md, from a place that has nothing of the

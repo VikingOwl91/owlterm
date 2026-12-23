@@ -5,8 +5,8 @@ use std::collections::HashMap;
 use std::net::{IpAddr, Ipv6Addr};
 use std::time::{Duration, Instant};
 
-use subtle::ConstantTimeEq;
-
+/// What `check` says of a token that is not right.
+pub const WRONG: &str = "bad token";
 /// Wrong tokens an address may send before it has to wait.
 const ALLOWED: u32 = 5;
 /// How long it waits, from its first wrong token on.
@@ -19,14 +19,14 @@ const MAX_ADDRESSES: usize = 1024;
 pub struct Guesses(HashMap<IpAddr, (u32, Instant)>);
 
 impl Guesses {
-    /// Whether `token`, sent from `from` at `now`, is `ours`; if not, what
+    /// Whether `token`, sent from `from` at `now`, `is_right`; if not, what
     /// to tell the client. An address that has to wait is refused with the
     /// right token too, or it could go on guessing.
     pub fn check(
         &mut self,
         from: IpAddr,
         token: Option<&str>,
-        ours: &str,
+        is_right: impl FnOnce(&str) -> bool,
         now: Instant,
     ) -> Result<(), &'static str> {
         let from = network(from);
@@ -38,8 +38,7 @@ impl Guesses {
         {
             return Err("too many wrong tokens, try again in a minute");
         }
-        // Takes as long for a token that is nearly right.
-        if token.is_some_and(|token| token.as_bytes().ct_eq(ours.as_bytes()).into()) {
+        if token.is_some_and(is_right) {
             self.0.remove(&from);
             return Ok(());
         }
@@ -51,7 +50,7 @@ impl Guesses {
             self.0.remove(&oldest);
         }
         self.0.entry(from).or_insert((0, now)).0 += 1;
-        Err("bad token")
+        Err(WRONG)
     }
 }
 
@@ -69,6 +68,10 @@ mod tests {
 
     const OURS: &str = "0123456789abcdef";
 
+    fn ours(token: &str) -> bool {
+        token == OURS
+    }
+
     fn ip(addr: &str) -> IpAddr {
         addr.parse().unwrap()
     }
@@ -79,9 +82,9 @@ mod tests {
         let wrong = [None, Some(""), Some("0123"), Some("0123456789abcdeg")];
         for (i, token) in wrong.into_iter().enumerate() {
             let from = ip(&format!("192.0.2.{i}"));
-            assert_eq!(guesses.check(from, token, OURS, now), Err("bad token"));
+            assert_eq!(guesses.check(from, token, ours, now), Err("bad token"));
         }
-        assert_eq!(guesses.check(ip("::1"), Some(OURS), OURS, now), Ok(()));
+        assert_eq!(guesses.check(ip("::1"), Some(OURS), ours, now), Ok(()));
     }
 
     #[test]
@@ -89,16 +92,16 @@ mod tests {
         let (mut guesses, start) = (Guesses::default(), Instant::now());
         let (bad, good) = (ip("192.0.2.1"), ip("192.0.2.2"));
         for _ in 0..ALLOWED {
-            assert_eq!(guesses.check(bad, None, OURS, start), Err("bad token"));
+            assert_eq!(guesses.check(bad, None, ours, start), Err("bad token"));
         }
         let soon = start + WAIT / 2;
         // Not even the right one, and the same address written otherwise.
-        assert!(guesses.check(bad, Some(OURS), OURS, soon).is_err());
+        assert!(guesses.check(bad, Some(OURS), ours, soon).is_err());
         let mapped = ip("::ffff:192.0.2.1");
-        assert!(guesses.check(mapped, Some(OURS), OURS, soon).is_err());
+        assert!(guesses.check(mapped, Some(OURS), ours, soon).is_err());
         // Others are not held up, and trying on does not make it longer.
-        assert_eq!(guesses.check(good, Some(OURS), OURS, soon), Ok(()));
-        assert_eq!(guesses.check(bad, Some(OURS), OURS, start + WAIT), Ok(()));
+        assert_eq!(guesses.check(good, Some(OURS), ours, soon), Ok(()));
+        assert_eq!(guesses.check(bad, Some(OURS), ours, start + WAIT), Ok(()));
     }
 
     #[test]
@@ -106,9 +109,9 @@ mod tests {
         let (mut guesses, now) = (Guesses::default(), Instant::now());
         for _ in 0..3 {
             for _ in 1..ALLOWED {
-                assert!(guesses.check(ip("::1"), None, OURS, now).is_err());
+                assert!(guesses.check(ip("::1"), None, ours, now).is_err());
             }
-            assert_eq!(guesses.check(ip("::1"), Some(OURS), OURS, now), Ok(()));
+            assert_eq!(guesses.check(ip("::1"), Some(OURS), ours, now), Ok(()));
         }
     }
 
@@ -117,12 +120,12 @@ mod tests {
         let (mut guesses, now) = (Guesses::default(), Instant::now());
         for i in 0..ALLOWED {
             let from = ip(&format!("2001:db8::{i}"));
-            assert_eq!(guesses.check(from, None, OURS, now), Err("bad token"));
+            assert_eq!(guesses.check(from, None, ours, now), Err("bad token"));
         }
         let next = ip("2001:db8::ffff");
-        assert!(guesses.check(next, Some(OURS), OURS, now).is_err());
+        assert!(guesses.check(next, Some(OURS), ours, now).is_err());
         let other = ip("2001:db8:0:1::1");
-        assert_eq!(guesses.check(other, Some(OURS), OURS, now), Ok(()));
+        assert_eq!(guesses.check(other, Some(OURS), ours, now), Ok(()));
     }
 
     #[test]
@@ -131,7 +134,7 @@ mod tests {
         for i in 0..2 * MAX_ADDRESSES as u32 {
             let now = start + Duration::from_micros(i.into());
             let from = IpAddr::from(std::net::Ipv4Addr::from_bits(i));
-            assert!(guesses.check(from, None, OURS, now).is_err());
+            assert!(guesses.check(from, None, ours, now).is_err());
         }
         assert_eq!(guesses.0.len(), MAX_ADDRESSES);
     }

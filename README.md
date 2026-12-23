@@ -102,7 +102,7 @@ opacity = 0.9
 | [Keys and mouse](docs/keys.md) | shortcuts, vi mode, search, selecting, links, clipboard |
 | [Configuration](docs/configuration.md) | every config key, live reload, fonts, remote badge |
 | [Daemon](docs/daemon.md) | start, stop, reload, files, protocol versions |
-| [Remote windows](docs/remote.md) | connecting over QUIC, certificate and token |
+| [Remote windows](docs/remote.md) | pairing two computers, connecting over QUIC |
 | [Programs and shells](docs/programs.md) | what programs in a pane see, fish setup |
 | [Known limits](docs/limits.md) | what is missing or behaves oddly |
 | [Development](docs/development.md) | building, how the parts fit, debugging |

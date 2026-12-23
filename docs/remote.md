@@ -15,6 +15,52 @@ On the server, start the daemon on an address you can reach:
 owlterm daemon start --listen-quic 192.0.2.10:7271
 ```
 
+Then pair the two computers. On the server, `owlterm pair` prints a code:
+
+```sh
+owlterm pair
+```
+
+Use it on the other computer, and open a window:
+
+```sh
+owlterm pair 070000G2-...                       # the code from the server
+owlterm --quic 192.0.2.10:7271                 # a new session
+owlterm attach --quic 192.0.2.10:7271 3        # one that is running
+owlterm ctl --quic 192.0.2.10:7271 sessions
+```
+
+The code works once and for five minutes; a newer one replaces it, and a reload of
+the daemon ends it. It is as good as a login until then, so send it only over a
+channel you trust. Other users of the computer can see it in the process list while
+the command runs; `owlterm pair -` reads it from standard input instead.
+
+| On the server | |
+|---|---|
+| `owlterm pair --address ADDR` | puts another address in the code, for when the other computer doesn't reach the server at the one it listens on |
+| `owlterm pair --list` | the paired computers |
+| `owlterm pair --remove NAME` | takes one's access away; windows it has open stay until they close |
+
+Paired computers stay paired when the daemon restarts.
+
+The address is an IP address with a port, not a host name.
+
+| Option | Without it |
+|---|---|
+| `--quic ADDR` | the local socket is used |
+| `--cert FILE` | the certificate `owlterm pair` or `owlterm remote trust` stored for ADDR, else the local daemon's |
+| `--token TOKEN` or `OWLTERM_TOKEN` | the token `owlterm pair` stored for ADDR, else `quic-token` next to the local socket |
+
+Prefer `OWLTERM_TOKEN`: other users can see command-line arguments in the process
+list.
+
+A remote window behaves like a local one, with a session of its own that stays
+when the window closes. It never starts the remote daemon for you. Your local
+config applies, and every pane is [marked](configuration.md#remote-panes) with the
+address, unless you turned that off.
+
+## Without pairing
+
 Copy the daemon's certificate from its data directory, and its token from next to
 its socket:
 
@@ -29,32 +75,12 @@ with it:
 
 ```sh
 owlterm remote trust --quic 192.0.2.10:7271 --cert quic-cert.der
-```
-
-Then open a window:
-
-```sh
 export OWLTERM_TOKEN=$(cat quic-token)
-owlterm --quic 192.0.2.10:7271                 # a new session
-owlterm attach --quic 192.0.2.10:7271 3        # one that is running
-owlterm ctl --quic 192.0.2.10:7271 sessions
+owlterm --quic 192.0.2.10:7271
 ```
 
-The address is an IP address with a port, not a host name.
-
-| Option | Without it |
-|---|---|
-| `--quic ADDR` | the local socket is used |
-| `--cert FILE` | the certificate `owlterm remote trust` stored for ADDR, else the local daemon's |
-| `--token TOKEN` or `OWLTERM_TOKEN` | `quic-token` next to the local socket |
-
-Prefer `OWLTERM_TOKEN`: other users can see command-line arguments in the process
-list.
-
-A remote window behaves like a local one, with a session of its own that stays
-when the window closes. It never starts the remote daemon for you. Your local
-config applies, and every pane is [marked](configuration.md#remote-panes) with the
-address, unless you turned that off.
+This token is a new one after every start of the daemon. Set, `OWLTERM_TOKEN` also
+goes before the token from pairing.
 
 ## Deploying a headless build
 
@@ -93,10 +119,17 @@ does not connect over QUIC yet.
   `--socket` instance keeps its files next to its socket instead.
 - A client accepts exactly the certificate it trusts, and nothing skips
   verification. A daemon with another key is refused until you run
-  `owlterm remote trust --replace` with its new certificate.
-- Every connection must also present the token, a random value. It survives a
-  reload but not a restart. After five wrong ones, an address has to wait until a
-  minute after the first, even with the right token.
+  `owlterm pair --replace` with a new code, or `owlterm remote trust --replace`
+  with its new certificate.
+- A pairing code holds the address, the start of the certificate's SHA-256 (128
+  bits) and a random secret (80 bits). The client checks that the daemon has that
+  certificate and its key before it sends the secret.
+- Every connection must also present a token, a random value: the daemon's own,
+  which survives a reload but not a restart, or the one a computer got when it was
+  paired, which works until you remove it. The daemon keeps only hashes of those, in
+  `paired` in its data directory; the client keeps its in `trusted/` in its own.
+- After five wrong tokens or codes, an address has to wait until a minute after the
+  first, even with the right one.
 - Besides what a window shows, its daemon can set the clipboard of the window's
   machine and have an `http`, `https` or `mailto` link opened there, at most one
   for each key you press in that window.

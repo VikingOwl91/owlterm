@@ -80,8 +80,7 @@ If the new build fails to start after the old one is replaced, the shells are
 gone. The checks above are there to prevent that, but they don't prove that the
 build runs.
 
-Each start makes a new QUIC certificate. A window on another machine closes and
-needs the new one; the token stays the same. Windows are known to come back on a
+The QUIC certificate and the token stay the same. Windows are known to come back on a
 local socket. Over QUIC on the same machine, only `ctl` has been tried.
 
 ## Files
@@ -89,7 +88,8 @@ local socket. Over QUIC on the same machine, only `ctl` has been tried.
 | Path | What |
 |---|---|
 | `$XDG_RUNTIME_DIR/owlterm/owlterm-p<N>.sock` | the socket, readable only by you |
-| `quic-cert.der`, `quic-token` next to it | for [remote windows](remote.md) |
+| `quic-token` next to it | for [remote windows](remote.md) |
+| `quic-cert.der`, `quic-key.der`, `paired`, `trusted/` in `$XDG_DATA_HOME/owlterm` | the same, usually in `~/.local/share` |
 | `$XDG_RUNTIME_DIR/owlterm/window-<PID>/` | private daemon of an `-e` or `--cwd` window |
 | `$XDG_STATE_HOME/owlterm/daemon.log` | log of a background daemon, usually in `~/.local/state` |
 
@@ -100,8 +100,8 @@ the 104-byte Unix socket path limit, and falls back to `/tmp/owlterm-<UID>`
 socket has mode 0600. Anyone could create the one in `/tmp` first, so owlterm
 refuses it if it isn't yours, is a link, or others can write to it.
 
-`--socket PATH` or `OWLTERM_SOCKET` picks another socket. The certificate and
-token are written next to it, so one option moves the whole instance.
+`--socket PATH` or `OWLTERM_SOCKET` picks another socket. The files for
+remote windows are written next to it, so one option moves the whole instance.
 
 ## Protocol versions
 

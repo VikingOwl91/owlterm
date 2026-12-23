@@ -24,6 +24,7 @@ mod daemon;
 mod deploy;
 mod doctor;
 mod links;
+mod pair;
 mod palette;
 mod proto;
 mod ready;
@@ -87,6 +88,9 @@ enum Cmd {
         #[command(subcommand)]
         cmd: ctl::CtlCmd,
     },
+    /// Give another computer access to this one with a code that works once:
+    /// `owlterm pair` here prints it, `owlterm pair CODE` there uses it.
+    Pair(pair::PairArgs),
     /// Install a headless build on a machine over SSH, without root.
     Deploy(deploy::DeployArgs),
     /// Trust a daemon on another machine over QUIC.
@@ -120,11 +124,12 @@ pub struct ConnArgs {
     /// Connect over QUIC to this address instead of the Unix socket.
     #[arg(long, value_name = "ADDR")]
     quic: Option<SocketAddr>,
-    /// Daemon certificate to pin (default: the one `owlterm remote trust`
-    /// stored for ADDR, else this daemon's own).
+    /// Daemon certificate to pin (default: the one `owlterm pair` or
+    /// `owlterm remote trust` stored for ADDR, else this daemon's own).
     #[arg(long, requires = "quic")]
     cert: Option<PathBuf>,
-    /// QUIC access token (default: read from next to the socket). That
+    /// QUIC access token (default: the one from `owlterm pair` for ADDR,
+    /// else read from next to the socket). That
     /// it needs --quic is checked in `parse_cli`: only for one given
     /// here, not for one that the environment holds.
     #[arg(long, env = "OWLTERM_TOKEN", hide_env_values = true)]
@@ -139,7 +144,7 @@ impl ConnArgs {
                 addr,
                 cert: self.cert.clone().unwrap_or_else(|| paths.cert_for(addr)),
                 token: self.token.clone(),
-                token_file: paths.token.clone(),
+                token_file: paths.token_for(addr),
             },
         }
     }
@@ -313,6 +318,7 @@ fn main() -> Result<()> {
             outln!("{state} {quic}: {}", path.display());
             Ok(())
         }
+        Some(Cmd::Pair(args)) => runtime()?.block_on(pair::run(&paths, args)),
         Some(Cmd::Ctl { conn, cmd }) => {
             let ended = runtime()?.block_on(ctl::run(conn.target(&paths), cmd))?;
             if ended == ctl::Ended::TimedOut {
