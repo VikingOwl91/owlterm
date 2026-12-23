@@ -154,16 +154,31 @@ pub async fn visit_here(socket: &Path, place: proto::Place) -> Result<bool> {
         Some(ServerMsg::Visiting(proto::Visiting::Here)) => Ok(true),
         Some(ServerMsg::Visiting(proto::Visiting::NoWindow)) => Ok(false),
         Some(ServerMsg::Visiting(proto::Visiting::OldWindow)) => {
-            eprintln!(
-                "owlterm: opening a new window, as this one is of an older owlterm; \
-                 close it and get it back with `owlterm attach`"
-            );
+            // It was typed in just now, so its session is the active one.
+            let sessions = sessions(&mut conn).await.unwrap_or_default();
+            let session = sessions.iter().find(|s| s.active).map(|s| s.id);
+            eprintln!("{}", old_window(session));
             Ok(false)
         }
         Some(ServerMsg::Error(e)) => bail!("{e}"),
         Some(other) => bail!("unexpected reply: {other:?}"),
         None => bail!("daemon closed the connection"),
     }
+}
+
+/// What to do about a window whose process is too old to show another
+/// daemon. It holds `session`, which nothing else can attach to it: that
+/// takes a window of the new owlterm.
+fn old_window(session: Option<proto::SessionId>) -> String {
+    let (id, hint) = match session {
+        Some(id) => (id.to_string(), ""),
+        None => ("ID".to_owned(), "\n\n`owlterm ctl sessions` lists the IDs."),
+    };
+    format!(
+        "owlterm: opening a new window, as this one still runs an older owlterm. \
+         To bring its session to the new one, open another owlterm window, close this \
+         one, and type there:\n\n  owlterm attach {id}{hint}\n"
+    )
 }
 
 /// Why this owlterm and a daemon cannot talk, and what to update.

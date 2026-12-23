@@ -96,6 +96,32 @@ pub struct Binary {
     path: PathBuf,
 }
 
+#[cfg_attr(not(feature = "ui"), allow(dead_code))]
+impl Binary {
+    /// The path to run it by.
+    pub fn program(&self) -> PathBuf {
+        #[cfg(target_os = "linux")]
+        return fd_path(self.file.as_raw_fd()).into();
+        #[cfg(target_os = "macos")]
+        return self.path.clone();
+    }
+
+    /// Whether it is another file than the one this process runs.
+    #[cfg(target_os = "linux")]
+    pub fn is_new(&self) -> Result<bool> {
+        let ours = std::fs::metadata("/proc/self/exe").context("reading /proc/self/exe")?;
+        let there = self.file.metadata()?;
+        Ok((ours.dev(), ours.ino()) != (there.dev(), there.ino()))
+    }
+
+    /// Not known here: nothing names the file this process runs once
+    /// another one has its path.
+    #[cfg(target_os = "macos")]
+    pub fn is_new(&self) -> Result<bool> {
+        Ok(false)
+    }
+}
+
 /// The binary this process was started from, as it is on disk now: after
 /// an install that is the new one, and the kernel's name for ours says
 /// `(deleted)`.
@@ -214,10 +240,7 @@ fn fd_path(fd: RawFd) -> String {
 /// terminals. An error if it cannot take over at all: no reload in it,
 /// or another form of state.
 pub async fn asks(binary: &Binary) -> Result<bool> {
-    #[cfg(target_os = "linux")]
-    let mut command = tokio::process::Command::new(fd_path(binary.file.as_raw_fd()));
-    #[cfg(target_os = "macos")]
-    let mut command = tokio::process::Command::new(&binary.path);
+    let mut command = tokio::process::Command::new(binary.program());
     command
         .args(["daemon", "state-format"])
         .stdin(std::process::Stdio::null())

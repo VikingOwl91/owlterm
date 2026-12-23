@@ -138,8 +138,8 @@ command in the background or outside owlterm, and in a pane of a daemon on anoth
 socket, such as one opened with `-e` or `--cwd`.
 
 This needs the owlterm on your computer only to be new enough, not the one on the
-server. After an update, run `owlterm daemon reload`, then close windows that were
-open before it and get them back with `owlterm attach`.
+server. After an update, run `owlterm daemon reload`: open windows
+[switch to the new owlterm](daemon.md#open-windows) with it.
 
 ### What a remote window does
 

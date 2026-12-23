@@ -50,7 +50,7 @@ use smithay_client_toolkit::shm::{Shm, ShmHandler};
 use smithay_client_toolkit::{delegate_registry, registry_handlers};
 use tokio::sync::mpsc;
 
-use super::app::{AppCore, Init, Platform, TimerKind};
+use super::app::{AppCore, Init, Kept, Platform, TimerKind};
 use super::config;
 use super::net::{NetEvent, UiSender};
 use super::pointer::PointerShape;
@@ -75,6 +75,8 @@ pub fn make_ui_channel() -> Result<(
 pub struct WindowOpts {
     pub app_id: String,
     pub title: String,
+    pub maximized: bool,
+    pub fullscreen: bool,
 }
 
 pub fn run_loop(
@@ -111,6 +113,12 @@ pub fn run_loop(
     window.set_title(&opts.title);
     window.set_app_id(&opts.app_id);
     window.set_min_size(Some((200, 120)));
+    if opts.maximized {
+        window.set_maximized();
+    }
+    if opts.fullscreen {
+        window.set_fullscreen(None);
+    }
     let scaling = scale::Scaling::new(&globals, &qh, window.wl_surface());
     let blur = blur::Blur::new(&globals, &qh, window.wl_surface());
     window.commit();
@@ -130,6 +138,8 @@ pub fn run_loop(
         cursor_shape_device: None,
         pointer_enter_serial: None,
         opaque: None,
+        maximized: false,
+        fullscreen: false,
         blur,
         scaling,
         qh: qh.clone(),
@@ -209,6 +219,9 @@ pub(super) struct WaylandPlatform {
     cursor_shape_device: Option<WpCursorShapeDeviceV1>,
     pub(super) pointer_enter_serial: Option<u32>,
     opaque: Option<(u32, u32)>,
+    /// As the compositor last said.
+    maximized: bool,
+    fullscreen: bool,
     blur: blur::Blur,
     scaling: scale::Scaling,
     qh: QueueHandle<WaylandApp>,
@@ -257,6 +270,14 @@ impl Platform for WaylandPlatform {
 
     fn paste(&mut self) {
         self.request_paste();
+    }
+
+    fn kept(&self) -> Kept {
+        Kept {
+            maximized: self.maximized,
+            fullscreen: self.fullscreen,
+            clipboard: self.offered.as_ref().map(|(_, text)| text.clone()),
+        }
     }
 
     fn present(
@@ -436,6 +457,10 @@ impl WindowHandler for WaylandApp {
         configure: WindowConfigure,
         _: u32,
     ) {
+        // Some compositors call a tiled window maximized too. Nobody asked
+        // for that, and asking for it could take the window out of its tile.
+        self.platform.maximized = configure.is_maximized() && !configure.is_tiled();
+        self.platform.fullscreen = configure.is_fullscreen();
         self.core.on_configure(
             (
                 configure.new_size.0.map(|v| v.get()),

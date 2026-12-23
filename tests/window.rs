@@ -581,3 +581,136 @@ fn a_window_shows_a_daemon_elsewhere_and_comes_back() {
     home.has_sessions(&[(1, 1, 0)]);
     assert!(runs(shell));
 }
+
+/// After an update and `daemon reload` the installed owlterm goes on for an
+/// open window: `window` ends well, and one process of it is there instead.
+fn updates(scratch: &Scratch, window: &mut common::Window) -> u32 {
+    assert!(window.ends_well(), "{}", window.log());
+    let updated = scratch.updated();
+    assert_eq!(updated.len(), 1, "{updated:?}: {}", window.log());
+    updated[0]
+}
+
+#[test]
+#[ignore = "starts a compositor: OWLTERM_E2E_COMPOSITOR=cage and --ignored"]
+fn a_window_goes_on_with_the_installed_owlterm() {
+    let scratch = Scratch::new();
+    let _daemon = scratch.daemon(&[]);
+    scratch.installs();
+    let display = scratch.display();
+    let mut window = display.installed(&["ui", "--no-spawn", "--font-size", "30"]);
+    scratch.has_sessions(&[(1, 1, 1)]);
+    display.reaches(1);
+    let size = scratch.size(1);
+    let shell = shell_pid(&scratch, 1, "before");
+    // Copied in the old window, for the clipboard to hold.
+    scratch.send(
+        1,
+        "printf '\\033]52;c;emVicmE=\\007'; echo $((6*7))-copied\\n",
+    );
+    scratch.shows(1, "42-copied");
+
+    // The same program is no update: the window stays.
+    scratch.ok(&["daemon", "reload"]);
+    scratch.has_sessions(&[(1, 1, 1)]);
+    display.reaches(1);
+    assert!(window.runs(), "{}", window.log());
+
+    scratch.installs();
+    scratch.ok(&["daemon", "reload"]);
+    let new = updates(&scratch, &mut window);
+    scratch.has_sessions(&[(1, 1, 1)]);
+    display.reaches(1);
+    assert_eq!(shell_pid(&scratch, 1, "after"), shell);
+    assert_eq!(scratch.size(1), size, "the font size was not kept");
+    display.types("echo got-");
+    scratch.shows(1, "$ echo got-");
+    display.presses(&["ctrl", "shift"], "v");
+    scratch.shows(1, "$ echo got-zebra");
+    display.presses(&[], "Return");
+
+    // And the next update finds the window that came of this one.
+    scratch.installs();
+    scratch.ok(&["daemon", "reload"]);
+    eventually("the second update", || {
+        let updated = scratch.updated();
+        (updated.len() == 1 && updated[0] != new).then_some(())
+    });
+    scratch.has_sessions(&[(1, 1, 1)]);
+    display.reaches(1);
+    assert_eq!(shell_pid(&scratch, 1, "again"), shell);
+}
+
+#[test]
+#[ignore = "starts a compositor: OWLTERM_E2E_COMPOSITOR=cage and --ignored"]
+fn a_window_stays_when_the_installed_owlterm_does_not_start() {
+    let scratch = Scratch::new();
+    let _daemon = scratch.daemon(&[]);
+    scratch.installs();
+    let display = scratch.display();
+    let mut window = display.installed(&["ui", "--no-spawn"]);
+    scratch.has_sessions(&[(1, 1, 1)]);
+    display.reaches(1);
+    let (cols, rows) = scratch.size(1);
+    scratch.installs_file("/bin/false".as_ref());
+    scratch.ok(&["daemon", "reload"]);
+    // It says so on a line at its top, and goes on.
+    eventually("the message", || {
+        (scratch.size(1) == (cols, rows - 1)).then_some(())
+    });
+    assert!(window.log().contains("Not updated"), "{}", window.log());
+    display.reaches(1);
+    assert!(window.runs(), "{}", window.log());
+
+    // The next one that works is taken.
+    scratch.installs();
+    scratch.ok(&["daemon", "reload"]);
+    updates(&scratch, &mut window);
+    scratch.has_sessions(&[(1, 1, 1)]);
+    display.reaches(1);
+}
+
+/// A window that shows a daemon elsewhere, with its session here behind it:
+/// both are there after the update, whichever daemon reloads.
+#[test]
+#[ignore = "starts a compositor: OWLTERM_E2E_COMPOSITOR=cage and --ignored"]
+fn a_window_on_a_visit_is_still_there_after_an_update() {
+    for reloads_here in [true, false] {
+        let server = Scratch::new();
+        let addr = free_port();
+        let _there = server.daemon(&["--listen-quic", &addr]);
+        let home = Scratch::new();
+        let _here = home.daemon(&[]);
+        home.installs();
+        let display = home.display();
+        let mut window = display.installed(&["ui", "--no-spawn"]);
+        home.has_sessions(&[(1, 1, 1)]);
+        display.reaches(1);
+        let shell = shell_pid(&home, 1, "before");
+        let file = |name| server.socket().with_file_name(name);
+        let token = std::fs::read_to_string(file("quic-token")).unwrap();
+        let line = format!(
+            "OWLTERM_TOKEN={} {} --socket {} --quic {addr} --cert {}\\n",
+            token.trim(),
+            env!("CARGO_BIN_EXE_owlterm"),
+            home.socket().display(),
+            file("quic-cert.der").display(),
+        );
+        home.send(1, &line);
+        server.has_sessions(&[(1, 1, 1)]);
+        display.reaches_in(&server, 1);
+
+        home.installs();
+        let reloads = if reloads_here { &home } else { &server };
+        reloads.ok(&["daemon", "reload"]);
+        updates(&home, &mut window);
+        server.has_sessions(&[(1, 1, 1)]);
+        home.has_sessions(&[(1, 1, 1)]);
+        display.reaches_in(&server, 1);
+        // Back to the session here, with the shell it had.
+        display.presses(&["ctrl", "shift"], "d");
+        server.has_sessions(&[(1, 1, 0)]);
+        display.reaches(1);
+        assert_eq!(shell_pid(&home, 1, "after"), shell);
+    }
+}
