@@ -67,6 +67,21 @@ pub async fn sessions(conn: &mut Conn) -> Result<Vec<SessionInfo>> {
     }
 }
 
+/// What runs in the daemon's sessions, or None from one that is too old to
+/// say.
+pub async fn details(conn: &mut Conn) -> Result<Option<Vec<proto::SessionDetail>>> {
+    if conn.agreed.is_none_or(|a| a.caps & proto::CAP_END == 0) {
+        return Ok(None);
+    }
+    proto::write_msg(&mut conn.wr, &ClientMsg::Details).await?;
+    match proto::read_msg::<_, ServerMsg>(&mut conn.rd).await? {
+        Some(ServerMsg::Details(details)) => Ok(Some(details)),
+        Some(ServerMsg::Error(e)) => bail!("daemon: {e}"),
+        Some(other) => bail!("unexpected reply: {other:?}"),
+        None => bail!("daemon closed the connection"),
+    }
+}
+
 /// `owlterm attach` typed in an owlterm pane: switches the window showing
 /// it to `wanted` (or the session detached last). Returns the session now
 /// shown, or None when not typed in a pane of the daemon on `conn` (or

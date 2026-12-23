@@ -767,7 +767,22 @@ impl Server {
     /// Closes a pane; a session whose last pane closed ends, and with it
     /// its windows.
     fn remove_pane(&self, id: PaneId) {
-        let mut inner = self.inner.lock();
+        self.remove_panes(self.inner.lock(), &[id]);
+    }
+
+    fn remove_panes(&self, mut inner: parking_lot::MutexGuard<Inner>, ids: &[PaneId]) {
+        for id in ids {
+            self.take_out(&mut inner, *id);
+        }
+        let empty = inner.sessions.is_empty();
+        drop(inner);
+        self.bump_layout();
+        if empty && self.standalone {
+            let _ = self.shutdown.send(true);
+        }
+    }
+
+    fn take_out(&self, inner: &mut Inner, id: PaneId) {
         let Some(pane) = inner.panes.remove(&id) else {
             return;
         };
@@ -782,18 +797,64 @@ impl Server {
                     }
                     s.tree = tree;
                     inner.sessions.insert(session, s);
-                    self.relayout(&mut inner, session);
+                    self.relayout(inner, session);
                 }
                 None if inner.active == Some(session) => inner.active = None,
                 None => {}
             }
         }
-        let empty = inner.sessions.is_empty();
+    }
+
+    /// What runs in every session. Reads `/proc`.
+    fn details(&self) -> Vec<proto::SessionDetail> {
+        let inner = self.inner.lock();
+        let sessions: Vec<_> = inner
+            .sessions
+            .keys()
+            .map(|id| (*id, inner.session_panes(*id)))
+            .collect();
+        // Not while holding the lock.
         drop(inner);
-        self.bump_layout();
-        if empty && self.standalone {
-            let _ = self.shutdown.send(true);
+        let detail = |(id, panes): (SessionId, Vec<Arc<Pane>>)| proto::SessionDetail {
+            id,
+            panes: panes.iter().map(|pane| pane.detail()).collect(),
+        };
+        sessions.into_iter().map(detail).collect()
+    }
+
+    /// Ends a session, as closing all its panes would. One that runs a
+    /// program is kept unless `running`, one that a window shows unless
+    /// `shown`. Reads `/proc`.
+    fn end(&self, id: SessionId, running: bool, shown: bool) -> proto::Ending {
+        use proto::Ending;
+        let kept = |inner: &Inner| {
+            if !inner.sessions.contains_key(&id) {
+                Some(Ending::Unknown)
+            } else if !shown && inner.shown_by(id) > 0 {
+                Some(Ending::Shown)
+            } else {
+                None
+            }
+        };
+        let inner = self.inner.lock();
+        if let Some(kept) = kept(&inner) {
+            return kept;
         }
+        let panes = inner.session_panes(id);
+        // Not while holding the lock.
+        drop(inner);
+        let details: Vec<_> = panes.iter().map(|pane| pane.detail()).collect();
+        if !running && details.iter().any(|pane| !pane.running.is_empty()) {
+            return Ending::Running(details);
+        }
+        // A window may have come meanwhile.
+        let inner = self.inner.lock();
+        if let Some(kept) = kept(&inner) {
+            return kept;
+        }
+        let panes: Vec<_> = inner.session_panes(id).iter().map(|pane| pane.id).collect();
+        self.remove_panes(inner, &panes);
+        Ending::Ended(details)
     }
 
     fn focus(&self, conn: Option<WindowId>, dir: proto::Direction) {
@@ -1662,8 +1723,26 @@ async fn handle(
             tx.try_send(Out::Msg(m))
                 .map_err(|_| anyhow::anyhow!("writer gone"))
         };
+        // These two look at every process: off the runtime's threads.
+        if matches!(msg, ClientMsg::Details | ClientMsg::End { .. }) {
+            let srv = srv.clone();
+            let look = move || match msg {
+                ClientMsg::End {
+                    sessions,
+                    running,
+                    shown,
+                } => {
+                    let end = |id| (id, srv.end(id, running, shown));
+                    ServerMsg::Ended(sessions.into_iter().map(end).collect())
+                }
+                _ => ServerMsg::Details(srv.details()),
+            };
+            reply(tokio::task::spawn_blocking(look).await?)?;
+            continue;
+        }
         let result: Result<()> = (|| {
             match msg {
+                ClientMsg::Details | ClientMsg::End { .. } => unreachable!("answered above"),
                 ClientMsg::Hello { .. } => bail!("duplicate Hello"),
                 ClientMsg::Rehandshake(theirs) => {
                     if let Some(ours) = theirs.reply() {
@@ -2283,6 +2362,40 @@ mod tests {
         assert_eq!(panes(&srv, joined), [(2, 90, 30)]);
         assert!(srv.join(99, 80, 24).is_err());
         assert_eq!(srv.status().windows, 2, "c and the join");
+    }
+
+    #[tokio::test]
+    async fn only_what_was_asked_for_is_ended() {
+        use proto::Ending;
+        let srv = server();
+        let a = srv.attach_new(80, 24).unwrap();
+        let b = srv.attach_new(80, 24).unwrap();
+        srv.split(Some(b), SplitDir::Vertical).unwrap();
+        let (sa, sb) = (session(&srv, a), session(&srv, b));
+        srv.close_window(b);
+        assert_eq!(srv.end(99, true, true), Ending::Unknown);
+        // A window shows it, whatever runs there.
+        assert_eq!(srv.end(sa, true, false), Ending::Shown);
+        // cat is no shell at its prompt.
+        let Ending::Running(panes) = srv.end(sb, false, false) else {
+            panic!("not kept");
+        };
+        assert_eq!(panes.len(), 2);
+        assert_eq!(panes[0].running[0].name, "cat");
+        assert_eq!(panes[0].dir.as_deref(), Some("/"));
+        assert_eq!(srv.sessions().len(), 2, "both kept");
+        // With all its panes, and no other session.
+        assert_eq!(srv.end(sb, true, false), Ending::Ended(panes));
+        assert_eq!(srv.status().panes, 1);
+        assert_eq!(detailed(&srv), [sa]);
+        assert!(matches!(srv.end(sa, true, true), Ending::Ended(_)));
+        assert!(srv.layout(View::Window(a)).panes.is_empty(), "it closes");
+        assert!(srv.details().is_empty());
+    }
+
+    /// The sessions there are, by what `details` says of them.
+    fn detailed(srv: &Server) -> Vec<SessionId> {
+        srv.details().iter().map(|s| s.id).collect()
     }
 
     #[tokio::test]
