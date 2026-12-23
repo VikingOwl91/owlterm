@@ -5,6 +5,7 @@
 //! this machine to another network, and one that is lost is replaced in
 //! the same way. A window here can visit a daemon elsewhere and come back.
 
+use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -253,6 +254,24 @@ impl Outbox {
     }
 }
 
+/// The pings on their way over one connection, and whether the window sent
+/// each: it gets the answers to its own only.
+#[derive(Clone, Default)]
+struct Pings(Arc<Mutex<VecDeque<bool>>>);
+
+impl Pings {
+    fn sent(&self, by_window: bool) {
+        let mut pings = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        pings.push_back(by_window);
+    }
+
+    /// Whether the window sent the one answered now.
+    fn answered(&self) -> bool {
+        let mut pings = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        pings.pop_front().unwrap_or(false)
+    }
+}
+
 /// Sends what the window says, and a ping when `ask` wants one, until told
 /// to stop or the connection fails, and gives the outbox back for the next
 /// connection, with `wr`. None once the window is gone.
@@ -261,6 +280,7 @@ async fn send(
     quic: Option<quinn::Connection>,
     mut outbox: Outbox,
     ask: Arc<Notify>,
+    pings: Pings,
     notices: UiSender,
     mut stop: oneshot::Receiver<()>,
 ) -> Option<(Outbox, BoxWrite)> {
@@ -268,8 +288,17 @@ async fn send(
         let msg = match outbox.unsent.take() {
             Some(msg) => msg,
             None => tokio::select! {
-                msg = outbox.out.recv() => msg?,
-                () = ask.notified() => ClientMsg::Ping,
+                msg = outbox.out.recv() => {
+                    let msg = msg?;
+                    if matches!(msg, ClientMsg::Ping) {
+                        pings.sent(true);
+                    }
+                    msg
+                }
+                () = ask.notified() => {
+                    pings.sent(false);
+                    ClientMsg::Ping
+                }
                 _ = &mut stop => break,
             },
         };
@@ -519,10 +548,11 @@ impl Sender {
         quic: Option<quinn::Connection>,
         outbox: Outbox,
         ask: Arc<Notify>,
+        pings: Pings,
         ui: &UiSender,
     ) -> Self {
         let (stop, stopped) = oneshot::channel();
-        let task = tokio::spawn(send(wr, quic, outbox, ask, ui.clone(), stopped));
+        let task = tokio::spawn(send(wr, quic, outbox, ask, pings, ui.clone(), stopped));
         Self { stop, task }
     }
 
@@ -586,7 +616,8 @@ pub async fn network(
         let visiting = home.is_some();
         let quic = conn.quic.as_ref().map(|(_, conn)| conn.clone());
         let ask = Arc::new(Notify::new());
-        let sender = Sender::new(conn.wr, quic, outbox, ask.clone(), &ui);
+        let pings = Pings::default();
+        let sender = Sender::new(conn.wr, quic, outbox, ask.clone(), pings.clone(), &ui);
         let mut reloading = false;
         let mut showed = false;
         // Until the connection or the visit ends.
@@ -603,6 +634,7 @@ pub async fn network(
                         current.shows_session(id);
                     }
                     ServerMsg::Reloading => reloading = true,
+                    ServerMsg::Pong if !pings.answered() => {}
                     // Only the daemon here has a say in where to connect to.
                     ServerMsg::Visit(place) => {
                         if remote.is_none() {
@@ -933,6 +965,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_window_finds_its_daemon_again_after_a_reload() {
+        let copied = || ServerMsg::Clipboard("copied".into());
         let mut w = window("again").await;
         let config = TermConfig {
             scrollback: Some(4321),
@@ -950,14 +983,14 @@ mod tests {
         for _ in 0..3 {
             said(&mut w.daemon).await;
         }
-        for msg in [ServerMsg::Session(7), ServerMsg::Pong, ServerMsg::Reloading] {
+        for msg in [ServerMsg::Session(7), copied(), ServerMsg::Reloading] {
             proto::write_msg(&mut w.daemon, &msg).await.unwrap();
         }
         close(w.daemon);
         // What the window is not shown: its session and the reload.
         assert!(matches!(
             heard(&mut w.events).await,
-            NetEvent::Msg(ServerMsg::Pong)
+            NetEvent::Msg(ServerMsg::Clipboard(_))
         ));
         // Typed while the daemon is away.
         w.say.send(ClientMsg::Paste("typed".into())).unwrap();
@@ -977,12 +1010,10 @@ mod tests {
         assert!(matches!(heard(&mut w.events).await, NetEvent::Rejoined));
         assert!(matches!(heard(&mut w.events).await, NetEvent::Reloaded));
         // And it goes on as before.
-        proto::write_msg(&mut daemon, &ServerMsg::Pong)
-            .await
-            .unwrap();
+        proto::write_msg(&mut daemon, &copied()).await.unwrap();
         assert!(matches!(
             heard(&mut w.events).await,
-            NetEvent::Msg(ServerMsg::Pong)
+            NetEvent::Msg(ServerMsg::Clipboard(_))
         ));
         std::fs::remove_dir_all(w.dir).unwrap();
     }
@@ -1005,6 +1036,7 @@ mod tests {
             None,
             outbox,
             ask.clone(),
+            Pings::default(),
             ui.clone(),
             stopped,
         )
@@ -1018,6 +1050,7 @@ mod tests {
             None,
             outbox.unwrap().0,
             ask,
+            Pings::default(),
             ui,
             stopped,
         ));
@@ -1372,6 +1405,19 @@ mod tests {
         for _ in 0..2 {
             assert_eq!(said(&mut daemon.rd).await, bytes(&ClientMsg::Ping));
         }
+        // The window hears the answer to its own ping, not those to these.
+        say.send(ClientMsg::Ping).unwrap();
+        assert_eq!(said(&mut daemon.rd).await, bytes(&ClientMsg::Ping));
+        for _ in 0..3 {
+            proto::write_msg(&mut daemon.wr, &ServerMsg::Pong)
+                .await
+                .unwrap();
+        }
+        assert!(matches!(
+            heard(&mut events).await,
+            NetEvent::Msg(ServerMsg::Pong)
+        ));
+        assert_eq!(said(&mut daemon.rd).await, bytes(&ClientMsg::Ping));
         assert!(events.try_recv().is_err(), "an idle session was told");
 
         open.send(false).unwrap();

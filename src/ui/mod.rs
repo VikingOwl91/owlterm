@@ -15,6 +15,7 @@ mod net;
 mod pointer;
 mod render;
 mod shortcuts;
+mod typed;
 #[cfg(target_os = "linux")]
 mod wayland;
 
@@ -255,6 +256,7 @@ fn run_platform(mut paths: Paths, mut args: UiArgs, taken: Option<handover::Take
         taken,
         ui,
         shown,
+        remote,
         visiting,
         daemon_host,
         notices,

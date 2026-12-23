@@ -58,8 +58,9 @@ the rest, also in the build without the window.
 | `tests/deploy.rs` | `owlterm deploy` with a stand-in for `ssh`, `owlterm daemon enable` with one for systemd, and what the headless binary links |
 | `tests/window.rs` | windows: keys, sessions, a reload under them (also over QUIC), an update under them, windows from elsewhere, scrolling, search, vi mode and its links, config reload |
 | `tests/pointer.rs` | windows under a pointer: focus, the wheel, selections, links, the message, programs that take the mouse |
-| `tests/picture.rs` | what only the picture shows: colours, the cursor's shape, opacity, the line under a link, the lines of the focused pane, an output with a scale |
+| `tests/picture.rs` | what only the picture shows: colours, the cursor's shape, opacity, the line under a link, the lines of the focused pane, an output with a scale, typed text ahead of the daemon |
 | `tests/common/output.rs` | gives the output a scale: a client of the compositor that asks for it |
+| `tests/common/slow.rs` | a slow network, or one that lets nothing through, in front of a daemon |
 | `tests/common/pointer.rs` | the pointer: a client of the compositor that asks for a virtual one |
 
 The tests in `tests/window.rs`, `tests/pointer.rs` and `tests/picture.rs` start a
@@ -169,6 +170,7 @@ When you write one:
 | `src/ui/mod.rs` | window entry point and shared channel setup |
 | `src/ui/app.rs`, `shortcuts.rs`, `pointer.rs` | platform-independent UI core, shortcuts and pointer logic |
 | `src/ui/net.rs` | the window's connection |
+| `src/ui/typed.rs` | typed text shown before a slow daemon answers |
 | `src/ui/handover.rs` | a window that goes on as a process of the installed owlterm |
 | `src/ui/render.rs` | drawing |
 | `src/ui/config.rs` | the config file |

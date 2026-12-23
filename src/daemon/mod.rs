@@ -4,7 +4,7 @@
 
 mod bindings;
 mod guesses;
-mod keys;
+pub mod keys;
 mod layout;
 mod mouse;
 mod osc;

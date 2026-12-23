@@ -148,6 +148,25 @@ when the window closes. It never starts the remote daemon for you. Your local
 config applies, and every pane is [marked](configuration.md#remote-panes) with the
 address, unless you turned that off.
 
+### Typing over a slow connection
+
+When the server takes 20 ms or more to answer, a remote window shows what you type
+right away, and Backspace too, without waiting for the server. On a faster connection
+you see no difference: there the server's own answer is as good as instant.
+
+- **The first letter still waits.** After Enter, Tab, an arrow key or a click, the
+  window waits until the program has shown a letter you typed, and only then goes
+  ahead. So a password stays hidden at a prompt that shows nothing or only `*`.
+- **A wrong guess** goes away with the server's next answer. That can happen where a
+  shell puts something else in place of what you typed, such as an abbreviation.
+- **Not in full-screen programs** such as vim, less or tmux, in vi mode, in scrolled
+  text, in the middle of a line, or for text that a line has no room for. There
+  everything appears when the server sends it, as before.
+- **While the pane shows `No connection`**, what you type at a prompt shows too, on a
+  fast network as well. It has not reached the server yet.
+
+The server needs no update for this.
+
 ### Sessions you left there
 
 Every `owlterm --quic ADDR` starts a new session, and leaving or closing the window

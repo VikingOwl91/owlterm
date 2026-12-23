@@ -13,6 +13,8 @@
 mod output;
 #[cfg(all(feature = "ui", target_os = "linux"))]
 pub mod pointer;
+#[cfg(all(feature = "ui", target_os = "linux"))]
+pub mod slow;
 
 use std::io::Read;
 use std::os::unix::fs::DirBuilderExt;
