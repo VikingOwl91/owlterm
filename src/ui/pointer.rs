@@ -64,6 +64,20 @@ pub struct Pointer {
 }
 
 impl Pointer {
+    /// Drops what it knows of panes, all gone at once: the buttons held and
+    /// the clicks were theirs.
+    pub fn forget(&mut self) {
+        *self = Pointer {
+            pos: self.pos,
+            inside: self.inside,
+            // Over the next screen it is looked at again.
+            hover: self.hover.take(),
+            // Its timer is still there, and ends by itself without a drag.
+            autoscroll: self.autoscroll,
+            ..Pointer::default()
+        };
+    }
+
     pub fn drag_pane(&self) -> Option<PaneId> {
         self.drag.map(|d| d.pane)
     }

@@ -103,6 +103,54 @@ pub async fn switch_here(
     }
 }
 
+/// `owlterm --quic` typed in an owlterm pane: has the window it was typed
+/// in show `place`, a daemon that answered just now, until that is over.
+/// False when the caller needs a window of its own; if that is only for
+/// something being too old, says so.
+#[cfg_attr(not(feature = "ui"), allow(dead_code))]
+pub async fn visit_here(socket: &Path, place: proto::Place) -> Result<bool> {
+    let pane = std::env::var("OWLTERM_PANE")
+        .ok()
+        .and_then(|p| p.parse::<proto::PaneId>().ok());
+    let (Some(pane), Ok(instance)) = (pane, std::env::var("OWLTERM_DAEMON")) else {
+        return Ok(false);
+    };
+    // The pane may be of a daemon on another socket.
+    let Ok(mut conn) = connect(&Target::Unix(socket.to_path_buf())).await else {
+        return Ok(false);
+    };
+    if conn.agreed.is_none_or(|a| a.caps & proto::CAP_VISIT == 0) {
+        eprintln!(
+            "owlterm: opening a new window, as the daemon here is an older owlterm; \
+             after `owlterm daemon reload`, windows opened from then on can show it themselves"
+        );
+        return Ok(false);
+    }
+    // SAFETY: getpgrp cannot fail.
+    let pgid = unsafe { libc::getpgrp() } as u32;
+    let msg = ClientMsg::Visit {
+        instance,
+        pane,
+        pgid,
+        place,
+    };
+    proto::write_msg(&mut conn.wr, &msg).await?;
+    match proto::read_msg::<_, ServerMsg>(&mut conn.rd).await? {
+        Some(ServerMsg::Visiting(proto::Visiting::Here)) => Ok(true),
+        Some(ServerMsg::Visiting(proto::Visiting::NoWindow)) => Ok(false),
+        Some(ServerMsg::Visiting(proto::Visiting::OldWindow)) => {
+            eprintln!(
+                "owlterm: opening a new window, as this one is of an older owlterm; \
+                 close it and get it back with `owlterm attach`"
+            );
+            Ok(false)
+        }
+        Some(ServerMsg::Error(e)) => bail!("{e}"),
+        Some(other) => bail!("unexpected reply: {other:?}"),
+        None => bail!("daemon closed the connection"),
+    }
+}
+
 /// Why this owlterm and a daemon cannot talk, and what to update.
 fn mismatch(target: &Target, peer: &Bootstrap) -> String {
     let ours = Bootstrap::OURS;

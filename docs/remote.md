@@ -54,6 +54,30 @@ The address is an IP address with a port, not a host name.
 Prefer `OWLTERM_TOKEN`: other users can see command-line arguments in the process
 list.
 
+### In the window you are in
+
+Typed in an owlterm window, `owlterm --quic ADDR` and `owlterm attach --quic ADDR`
+open no second window. The one you are in shows the remote session, and your own
+session waits, with everything in it still running. It comes back when
+
+- the last shell of the remote session exits,
+- you press Ctrl+Shift+D, which leaves the remote session running, detached, or
+- the connection is lost for good or the daemon there stops. A message at the top
+  then says why.
+
+Closing the window closes only the window: both sessions keep running.
+
+For a second window on purpose, add `--new-window`. You also get one with an option
+that is about a window (`--title`, `--app-id`, `--font-size`), when you run the
+command in the background or outside owlterm, and in a pane of a daemon on another
+socket, such as one opened with `-e` or `--cwd`.
+
+This needs the owlterm on your computer only to be new enough, not the one on the
+server. After an update, run `owlterm daemon reload`, then close windows that were
+open before it and get them back with `owlterm attach`.
+
+### What a remote window does
+
 A remote window behaves like a local one, with a session of its own that stays
 when the window closes. It never starts the remote daemon for you. Your local
 config applies, and every pane is [marked](configuration.md#remote-panes) with the
@@ -70,10 +94,11 @@ Wi-Fi to a phone's hotspot, or loses the network for a while:
   60 more seconds. Once it reaches the daemon it shows the same session again. What
   you type while that line is there is dropped, so that the shell never gets half a
   command, and the window tells you when something may be missing.
-- **After that** the window closes. The session keeps running: open it with
+- **After that** the window goes back to your own session if it showed one before,
+  and closes otherwise. The remote session keeps running: open it with
   `owlterm attach --quic ADDR`.
 
-A window also closes at once when the daemon refuses it, for example because its
+The same happens at once when the daemon refuses it, for example because its
 token was removed, or when the daemon was stopped.
 
 If the daemon's machine crashed and its daemon is up again within that time, the
@@ -154,6 +179,8 @@ does not connect over QUIC yet.
 - Besides what a window shows, its daemon can set the clipboard of the window's
   machine and have an `http`, `https` or `mailto` link opened there, at most one
   for each key you press in that window.
+- Only the daemon on your own computer can send a window to another daemon. One
+  elsewhere can't, and a window doesn't follow it if it tries.
 - The daemon refuses to be stopped, reloaded or asked for its status over QUIC.
   That guards against mistakes, not against someone with the token: their shell runs
   on the daemon's machine, where `owlterm daemon stop` works.

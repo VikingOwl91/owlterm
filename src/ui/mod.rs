@@ -88,9 +88,11 @@ fn run_platform(paths: Paths, args: UiArgs) -> Result<()> {
         anyhow::bail!("attach opens a session as it is, without a command or a directory");
     }
     #[cfg(target_os = "linux")]
-    let prepared = match args.attach {
-        None => Some(wayland::prepare()?),
-        Some(_) => None,
+    // Before a daemon is started for it. What may be shown in the window it
+    // is typed in needs no display.
+    let prepared = match (&args.attach, args.conn.quic) {
+        (None, None) => Some(wayland::prepare()?),
+        _ => None,
     };
     #[cfg(target_os = "macos")]
     let prepared = macos::prepare()?;
@@ -129,16 +131,14 @@ fn run_platform(paths: Paths, args: UiArgs) -> Result<()> {
         .map(|n| n.replacen("older", "Older", 1))
         .collect();
     let target = args.conn.target(&paths);
-    let daemon_host = match &target {
-        Target::Quic { addr, .. } if !addr.ip().is_loopback() => Some(addr.ip().to_string()),
-        _ => None,
-    };
+    let daemon_host = target.host();
     let mut conn = rt.block_on(client::connect(&target))?;
     let join = match args.attach {
         Some(wanted) => {
-            if rt
-                .block_on(client::switch_here(&mut conn, wanted))?
-                .is_some()
+            if !args.new_window
+                && rt
+                    .block_on(client::switch_here(&mut conn, wanted))?
+                    .is_some()
             {
                 rt.block_on(conn.close());
                 return Ok(());
@@ -147,6 +147,19 @@ fn run_platform(paths: Paths, args: UiArgs) -> Result<()> {
         }
         None => None,
     };
+    // Options for a window ask for one.
+    let own_window = args.new_window
+        || args.font_size.is_some()
+        || args.title.is_some()
+        || args.screenshot.is_some()
+        || args.app_id != APP_ID;
+    if !own_window && let Some(place) = target.place(join)? {
+        // It answered: what is wrong with it has been said in the pane.
+        if rt.block_on(client::visit_here(&paths.socket, place))? {
+            rt.block_on(conn.close());
+            return Ok(());
+        }
+    }
     let current = net::Current::new(&conn);
     let _goodbye = Goodbye {
         rt: &rt,
@@ -168,9 +181,12 @@ fn run_platform(paths: Paths, args: UiArgs) -> Result<()> {
     let (ui_tx, ui_rx) = macos::make_ui_channel()?;
 
     let (net_tx, net_rx) = mpsc::unbounded_channel::<ClientMsg>();
+    let (leave_tx, leave_rx) = mpsc::unbounded_channel();
     std::thread::Builder::new()
         .name("owlterm-net".into())
-        .spawn(move || runtime.block_on(net::network(conn, target, ui_tx, net_rx, current)))?;
+        .spawn(move || {
+            runtime.block_on(net::network(conn, target, ui_tx, net_rx, leave_rx, current))
+        })?;
 
     let loaded = config::Config::load();
     let init = app::Init {
@@ -182,6 +198,7 @@ fn run_platform(paths: Paths, args: UiArgs) -> Result<()> {
         standalone,
         fixed_title: args.title.is_some(),
         net: net_tx,
+        leave: leave_tx,
         screenshot: args.screenshot,
         exit_after_screenshot: args.exit_after_screenshot,
     };

@@ -3,16 +3,16 @@
 //! and when the daemon replaces itself the window finds it again and
 //! asks for the session it showed. Over QUIC the connection also follows
 //! this machine to another network, and one that is lost is replaced in
-//! the same way.
+//! the same way. A window here can visit a daemon elsewhere and come back.
 
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::client;
-use crate::proto::{self, ClientMsg, KeyAction, ServerMsg, SessionId, TermConfig};
+use crate::proto::{self, ClientMsg, KeyAction, Place, ServerMsg, SessionId, TermConfig};
 use crate::transport::{self, BoxWrite, Conn, Target};
 
 /// Sends `NetEvent`s from the network thread to the UI thread and wakes its
@@ -52,6 +52,12 @@ pub enum NetEvent {
     /// This window asked for its session again, after the daemon replaced
     /// itself or the connection was lost: the answer is on its way.
     Rejoined,
+    /// The window shows another daemon from now on: one elsewhere that it
+    /// visits, on `host` if that is another machine, or its own again.
+    Moved {
+        visiting: bool,
+        host: Option<String>,
+    },
     Closed(String),
 }
 
@@ -183,7 +189,7 @@ impl Outbox {
 }
 
 /// Sends what the window says until told to stop or the connection
-/// fails, and gives the outbox back for the next connection. None once
+/// fails, and gives the outbox back for the next connection, with `wr`. None once
 /// the window is gone.
 async fn send(
     mut wr: BoxWrite,
@@ -191,7 +197,7 @@ async fn send(
     mut outbox: Outbox,
     notices: UiSender,
     mut stop: oneshot::Receiver<()>,
-) -> Option<Outbox> {
+) -> Option<(Outbox, BoxWrite)> {
     loop {
         let msg = match outbox.unsent.take() {
             Some(msg) => msg,
@@ -224,21 +230,25 @@ async fn send(
             }
         }
     }
-    Some(outbox)
+    Some((outbox, wr))
 }
 
-/// Asks for `session` on a new connection, as this window showed it.
-async fn join(conn: &mut Conn, session: SessionId, said: &Said) -> anyhow::Result<()> {
+/// Asks for `session` on a new connection, or for a new one, as this window
+/// showed its last.
+async fn open(conn: &mut Conn, session: Option<SessionId>, said: &Said) -> anyhow::Result<()> {
     if let Some(config) = &said.config {
         proto::write_msg(&mut conn.wr, &ClientMsg::Config(config.clone())).await?;
     }
     let (cols, rows) = said.size.unwrap_or((80, 24));
-    let join = ClientMsg::Join {
-        session,
-        cols,
-        rows,
+    let ask = match session {
+        Some(session) => ClientMsg::Join {
+            session,
+            cols,
+            rows,
+        },
+        None => ClientMsg::Attach { cols, rows },
     };
-    proto::write_msg(&mut conn.wr, &join).await
+    proto::write_msg(&mut conn.wr, &ask).await
 }
 
 /// Connects to the daemon that took over and asks it for `session`.
@@ -248,7 +258,7 @@ async fn rejoin(target: &Target, session: SessionId, said: &Said) -> anyhow::Res
     // the daemon that leaves may still have answered.
     let ask = async || {
         let mut conn = client::connect(target).await?;
-        join(&mut conn, session, said).await?;
+        open(&mut conn, Some(session), said).await?;
         anyhow::Ok(conn)
     };
     for _ in 0..TRIES {
@@ -292,7 +302,7 @@ async fn regain(
             let ask = async {
                 let mut conn = client::connect(target).await?;
                 skipped |= outbox.skip();
-                join(&mut conn, session, &outbox.said).await?;
+                open(&mut conn, Some(session), &outbox.said).await?;
                 anyhow::Ok(conn)
             };
             match tokio::time::timeout(TRY, ask).await {
@@ -332,38 +342,145 @@ async fn follow(endpoint: &quinn::Endpoint, addr: SocketAddr) {
     }
 }
 
+/// The session a window goes back to when it is done with a daemon
+/// elsewhere. Its connection stays open meanwhile, unread by the window: the
+/// session keeps its place, and does not count as detached.
+struct Home {
+    target: Target,
+    session: watch::Receiver<SessionId>,
+    kept: tokio::task::JoinHandle<()>,
+}
+
+impl Home {
+    fn new(conn: Conn, target: Target, session: SessionId) -> Self {
+        let (now, session) = watch::channel(session);
+        let kept = tokio::spawn(async move {
+            let Conn { mut rd, wr, .. } = conn;
+            // Closed with the reading end only.
+            let _wr = wr;
+            while let Ok(Some(msg)) = proto::read_msg::<_, ServerMsg>(&mut rd).await {
+                // An `owlterm attach` can switch it meanwhile.
+                if let ServerMsg::Session(id) = msg {
+                    now.send_replace(id);
+                }
+            }
+        });
+        Self {
+            target,
+            session,
+            kept,
+        }
+    }
+}
+
+impl Drop for Home {
+    fn drop(&mut self) {
+        self.kept.abort();
+    }
+}
+
+/// The task that sends what the window says.
+struct Sender {
+    stop: oneshot::Sender<()>,
+    task: tokio::task::JoinHandle<Option<(Outbox, BoxWrite)>>,
+}
+
+impl Sender {
+    fn new(wr: BoxWrite, quic: Option<quinn::Connection>, outbox: Outbox, ui: &UiSender) -> Self {
+        let (stop, stopped) = oneshot::channel();
+        let task = tokio::spawn(send(wr, quic, outbox, ui.clone(), stopped));
+        Self { stop, task }
+    }
+
+    /// Ends it. None if the window is gone.
+    async fn stop(self) -> Option<(Outbox, BoxWrite)> {
+        let _ = self.stop.send(());
+        self.task.await.ok().flatten()
+    }
+}
+
+/// Why the window is done with a connection.
+enum End {
+    /// There is no window any more.
+    Window,
+    Connection(String),
+    /// Of a visit: its session has ended.
+    Session,
+    /// Of a visit: the daemon did not show the session asked for.
+    Refused(String),
+    /// Of a visit: the user wants to go back.
+    Left,
+    /// The daemon here sends the window to another one.
+    Visit(Place),
+}
+
+/// Connects to `target` and asks for `session` there, or a new one.
+async fn go(target: &Target, session: Option<SessionId>, said: &Said) -> anyhow::Result<Conn> {
+    let ask = async {
+        let mut conn = client::connect(target).await?;
+        open(&mut conn, session, said).await?;
+        anyhow::Ok(conn)
+    };
+    tokio::time::timeout(TRY, ask)
+        .await
+        .unwrap_or_else(|_| Err(anyhow::anyhow!("it does not answer")))
+}
+
+/// Carries the window's connection until it is over. `leave` brings the
+/// window back from a daemon elsewhere.
 pub async fn network(
     mut conn: Conn,
-    target: Target,
+    mut target: Target,
     ui: UiSender,
     out: mpsc::UnboundedReceiver<ClientMsg>,
+    mut leave: mpsc::UnboundedReceiver<()>,
     current: Current,
 ) {
     let mut outbox = Outbox::new(out);
     let mut session = None;
-    // The daemon's address, over QUIC.
-    let remote = match &target {
-        Target::Quic { addr, .. } => Some(*addr),
-        Target::Unix(_) => None,
-    };
+    // Where to go back to, on a visit.
+    let mut home: Option<Home> = None;
+    // The connection kept there, until the one that replaces it shows the
+    // session: a window's own daemon ends when no window is left.
+    let mut kept: Option<Home> = None;
     loop {
-        let (stop, stopped) = oneshot::channel();
+        // The daemon's address, over QUIC.
+        let remote = target.addr();
+        let visiting = home.is_some();
         let quic = conn.quic.as_ref().map(|(_, conn)| conn.clone());
-        let sender = tokio::spawn(send(conn.wr, quic, outbox, ui.clone(), stopped));
+        let sender = Sender::new(conn.wr, quic, outbox, &ui);
         let mut reloading = false;
-        // Until the connection ends; None once the window is gone.
+        let mut showed = false;
+        // Until the connection or the visit ends.
         let read = async {
             loop {
-                match proto::read_msg::<_, ServerMsg>(&mut conn.rd).await {
-                    Ok(Some(ServerMsg::Session(id))) => session = Some(id),
-                    Ok(Some(ServerMsg::Reloading)) => reloading = true,
-                    Ok(Some(msg)) => {
-                        if !ui.send(NetEvent::Msg(msg)) {
-                            return None;
+                let msg = match proto::read_msg::<_, ServerMsg>(&mut conn.rd).await {
+                    Ok(Some(msg)) => msg,
+                    Ok(None) => return End::Connection("daemon closed the connection".to_owned()),
+                    Err(e) => return End::Connection(format!("connection lost: {e:#}")),
+                };
+                match msg {
+                    ServerMsg::Session(id) => session = Some(id),
+                    ServerMsg::Reloading => reloading = true,
+                    // Only the daemon here has a say in where to connect to.
+                    ServerMsg::Visit(place) => {
+                        if remote.is_none() {
+                            return End::Visit(place);
                         }
                     }
-                    Ok(None) => return Some("daemon closed the connection".to_owned()),
-                    Err(e) => return Some(format!("connection lost: {e:#}")),
+                    ServerMsg::Layout(layout) if visiting && layout.panes.is_empty() => {
+                        return End::Session;
+                    }
+                    ServerMsg::Error(e) if visiting && !showed => return End::Refused(e),
+                    msg => {
+                        if matches!(msg, ServerMsg::Layout(_)) {
+                            showed = true;
+                            kept = None;
+                        }
+                        if !ui.send(NetEvent::Msg(msg)) {
+                            return End::Window;
+                        }
+                    }
                 }
             }
         };
@@ -379,71 +496,190 @@ pub async fn network(
         let ended = tokio::select! {
             ended = read => ended,
             () = moves => unreachable!("follows until the connection ends"),
+            Some(()) = leave.recv(), if visiting => End::Left,
         };
-        let Some(reason) = ended else { return };
 
-        // Gone silent, or the daemon does not know the connection any more,
-        // as after this machine slept: nobody ended it on purpose.
-        let lost = conn.quic.as_ref().map(|(_, conn)| conn).filter(|conn| {
-            use quinn::ConnectionError::{Reset, TimedOut};
-            matches!(conn.close_reason(), Some(TimedOut | Reset))
-        });
-        if let (Some(old), Some(addr), Some(session), false) = (lost, remote, session, reloading) {
-            if !ui.send(NetEvent::Lost) {
-                return;
+        // What to tell about a visit that is over.
+        let why = match ended {
+            End::Window => return,
+            End::Visit(place) => {
+                let Some((back, wr)) = sender.stop().await else {
+                    return;
+                };
+                outbox = back;
+                conn.wr = wr;
+                let Some(here) = session else { continue };
+                let wanted = place.session;
+                let there = Target::from(place);
+                match go(&there, wanted, &outbox.said).await {
+                    Ok(new) => {
+                        let old = std::mem::replace(&mut conn, new);
+                        let host = there.host();
+                        let old_target = std::mem::replace(&mut target, there);
+                        home = Some(Home::new(old, old_target, here));
+                        session = None;
+                        current.is(&conn);
+                        // Pressed too late for the last visit.
+                        while leave.try_recv().is_ok() {}
+                        let visiting = true;
+                        if !ui.send(NetEvent::Moved { visiting, host }) {
+                            return;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = ui.send(NetEvent::Notice(format!("Not connected: {e:#}")));
+                    }
+                }
+                continue;
             }
-            let _ = stop.send(());
-            let Ok(Some(back)) = sender.await else { return };
-            outbox = back;
-            let unsure = outbox.input_at.take() == Some(received(old));
-            match regain(&target, addr, session, &mut outbox, WINDOW).await {
-                Ok((new, skipped)) => {
-                    conn = new;
-                    current.is(&conn);
-                    if !ui.send(NetEvent::Rejoined) {
+            End::Session | End::Left => {
+                outbox = match part(&conn.quic, sender).await {
+                    Some(outbox) => outbox,
+                    None => return,
+                };
+                None
+            }
+            End::Refused(e) => {
+                outbox = match part(&conn.quic, sender).await {
+                    Some(outbox) => outbox,
+                    None => return,
+                };
+                Some(e)
+            }
+            End::Connection(reason) => {
+                // Gone silent, or the daemon does not know the connection any
+                // more, as after this machine slept: nobody ended it on
+                // purpose.
+                let lost = conn.quic.as_ref().map(|(_, conn)| conn).filter(|conn| {
+                    use quinn::ConnectionError::{Reset, TimedOut};
+                    matches!(conn.close_reason(), Some(TimedOut | Reset))
+                });
+                match (lost, remote, session) {
+                    (Some(old), Some(addr), Some(id)) if !reloading => {
+                        if !ui.send(NetEvent::Lost) {
+                            return;
+                        }
+                        let Some((back, _)) = sender.stop().await else {
+                            return;
+                        };
+                        outbox = back;
+                        let unsure = outbox.input_at.take() == Some(received(old));
+                        let regained = tokio::select! {
+                            regained = regain(&target, addr, id, &mut outbox, WINDOW) => {
+                                Some(regained)
+                            }
+                            Some(()) = leave.recv(), if visiting => None,
+                        };
+                        match regained {
+                            Some(Ok((new, skipped))) => {
+                                conn = new;
+                                current.is(&conn);
+                                if !ui.send(NetEvent::Rejoined) {
+                                    return;
+                                }
+                                if unsure || skipped {
+                                    let _ = ui.send(NetEvent::Notice(INPUT_LOST.to_owned()));
+                                }
+                                continue;
+                            }
+                            Some(Err(e)) => {
+                                Some(format!("connection to {addr} lost, session {id}: {e:#}"))
+                            }
+                            None => None,
+                        }
+                    }
+                    // Only a daemon that said so comes back, and only a
+                    // session it named can be asked for.
+                    (_, _, Some(id)) if reloading => {
+                        let Some((back, _)) = sender.stop().await else {
+                            return;
+                        };
+                        outbox = back;
+                        // Heard: the daemon waits for this before it goes.
+                        if let Some((_, old)) = &conn.quic {
+                            old.close(0u32.into(), b"reloading");
+                        }
+                        // Keeps the QUIC endpoint of the old connection until
+                        // the new one stands.
+                        let rejoined = tokio::select! {
+                            rejoined = rejoin(&target, id, &outbox.said) => Some(rejoined),
+                            Some(()) = leave.recv(), if visiting => None,
+                        };
+                        match rejoined {
+                            Some(Ok(new)) => {
+                                conn = new;
+                                current.is(&conn);
+                                if !ui.send(NetEvent::Rejoined) {
+                                    return;
+                                }
+                                continue;
+                            }
+                            Some(Err(e)) => Some(format!(
+                                "the daemon did not come back from its reload: {e:#}"
+                            )),
+                            None => None,
+                        }
+                    }
+                    _ if visiting => {
+                        outbox = match part(&conn.quic, sender).await {
+                            Some(outbox) => outbox,
+                            None => return,
+                        };
+                        Some(reason)
+                    }
+                    _ => {
+                        let _ = ui.send(NetEvent::Closed(reason));
                         return;
                     }
-                    if unsure || skipped {
-                        let _ = ui.send(NetEvent::Notice(INPUT_LOST.to_owned()));
-                    }
-                    continue;
-                }
-                Err(e) => {
-                    let reason = format!("connection to {addr} lost, session {session}: {e:#}");
-                    let _ = ui.send(NetEvent::Closed(reason));
-                    return;
                 }
             }
-        }
+        };
 
-        // Only a daemon that said so comes back, and only a session it
-        // named can be asked for.
-        let Some(session) = session.filter(|_| reloading) else {
-            let _ = ui.send(NetEvent::Closed(reason));
+        let Some(back) = home.take() else {
+            let _ = ui.send(NetEvent::Closed(why.unwrap_or_default()));
             return;
         };
-        let _ = stop.send(());
-        let Ok(Some(back)) = sender.await else { return };
-        outbox = back;
-        // Heard: the daemon waits for this before it goes.
-        if let Some((_, old)) = &conn.quic {
-            old.close(0u32.into(), b"reloading");
-        }
-        // Keeps the QUIC endpoint of the old connection until the new
-        // one stands.
-        conn = match rejoin(&target, session, &outbox.said).await {
+        // Typed for the shell over there, not for the one here.
+        outbox.skip();
+        outbox.input_at = None;
+        let here = *back.session.borrow();
+        conn = match rejoin(&back.target, here, &outbox.said).await {
             Ok(conn) => conn,
             Err(e) => {
-                let reason = format!("the daemon did not come back from its reload: {e:#}");
+                let why = why.map(|why| format!("{why}; ")).unwrap_or_default();
+                let reason = format!("{why}the daemon here is not reached: {e:#}");
                 let _ = ui.send(NetEvent::Closed(reason));
                 return;
             }
         };
+        target = back.target.clone();
+        session = Some(here);
+        kept = Some(back);
         current.is(&conn);
-        if !ui.send(NetEvent::Rejoined) {
+        let moved = NetEvent::Moved {
+            visiting: false,
+            host: None,
+        };
+        if !ui.send(moved) {
             return;
         }
+        if let Some(why) = why {
+            let _ = ui.send(NetEvent::Notice(format!("Back here: {why}")));
+        }
     }
+}
+
+/// Ends a visit's connection, so that the daemon there knows at once, and
+/// gives the outbox back; None once the window is gone.
+async fn part(
+    conn: &Option<(quinn::Endpoint, quinn::Connection)>,
+    sender: Sender,
+) -> Option<Outbox> {
+    // First: the sender may wait for a daemon that takes nothing.
+    if let Some((_, quic)) = conn {
+        quic.close(0u32.into(), b"left");
+    }
+    sender.stop().await.map(|(outbox, _)| outbox)
 }
 
 #[cfg(test)]
@@ -507,6 +743,7 @@ mod tests {
         daemon: UnixStream,
         events: mpsc::UnboundedReceiver<NetEvent>,
         say: mpsc::UnboundedSender<ClientMsg>,
+        leave: mpsc::UnboundedSender<()>,
         dir: std::path::PathBuf,
     }
 
@@ -520,8 +757,11 @@ mod tests {
         let (tx, events) = mpsc::unbounded_channel();
         let ui = UiSender::new(tx, || {});
         let (say, out) = mpsc::unbounded_channel();
-        tokio::spawn(network(conn.unwrap(), target, ui, out, Current::default()));
+        let (leave, left) = mpsc::unbounded_channel();
+        let current = Current::default();
+        tokio::spawn(network(conn.unwrap(), target, ui, out, left, current));
         Window {
+            leave,
             listener,
             daemon,
             events,
@@ -602,7 +842,7 @@ mod tests {
         let (next, mut daemon) = UnixStream::pair().unwrap();
         say.send(paste("later")).unwrap();
         let (_stop, stopped) = oneshot::channel();
-        tokio::spawn(send(Box::new(next), None, outbox.unwrap(), ui, stopped));
+        tokio::spawn(send(Box::new(next), None, outbox.unwrap().0, ui, stopped));
         assert_eq!(said(&mut daemon).await, bytes(&paste("typed")));
         assert_eq!(said(&mut daemon).await, bytes(&paste("later")));
     }
@@ -712,6 +952,105 @@ mod tests {
         }
     }
 
+    async fn moved(events: &mut mpsc::UnboundedReceiver<NetEvent>) -> bool {
+        match heard(events).await {
+            NetEvent::Moved { visiting, .. } => visiting,
+            NetEvent::Notice(notice) => panic!("notice: {notice}"),
+            NetEvent::Closed(reason) => panic!("closed: {reason}"),
+            _ => panic!("something else"),
+        }
+    }
+
+    /// A layout with one pane, or of a session that ended.
+    fn layout(ended: bool) -> ServerMsg {
+        let pane = proto::PaneRect {
+            id: 1,
+            x: 0,
+            y: 0,
+            cols: 80,
+            rows: 24,
+        };
+        ServerMsg::Layout(proto::Layout {
+            cols: 80,
+            rows: 24,
+            focused: Some(1),
+            panes: if ended { Vec::new() } else { vec![pane] },
+        })
+    }
+
+    #[tokio::test]
+    async fn a_window_visits_another_daemon_and_comes_back() {
+        let remote = Remote::new("visit");
+        let mut w = window("visit").await;
+        let (cols, rows) = (80, 24);
+        let attach = ClientMsg::Attach { cols, rows };
+        w.say.send(attach.clone()).unwrap();
+        assert_eq!(said(&mut w.daemon).await, bytes(&attach));
+        let place = remote.target.place(None).unwrap().unwrap();
+        for msg in [ServerMsg::Session(7), ServerMsg::Visit(place.clone())] {
+            proto::write_msg(&mut w.daemon, &msg).await.unwrap();
+        }
+        let home = ClientMsg::Join {
+            session: 7,
+            cols,
+            rows,
+        };
+
+        // Left with the shortcut: the daemon there hears of it, and the
+        // session here is asked for again.
+        let mut there = remote.serve(&ServerMsg::Welcome).await;
+        assert_eq!(said(&mut there.rd).await, bytes(&attach));
+        assert!(moved(&mut w.events).await);
+        let typed = ClientMsg::Paste("typed".into());
+        w.say.send(typed.clone()).unwrap();
+        assert_eq!(said(&mut there.rd).await, bytes(&typed));
+        w.leave.send(()).unwrap();
+        let mut again = welcome(&w.listener).await;
+        assert_eq!(said(&mut again).await, bytes(&home));
+        assert!(!moved(&mut w.events).await);
+        let closed = tokio::time::timeout(Duration::from_secs(1), there.conn.closed()).await;
+        closed.expect("the daemon there was not told");
+        // The first connection is kept until this one shows the session.
+        let mut byte = [0];
+        assert!(w.daemon.try_read(&mut byte).is_err(), "closed too early");
+        proto::write_msg(&mut again, &layout(false)).await.unwrap();
+        assert!(matches!(heard(&mut w.events).await, NetEvent::Msg(_)));
+        let end = tokio::time::timeout(Duration::from_secs(1), w.daemon.read(&mut byte)).await;
+        assert_eq!(end.expect("still open").unwrap(), 0);
+
+        // The session there ends: back, and nothing to tell. One that is
+        // refused, or whose daemon goes, says why.
+        for ending in ["ends", "refused", "closed"] {
+            let visit = ServerMsg::Visit(place.clone());
+            proto::write_msg(&mut again, &visit).await.unwrap();
+            let mut there = remote.serve(&ServerMsg::Welcome).await;
+            assert_eq!(said(&mut there.rd).await, bytes(&attach));
+            assert!(moved(&mut w.events).await);
+            match ending {
+                "ends" => proto::write_msg(&mut there.wr, &layout(true))
+                    .await
+                    .unwrap(),
+                "refused" => {
+                    let no = ServerMsg::Error("no session".into());
+                    proto::write_msg(&mut there.wr, &no).await.unwrap();
+                }
+                _ => there.conn.close(0u32.into(), b"gone"),
+            }
+            again = welcome(&w.listener).await;
+            assert_eq!(said(&mut again).await, bytes(&home));
+            assert!(!moved(&mut w.events).await);
+            if ending != "ends" {
+                let NetEvent::Notice(notice) = heard(&mut w.events).await else {
+                    panic!("{ending}: not told");
+                };
+                assert!(notice.starts_with("Back here: "), "{notice}");
+            }
+            proto::write_msg(&mut again, &layout(false)).await.unwrap();
+            assert!(matches!(heard(&mut w.events).await, NetEvent::Msg(_)));
+        }
+        std::fs::remove_dir_all(w.dir).unwrap();
+    }
+
     #[tokio::test]
     async fn a_connection_moves_to_another_socket() {
         let remote = Remote::new("moves");
@@ -753,7 +1092,9 @@ mod tests {
         let ui = UiSender::new(tx, || {});
         let (say, out) = mpsc::unbounded_channel();
         let target = remote.target.clone();
-        tokio::spawn(network(conn.unwrap(), target, ui, out, Current::default()));
+        let (_leave, left) = mpsc::unbounded_channel();
+        let current = Current::default();
+        tokio::spawn(network(conn.unwrap(), target, ui, out, left, current));
         say.send(ClientMsg::Attach { cols: 80, rows: 24 }).unwrap();
         said(&mut daemon.rd).await;
         proto::write_msg(&mut daemon.wr, &ServerMsg::Session(7))

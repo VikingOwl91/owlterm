@@ -26,7 +26,8 @@ owlterm --app-id float --title notes   # for compositor window rules
 | `--font-size N` | overrides `font.size` from the config |
 | `--no-spawn` | don't start a daemon if none is running |
 | `--socket PATH` | use the daemon on this socket (or set `OWLTERM_SOCKET`) |
-| `--quic ADDR` | use a daemon elsewhere, see [Remote windows](remote.md) |
+| `--quic ADDR` | use a daemon elsewhere, see [Remote windows](remote.md); in an owlterm window, that window shows it |
+| `--new-window` | open a new window where `--quic` or `attach` would use the one you are in |
 
 `owlterm --help` has the complete list.
 
@@ -62,8 +63,8 @@ left depends on what was in it:
 - a lone shell running nothing but the attach: it ends
 - anything else, such as a split or a background job: it stays, detached
 
-`attach` opens a new window as usual when you run it in the background, outside
-owlterm, or in a pane that belongs to another daemon or one older than
+`attach` opens a new window as usual with `--new-window`, when you run it in the
+background, outside owlterm, or in a pane that belongs to another daemon or one older than
 protocol 11.
 
 ## Windows of their own: `-e` and `--cwd`

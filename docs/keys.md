@@ -35,6 +35,7 @@ Shortcuts are not configurable.
 |---|---|
 | Ctrl+Shift+C / V | copy the selection / paste |
 | Ctrl+Shift+R | read the config file again |
+| Ctrl+Shift+D | leave a [remote session shown in this window](remote.md#in-the-window-you-are-in) and go back to your own; otherwise the program gets it |
 | Ctrl+Shift+Esc | dismiss the message at the top of the window |
 
 Full-screen programs such as editors and pagers get Shift+PageUp, PageDown, Home

@@ -112,6 +112,10 @@ struct Shown {
     session: SessionId,
     cols: u16,
     rows: u16,
+    /// It can show a session of another daemon for a while.
+    visits: bool,
+    /// When it last had input, as a count: the highest is the newest.
+    used: u64,
 }
 
 struct Inner {
@@ -126,6 +130,8 @@ struct Inner {
     next_id: PaneId,
     next_session: SessionId,
     detaches: u64,
+    /// Counts for `Shown::used`.
+    uses: u64,
     /// The command for the next pane, used once.
     command: Option<Vec<String>>,
     /// From the last window to attach.
@@ -144,6 +150,7 @@ impl Inner {
             next_id: 1,
             next_session: 1,
             detaches: 0,
+            uses: 0,
             command: (!command.is_empty()).then_some(command),
             config: TermConfig::default(),
         }
@@ -212,6 +219,8 @@ pub struct Server {
     shutdown: watch::Sender<bool>,
     /// OSC 52 copies from any pane, for attached windows.
     clipboard: broadcast::Sender<pane::Copy>,
+    /// Windows sent to a daemon elsewhere.
+    visits: broadcast::Sender<(WindowId, proto::Place)>,
     shell: String,
     /// Where panes start.
     cwd: PathBuf,
@@ -498,6 +507,8 @@ impl Server {
                 session,
                 cols,
                 rows,
+                visits: false,
+                used: 0,
             },
         );
         let s = inner
@@ -592,6 +603,40 @@ impl Server {
         Ok(Some((target, idle)))
     }
 
+    /// Says that `window` can go to a daemon elsewhere.
+    fn can_visit(&self, window: WindowId) {
+        if let Some(shown) = self.inner.lock().windows.get_mut(&window) {
+            shown.visits = true;
+        }
+    }
+
+    /// Sends the window that `pane` was typed in to `place`: of those that
+    /// show it, the one used last. Its session stays as it is, for the
+    /// window to come back to. `pgid` is as for `switch`.
+    fn visit(&self, pane: PaneId, pgid: u32, place: proto::Place) -> proto::Visiting {
+        use proto::Visiting;
+        let inner = self.inner.lock();
+        let (Some(shell), Some(from)) = (inner.panes.get(&pane), inner.owner.get(&pane)) else {
+            return Visiting::NoWindow;
+        };
+        if !shell.foreground_is(pgid) {
+            return Visiting::NoWindow;
+        }
+        let window = inner
+            .windows
+            .iter()
+            .filter(|(_, w)| w.session == *from)
+            .max_by_key(|(id, w)| (w.used, **id));
+        match window {
+            None => Visiting::NoWindow,
+            Some((_, w)) if !w.visits => Visiting::OldWindow,
+            Some((id, _)) => match self.visits.send((*id, place)) {
+                Ok(_) => Visiting::Here,
+                Err(_) => Visiting::NoWindow,
+            },
+        }
+    }
+
     /// Ends the session `owlterm attach` left, if it is still that one
     /// pane and no window shows it.
     fn end_left(&self, pane: PaneId) {
@@ -613,7 +658,10 @@ impl Server {
     fn touch(&self, conn: Option<WindowId>) {
         if let Some(window) = conn {
             let mut inner = self.inner.lock();
-            if let Some(shown) = inner.windows.get(&window) {
+            inner.uses += 1;
+            let used = inner.uses;
+            if let Some(shown) = inner.windows.get_mut(&window) {
+                shown.used = used;
                 inner.active = Some(shown.session);
             }
         }
@@ -1242,6 +1290,7 @@ pub async fn run(opts: DaemonOpts) -> Result<()> {
         inner: Mutex::new(Inner::new(command)),
         changed: Arc::new(watch::channel(0).0),
         clipboard: broadcast::channel(8).0,
+        visits: broadcast::channel(8).0,
         exited: exited_tx,
         shutdown: shutdown_tx,
         shell,
@@ -1577,6 +1626,9 @@ async fn handle(
     let mut leaving = srv.leaving.subscribe();
 
     let mut window: Option<WindowGuard> = None;
+    // A window over QUIC is on another machine: this one has no say in
+    // where that connects to.
+    let visits = from.is_none() && agreed.caps & proto::CAP_VISIT != 0;
     // The window this connection shows, once it attached.
     let mut shown: Option<WindowId> = None;
     // Or it watches a session, and is no window.
@@ -1635,6 +1687,9 @@ async fn handle(
                             window: id,
                         });
                         shown = Some(id);
+                        if visits {
+                            srv.can_visit(id);
+                        }
                         tx.try_send(Out::Show(View::Window(id)))?;
                     }
                 },
@@ -1652,6 +1707,9 @@ async fn handle(
                         window: id,
                     });
                     shown = Some(id);
+                    if visits {
+                        srv.can_visit(id);
+                    }
                     tx.try_send(Out::Show(View::Window(id)))?;
                 }
                 ClientMsg::Watch { session } => {
@@ -1679,6 +1737,22 @@ async fn handle(
                         left = Some(pane);
                     }
                     reply(ServerMsg::Switched(switched.map(|(id, _)| id)))?;
+                }
+                ClientMsg::Visit { .. } if from.is_some() => {
+                    bail!("a window is sent elsewhere on its own machine, not over QUIC")
+                }
+                ClientMsg::Visit {
+                    instance,
+                    pane,
+                    pgid,
+                    place,
+                } => {
+                    let visiting = if instance == srv.instance {
+                        srv.visit(pane, pgid, place)
+                    } else {
+                        proto::Visiting::NoWindow
+                    };
+                    reply(ServerMsg::Visiting(visiting))?;
                 }
                 ClientMsg::Sessions => reply(ServerMsg::Sessions(srv.sessions()))?,
                 ClientMsg::Resize { cols, rows } => srv.resize(shown, cols, rows)?,
@@ -1837,6 +1911,7 @@ async fn writer(
 ) -> Result<()> {
     let mut changed = srv.changed.subscribe();
     let mut clipboard = srv.clipboard.subscribe();
+    let mut visits = srv.visits.subscribe();
     let mut view: Option<View> = None;
     let mut sent_layout: Option<Layout> = None;
     let mut sent_gen: HashMap<PaneId, u64> = HashMap::new();
@@ -1893,6 +1968,19 @@ async fn writer(
                         }
                     }
                     // Older copies were overwritten anyway.
+                    Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(broadcast::error::RecvError::Closed) => return Ok(()),
+                }
+                continue;
+            }
+            // For this window alone, and only one that can is ever named.
+            visit = visits.recv(), if matches!(view, Some(View::Window(_))) => {
+                match visit {
+                    Ok((window, place)) => {
+                        if view == Some(View::Window(window)) {
+                            proto::write_msg(&mut wr, &ServerMsg::Visit(place)).await?;
+                        }
+                    }
                     Err(broadcast::error::RecvError::Lagged(_)) => {}
                     Err(broadcast::error::RecvError::Closed) => return Ok(()),
                 }
@@ -1972,6 +2060,7 @@ mod tests {
             exited: mpsc::unbounded_channel().0,
             shutdown: watch::channel(false).0,
             clipboard: broadcast::channel(8).0,
+            visits: broadcast::channel(8).0,
             shell: "/bin/cat".into(),
             cwd: "/".into(),
             standalone: false,
@@ -2249,6 +2338,39 @@ mod tests {
         assert_eq!(panes(&srv, a), [(1, 80, 24)]);
         // A pane no window shows: the attach needs a window.
         assert_eq!(attach_in(&srv, 2, Some(sa), false).unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn a_visit_goes_to_the_window_it_was_typed_in() {
+        use proto::Visiting;
+        let srv = server();
+        let place = proto::Place {
+            addr: "192.0.2.1:7271".parse().unwrap(),
+            cert: "/c".into(),
+            token: None,
+            token_file: "/t".into(),
+            session: None,
+        };
+        let a = srv.attach_new(80, 24).unwrap();
+        let cat = srv.pane(None, Some(1)).unwrap().pid();
+        // Two windows on one session, the first used last.
+        let b = srv.join(session(&srv, a), 80, 24).unwrap();
+        srv.touch(Some(b));
+        srv.touch(Some(a));
+        assert_eq!(srv.visit(1, cat, place.clone()), Visiting::OldWindow);
+        srv.can_visit(a);
+        let mut sent = srv.visits.subscribe();
+        assert_eq!(srv.visit(1, cat, place.clone()), Visiting::Here);
+        assert_eq!(sent.try_recv().unwrap(), (a, place.clone()));
+        // It still counts as showing its session.
+        assert_eq!(info(&srv, session(&srv, a)).windows, 2);
+        // Not in the foreground, no such pane, no window on it.
+        assert_eq!(srv.visit(1, 1, place.clone()), Visiting::NoWindow);
+        assert_eq!(srv.visit(9, cat, place.clone()), Visiting::NoWindow);
+        srv.close_window(a);
+        srv.close_window(b);
+        assert_eq!(srv.visit(1, cat, place), Visiting::NoWindow);
+        assert!(sent.try_recv().is_err());
     }
 
     #[tokio::test]

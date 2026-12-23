@@ -161,6 +161,10 @@ pub struct UiArgs {
     /// Do not start a daemon when none is running.
     #[arg(long)]
     no_spawn: bool,
+    /// Open a window of its own also when typed in an owlterm window, which
+    /// would show the session itself with --quic or `owlterm attach`.
+    #[arg(long)]
+    new_window: bool,
     /// Debug: write the first fully drawn frame as a PPM image to this path.
     #[arg(long, value_name = "PATH")]
     screenshot: Option<PathBuf>,

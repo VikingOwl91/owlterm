@@ -1,5 +1,8 @@
 //! Wire protocol shared by every transport: length-prefixed postcard frames.
 
+use std::net::SocketAddr;
+use std::path::PathBuf;
+
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -38,10 +41,12 @@ pub const ACTIVITY: u16 = 16;
 /// any message's fields is such a change, as one build speaks one shape.
 pub const MIN_PROTOCOL: u16 = 9;
 /// Optional features, one bit each; a connection uses those both sides set.
-pub const CAPABILITIES: u64 = CAP_PAIR;
+pub const CAPABILITIES: u64 = CAP_PAIR | CAP_VISIT;
 /// Knows `Request::PairCode` and `Request::Pair`. They stand beside the framed
 /// protocol, so they need no version of it.
 pub const CAP_PAIR: u64 = 1;
+/// Knows `ClientMsg::Visit`, `ServerMsg::Visiting` and `ServerMsg::Visit`.
+pub const CAP_VISIT: u64 = 1 << 1;
 const MAX_FRAME: usize = 16 << 20;
 /// The largest window, in cells. A screen of this size fits a frame even
 /// with every cell a character of four bytes in colours of its own, and
@@ -490,6 +495,46 @@ pub enum ClientMsg {
     Activity {
         pane: Option<PaneId>,
     },
+    /// `owlterm --quic` typed in a pane: the window it was typed in shows
+    /// a session of the daemon at `place` until that ends or is left.
+    /// `instance`, `pane` and `pgid` are as in `Switch`. Answered with
+    /// `Visiting`. Local socket only (`CAP_VISIT`).
+    Visit {
+        instance: String,
+        pane: PaneId,
+        pgid: u32,
+        place: Place,
+    },
+}
+
+/// A daemon elsewhere and what to show of it. The files are on the machine
+/// of the window, named from the root.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq)]
+pub struct Place {
+    pub addr: SocketAddr,
+    pub cert: PathBuf,
+    pub token: Option<String>,
+    pub token_file: PathBuf,
+    /// A session that runs there, or a new one.
+    pub session: Option<SessionId>,
+}
+
+impl std::fmt::Debug for Place {
+    /// Without the token: this goes into logs.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Place({}, session {:?})", self.addr, self.session)
+    }
+}
+
+/// What became of a `Visit`.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Visiting {
+    /// The window has been told to go there.
+    Here,
+    /// Not typed in a window of this daemon: it needs one of its own.
+    NoWindow,
+    /// The window is of an owlterm that cannot.
+    OldWindow,
 }
 
 /// A `Bootstrap` inside the framed protocol, for `Rehandshake`.
@@ -606,6 +651,11 @@ pub enum ServerMsg {
         pane: PaneId,
         output: Option<u64>,
     },
+    /// The answer to `ClientMsg::Visit` (`CAP_VISIT`).
+    Visiting(Visiting),
+    /// The window shows this place next, and comes back afterwards. Only to
+    /// windows on the local socket, and only they follow it (`CAP_VISIT`).
+    Visit(Place),
 }
 
 /// A program of a pane's foreground job.

@@ -117,6 +117,7 @@ pub struct Init {
     pub standalone: bool,
     pub fixed_title: bool,
     pub net: mpsc::UnboundedSender<ClientMsg>,
+    pub leave: mpsc::UnboundedSender<()>,
     pub screenshot: Option<PathBuf>,
     pub exit_after_screenshot: bool,
 }
@@ -190,6 +191,9 @@ pub struct AppCore {
     fixed_title: bool,
     standalone: bool,
     net: mpsc::UnboundedSender<ClientMsg>,
+    /// Shows a daemon elsewhere, and goes back when told so here.
+    visiting: bool,
+    leave: mpsc::UnboundedSender<()>,
     screenshot: Option<PathBuf>,
     exit_after_screenshot: bool,
     pub exit: bool,
@@ -245,6 +249,8 @@ impl AppCore {
             fixed_title: init.fixed_title,
             standalone: init.standalone,
             net: init.net,
+            visiting: false,
+            leave: init.leave,
             screenshot: init.screenshot,
             exit_after_screenshot: init.exit_after_screenshot,
             exit: false,
@@ -289,10 +295,20 @@ impl AppCore {
             NetEvent::Lost => self.notify(RECONNECTING.to_owned(), platform),
             NetEvent::Rejoined => {
                 self.rejoining = true;
-                if let Some(i) = self.notices.iter().position(|n| n == RECONNECTING) {
-                    self.notices.remove(i);
-                    self.banner_changed(platform);
-                }
+                self.found(platform);
+            }
+            NetEvent::Moved { visiting, host } => {
+                self.visiting = visiting;
+                self.daemon_host = host;
+                // The other daemon numbers its panes from 1 as well: none
+                // of what is known here is about them.
+                self.layout = None;
+                self.screens.clear();
+                self.foreground.clear();
+                self.pointer.forget();
+                self.rejoining = false;
+                self.may_open = false;
+                self.found(platform);
             }
             NetEvent::Closed(reason) => {
                 // A standalone daemon ends with its command; nothing to report.
@@ -301,6 +317,14 @@ impl AppCore {
                 }
                 self.exit = true;
             }
+        }
+    }
+
+    /// The lost connection is no more, one way or the other.
+    fn found(&mut self, platform: &mut impl Platform) {
+        if let Some(i) = self.notices.iter().position(|n| n == RECONNECTING) {
+            self.notices.remove(i);
+            self.banner_changed(platform);
         }
     }
 
@@ -551,6 +575,7 @@ impl AppCore {
         } else if let Some(key) = shortcut_key
             && let Some(shortcut) = shortcuts::match_shortcut(key, mods)
             && (shortcut != Shortcut::DismissBanner || self.has_banner())
+            && (shortcut != Shortcut::Leave || self.visiting)
         {
             if action == KeyAction::Repeat && !shortcut.repeats() {
                 return;
@@ -560,6 +585,9 @@ impl AppCore {
                 Shortcut::DismissBanner => self.dismiss_banner(platform),
                 Shortcut::ReloadConfig => self.check_config(true, platform),
                 Shortcut::Split(dir) => self.send(ClientMsg::Split(dir)),
+                Shortcut::Leave => {
+                    let _ = self.leave.send(());
+                }
                 Shortcut::Close => self.send(ClientMsg::Close),
                 Shortcut::Focus(dir) => self.send(ClientMsg::Focus(dir)),
                 Shortcut::Copy => {
