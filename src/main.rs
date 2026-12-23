@@ -21,6 +21,7 @@ macro_rules! outln {
 mod client;
 mod ctl;
 mod daemon;
+mod deploy;
 mod links;
 mod palette;
 mod proto;
@@ -81,6 +82,8 @@ enum Cmd {
         #[command(subcommand)]
         cmd: ctl::CtlCmd,
     },
+    /// Install a headless build on a machine over SSH, without root.
+    Deploy(deploy::DeployArgs),
 }
 
 #[derive(Args, Clone)]
@@ -267,6 +270,7 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
+        Some(Cmd::Deploy(args)) => deploy::run(args),
     }
 }
 
