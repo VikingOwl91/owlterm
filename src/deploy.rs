@@ -6,26 +6,35 @@
 //! check off, and nothing runs `sudo`.
 
 use std::fs::File;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, bail};
 use clap::Args;
 
+use crate::transport;
+
 /// Where the binary goes on the host when `--dir` is not given, relative to
 /// its home directory.
 const DEFAULT_DIR: &str = ".local/bin";
 const BINARY_NAME: &str = "owlterm";
-/// Prints the host's platform, then its home directory.
-const PROBE: &str = r#"uname -s -m && echo "$HOME""#;
+/// The name on this machine of the build without a window, on the host
+/// BINARY_NAME.
+const HEADLESS_NAME: &str = "owlterm-headless";
+/// Prints the host's platform, its home directory and the two ends of the SSH
+/// connection.
+const PROBE: &str = r#"uname -s -m && echo "$HOME" && echo "$SSH_CONNECTION""#;
+/// What the install script says when there was an owlterm before.
+const REPLACED: &str = "replaced";
 
 #[derive(Args)]
 pub struct DeployArgs {
     /// Machine to install on. Port, key and jump host come from ~/.ssh/config.
     #[arg(value_name = "[USER@]HOST")]
     pub host: String,
-    /// The headless build to copy [default: this owlterm, which must have
-    /// been built with --no-default-features].
+    /// The headless build to copy [default: owlterm-headless next to this
+    /// owlterm, or this owlterm if it has no window].
     #[arg(long, value_name = "PATH")]
     pub binary: Option<PathBuf>,
     /// Directory on the host for the binary: an absolute path, or one
@@ -39,20 +48,18 @@ pub struct Installed {
     pub destination: String,
     pub path: String,
     pub version: String,
+    /// The host's address that ssh reached.
+    pub address: Option<IpAddr>,
+    /// Whether there was an owlterm before.
+    pub replaced: bool,
 }
 
 pub fn run(args: DeployArgs) -> Result<()> {
     let binary = match args.binary {
         Some(path) => path,
         None => {
-            if cfg!(feature = "ui") {
-                bail!(
-                    "this owlterm has a window, and the host should get a headless build: \
-                     build it with `cargo build --release --no-default-features` and pass \
-                     its path as --binary"
-                );
-            }
-            std::env::current_exe().context("finding the owlterm binary to copy")?
+            let own = std::env::current_exe().context("finding the running owlterm")?;
+            if crate::HEADLESS { own } else { beside(&own)? }
         }
     };
     let installed = deploy(&args.host, &binary, args.dir.as_deref(), &ssh_program())?;
@@ -62,8 +69,66 @@ pub fn run(args: DeployArgs) -> Result<()> {
         installed.destination,
         installed.path
     );
-    outln!("add its directory to PATH there to run it without the full path");
+    outln!("\n{}", next_steps(&installed));
     Ok(())
+}
+
+/// How to get from an installed owlterm to a window on it.
+fn next_steps(installed: &Installed) -> String {
+    let Installed {
+        destination,
+        path,
+        address,
+        replaced,
+        ..
+    } = installed;
+    let owlterm = shell_word(path);
+    let addr = transport::example_listen(*address);
+    let which = if address.is_some() {
+        "the address ssh reached it at"
+    } else {
+        "put its IP address here, not a host name"
+    };
+    let mut text = format!(
+        "To open its terminals in a window here:\n\n\
+         1. Log in there and start the daemon ({which}):\n\n  \
+         ssh {destination}\n  \
+         {owlterm} daemon start --listen-quic {addr}\n\n\
+         2. Still there, print a pairing code:\n\n  \
+         {owlterm} pair\n\n\
+         3. Back here, use the code, then open the window:\n\n  \
+         owlterm pair CODE\n  \
+         owlterm --quic {addr}\n\n\
+         A firewall there has to let UDP port {} in.",
+        addr.port()
+    );
+    if *replaced {
+        text.push_str(&format!(
+            "\n\nThere was an owlterm before. If its daemon is running, `daemon start` leaves\n\
+             it as it is. This switches it to the new build and keeps its shells:\n\n  \
+             {owlterm} daemon reload\n\n\
+             It goes on listening where it did. For another address, stop it, which ends its\n\
+             shells, before step 1:\n\n  \
+             {owlterm} daemon stop"
+        ));
+    }
+    text
+}
+
+/// The headless build that was built and installed together with `own`, the
+/// running owlterm. A link to `own` is followed: they lie where it leads.
+fn beside(own: &Path) -> Result<PathBuf> {
+    let own = own.canonicalize().unwrap_or_else(|_| own.to_owned());
+    let headless = own.with_file_name(HEADLESS_NAME);
+    if !headless.is_file() {
+        bail!(
+            "there is no {}, the build without a window that goes to the host: \
+             `cargo build` and `cargo install` make it together with owlterm, so \
+             copy it there too, or give its path as --binary",
+            headless.display()
+        );
+    }
+    Ok(headless)
 }
 
 /// The ssh program: `ssh`, or what `OWLTERM_SSH` names.
@@ -100,7 +165,7 @@ pub fn deploy(host: &str, binary: &Path, dir: Option<&str>, ssh: &str) -> Result
 
     let dir = resolve_dir(dir, &probe.home)?;
     let file = File::open(binary).with_context(|| format!("opening {}", binary.display()))?;
-    ssh_run(ssh, &target, &sh_c(&install_script(&dir)), Some(file))?;
+    let said = ssh_run(ssh, &target, &sh_c(&install_script(&dir)), Some(file))?;
 
     let path = format!("{dir}/{BINARY_NAME}");
     let reported = ssh_run(
@@ -120,6 +185,8 @@ pub fn deploy(host: &str, binary: &Path, dir: Option<&str>, ssh: &str) -> Result
         destination: target.destination(),
         path,
         version: expected,
+        address: probe.address,
+        replaced: said.trim() == REPLACED,
     })
 }
 
@@ -167,7 +234,7 @@ fn ssh_run(ssh: &str, target: &Target, remote: &str, stdin: Option<File>) -> Res
 fn install_script(dir: &str) -> String {
     let d = sh_quote(dir);
     format!(
-        r#"set -e; mkdir -p -- {d}; t={d}/.owlterm-new.$$; trap 'rm -f -- "$t"' EXIT; cat > "$t"; chmod 755 "$t"; mv -f -- "$t" {d}/{BINARY_NAME}; trap - EXIT"#
+        r#"set -e; mkdir -p -- {d}; t={d}/.owlterm-new.$$; trap 'rm -f -- "$t"' EXIT; cat > "$t"; chmod 755 "$t"; if [ -e {d}/{BINARY_NAME} ]; then echo {REPLACED}; fi; mv -f -- "$t" {d}/{BINARY_NAME}; trap - EXIT"#
     )
 }
 
@@ -179,6 +246,16 @@ fn sh_c(script: &str) -> String {
 /// A string that one POSIX shell reads back as exactly `s`.
 fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
+}
+
+/// `s` for a command line to copy: quoted only if it has to be.
+fn shell_word(s: &str) -> String {
+    let safe = |c: char| c.is_ascii_alphanumeric() || "/._-+@%:,=".contains(c);
+    if !s.is_empty() && s.chars().all(safe) {
+        s.to_owned()
+    } else {
+        sh_quote(s)
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -263,6 +340,7 @@ impl std::fmt::Display for Platform {
 struct Probe {
     platform: Platform,
     home: String,
+    address: Option<IpAddr>,
 }
 
 /// Reads what PROBE printed.
@@ -280,6 +358,7 @@ fn parse_probe(out: &str) -> Result<Probe> {
     Ok(Probe {
         platform,
         home: home.trim_end_matches('/').to_owned(),
+        address: lines.next().and_then(transport::ssh_server),
     })
 }
 
@@ -343,6 +422,9 @@ mod tests {
         let p = parse_probe("Linux x86_64\n/home/alice\n").unwrap();
         assert_eq!(p.platform, Platform::new("linux", "x86_64"));
         assert_eq!(p.home, "/home/alice");
+        assert_eq!(p.address, None);
+        let p = parse_probe("Linux x86_64\n/root\n192.0.2.7 50000 192.0.2.10 22\n").unwrap();
+        assert_eq!(p.address, Some("192.0.2.10".parse().unwrap()));
         assert!(parse_probe("Linux x86_64\nalice\n").is_err());
         assert!(parse_probe("Linux x86_64\n").is_err());
         assert!(parse_probe("").is_err());
@@ -379,6 +461,43 @@ mod tests {
         assert!(quoted.contains(r"'/home/it'\''s'/owlterm"), "{quoted}");
         // Through sh_c, the script survives one more round of quoting.
         assert!(sh_c(&quoted).starts_with("sh -c '"));
+    }
+
+    #[test]
+    fn next_steps_can_be_copied() {
+        let mut installed = Installed {
+            destination: "alice@server".into(),
+            path: "/home/alice/.local/bin/owlterm".into(),
+            version: "owlterm 0.1.0".into(),
+            address: Some("192.0.2.77".parse().unwrap()),
+            replaced: false,
+        };
+        let text = next_steps(&installed);
+        let lines: Vec<&str> = text
+            .lines()
+            .filter_map(|line| line.strip_prefix("  "))
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                "ssh alice@server",
+                "/home/alice/.local/bin/owlterm daemon start --listen-quic 192.0.2.77:7271",
+                "/home/alice/.local/bin/owlterm pair",
+                "owlterm pair CODE",
+                "owlterm --quic 192.0.2.77:7271",
+            ]
+        );
+        assert!(!text.contains("reload"));
+
+        installed.path = "/home/a b/owlterm".into();
+        installed.address = None;
+        installed.replaced = true;
+        let text = next_steps(&installed);
+        assert!(
+            text.contains("  '/home/a b/owlterm' daemon reload"),
+            "{text}"
+        );
+        assert!(text.contains("not a host name"), "{text}");
     }
 
     /// The whole flow, with a fake `ssh` that runs the remote command in this
@@ -421,6 +540,7 @@ mod tests {
         .unwrap();
         assert_eq!(done.version, "owlterm 0.0.0-test");
         assert_eq!(done.destination, "alice@test");
+        assert!(!done.replaced);
         let installed = dir.join("owlterm");
         assert_eq!(done.path, installed.to_str().unwrap());
         let mode = std::fs::metadata(&installed).unwrap().permissions().mode();
@@ -435,6 +555,14 @@ mod tests {
             .filter(|e| e.as_ref().unwrap().file_name() != "owlterm")
             .count();
         assert_eq!(leftovers, 0);
+
+        let again = deploy(
+            "alice@test",
+            &binary,
+            Some(dir.to_str().unwrap()),
+            fake_ssh.to_str().unwrap(),
+        );
+        assert!(again.unwrap().replaced);
 
         // Not a file: refused before anything is sent.
         assert!(deploy("alice@test", &root, None, fake_ssh.to_str().unwrap()).is_err());

@@ -234,28 +234,36 @@ pub async fn reload(socket: &Path, force: bool) -> Result<Reloaded> {
     })
 }
 
+pub struct Started {
+    /// Not so if one was running, which knows nothing of the flags given.
+    pub new: bool,
+    /// About older daemons that still run panes elsewhere.
+    pub notices: Vec<String>,
+}
+
 /// Starts a daemon on the local socket unless one answers, and replaces
 /// one older than this build if it has neither panes nor windows: there
 /// is nothing to lose, and the new one speaks the newest protocol.
-/// Returns notices about older daemons that still run panes elsewhere.
 pub async fn start_daemon(
     paths: &Paths,
     socket: Option<&Path>,
     flags: &[std::ffi::OsString],
-) -> Result<Vec<String>> {
-    spawn_daemon(paths, socket, flags).await?;
+) -> Result<Started> {
+    let mut new = spawn_daemon(paths, socket, flags).await?;
     if let Ok((peer, status)) = control(&paths.socket, Request::Status).await
         && peer.max < proto::PROTOCOL
         && status.is_idle()
     {
         retire(&paths.socket).await;
-        spawn_daemon(paths, socket, flags).await?;
+        new = spawn_daemon(paths, socket, flags).await?;
     }
     let default = transport::runtime_dir().join(transport::socket_name());
-    if paths.socket != default {
-        return Ok(Vec::new());
-    }
-    Ok(older_daemons(&transport::runtime_dir()).await)
+    let notices = if paths.socket == default {
+        older_daemons(&transport::runtime_dir()).await
+    } else {
+        Vec::new()
+    };
+    Ok(Started { new, notices })
 }
 
 /// Asks an idle daemon to exit and waits until its socket is gone.
@@ -324,15 +332,16 @@ async fn older_daemons(dir: &Path) -> Vec<String> {
 
 /// Starts `owlterm daemon run` detached from this process and waits until
 /// its socket accepts connections. Output goes to
-/// `$XDG_STATE_HOME/owlterm/daemon.log`.
+/// `$XDG_STATE_HOME/owlterm/daemon.log`. Returns whether it is a new one:
+/// a daemon that answers already is left as it is.
 pub async fn spawn_daemon(
     paths: &Paths,
     socket: Option<&Path>,
     flags: &[std::ffi::OsString],
-) -> Result<()> {
+) -> Result<bool> {
     let target = Target::Unix(paths.socket.clone());
     if transport::connect(&target).await.is_ok() {
-        return Ok(());
+        return Ok(false);
     }
     // The daemon does this too, but its reasons end up in the log.
     paths.ensure_dir()?;
@@ -388,13 +397,13 @@ pub async fn spawn_daemon(
     let mut ready_rd = tokio::net::unix::pipe::Receiver::from_owned_fd(ready_rd)?;
     let mut byte = [0u8; 1];
     match tokio::time::timeout(READY_TIMEOUT, ready_rd.read(&mut byte)).await {
-        Ok(Ok(1)) => Ok(()),
+        Ok(Ok(1)) => Ok(true),
         Ok(Ok(_)) => {
             let status = child.wait()?;
             // Another daemon started on the socket at the same moment and
             // this one made way: that one serves here too.
             if transport::connect(&target).await.is_ok() {
-                return Ok(());
+                return Ok(false);
             }
             bail!("daemon exited with {status}, see {}", log_path.display())
         }
