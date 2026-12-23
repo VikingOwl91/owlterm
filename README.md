@@ -59,6 +59,7 @@ owlterm                  # open a window; starts the daemon if needed
 owlterm attach           # bring back the window you closed last
 owlterm ctl sessions     # list what is running
 owlterm attach 3         # open session 3
+owlterm ctl end 3        # end it without opening it
 owlterm -e btop          # run one command in a window of its own
 owlterm setup server     # over SSH, once; then: owlterm --quic server
 ```

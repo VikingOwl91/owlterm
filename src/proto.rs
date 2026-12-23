@@ -41,12 +41,14 @@ pub const ACTIVITY: u16 = 16;
 /// any message's fields is such a change, as one build speaks one shape.
 pub const MIN_PROTOCOL: u16 = 9;
 /// Optional features, one bit each; a connection uses those both sides set.
-pub const CAPABILITIES: u64 = CAP_PAIR | CAP_VISIT;
+pub const CAPABILITIES: u64 = CAP_PAIR | CAP_VISIT | CAP_END;
 /// Knows `Request::PairCode` and `Request::Pair`. They stand beside the framed
 /// protocol, so they need no version of it.
 pub const CAP_PAIR: u64 = 1;
 /// Knows `ClientMsg::Visit`, `ServerMsg::Visiting` and `ServerMsg::Visit`.
 pub const CAP_VISIT: u64 = 1 << 1;
+/// Knows `ClientMsg::Details` and `ClientMsg::End`, and their answers.
+pub const CAP_END: u64 = 1 << 2;
 const MAX_FRAME: usize = 16 << 20;
 /// The largest window, in cells. A screen of this size fits a frame even
 /// with every cell a character of four bytes in colours of its own, and
@@ -505,6 +507,16 @@ pub enum ClientMsg {
         pgid: u32,
         place: Place,
     },
+    /// Asks what runs in the sessions, answered with `Details` (`CAP_END`).
+    Details,
+    /// Ends sessions as closing their panes would. One that runs a program
+    /// is kept unless `running`, one that a window shows unless `shown`.
+    /// Answered with `Ended` (`CAP_END`).
+    End {
+        sessions: Vec<SessionId>,
+        running: bool,
+        shown: bool,
+    },
 }
 
 /// A daemon elsewhere and what to show of it. The files are on the machine
@@ -658,6 +670,42 @@ pub enum ServerMsg {
     /// The window shows this place next, and comes back afterwards. Only to
     /// windows on the local socket, and only they follow it (`CAP_VISIT`).
     Visit(Place),
+    /// What runs in the sessions, by number (`CAP_END`).
+    Details(Vec<SessionDetail>),
+    /// What became of each session of a `ClientMsg::End` (`CAP_END`).
+    Ended(Vec<(SessionId, Ending)>),
+}
+
+/// What runs in a session, for a person to tell it from others.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct SessionDetail {
+    pub id: SessionId,
+    /// The focused one first.
+    pub panes: Vec<PaneDetail>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct PaneDetail {
+    /// The name of the process the pane was started with.
+    pub shell: String,
+    /// Where that is, with `~` for the home directory there.
+    pub dir: Option<String>,
+    /// What runs in the pane beside an idle shell, the foreground job
+    /// first. Empty at a prompt.
+    pub running: Vec<Program>,
+}
+
+/// What became of a session that was to end.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub enum Ending {
+    /// It has ended, and this ran in it.
+    Ended(Vec<PaneDetail>),
+    /// Kept: programs run in it.
+    Running(Vec<PaneDetail>),
+    /// Kept: a window shows it.
+    Shown,
+    /// There is none of that number.
+    Unknown,
 }
 
 /// A program of a pane's foreground job.
@@ -1118,6 +1166,23 @@ mod tests {
         let session = postcard::to_stdvec(&ServerMsg::Session(300)).unwrap();
         assert_eq!(session, [12, 172, 2]);
         assert_eq!(postcard::to_stdvec(&ServerMsg::Reloading).unwrap(), [13]);
+        // Behind a capability, not a version: these stay put as well.
+        let end = ClientMsg::End {
+            sessions: vec![5],
+            running: true,
+            shown: false,
+        };
+        assert_eq!(postcard::to_stdvec(&end).unwrap(), [25, 1, 5, 1, 0]);
+        let pane = PaneDetail {
+            shell: "sh".into(),
+            dir: Some("~".into()),
+            running: Vec::new(),
+        };
+        let ended = ServerMsg::Ended(vec![(5, Ending::Ended(vec![pane])), (6, Ending::Shown)]);
+        assert_eq!(
+            postcard::to_stdvec(&ended).unwrap(),
+            [19, 2, 5, 0, 1, 2, 115, 104, 1, 1, 126, 0, 6, 2]
+        );
     }
 
     #[test]

@@ -38,7 +38,8 @@ focus and size.
 
 - **Close the window** and the session is *detached*. The shells keep running.
 - **Type `exit` in the last pane** and the session ends. Its windows close, no
-  others do.
+  others do. To end sessions without opening them, use
+  [`owlterm ctl end`](#ending-sessions).
 - **Open a new window** and you get a new session. The one exception is the
   first window after the daemon starts, which takes the shell the daemon
   already runs.
@@ -67,6 +68,33 @@ left depends on what was in it:
 background, outside owlterm, or in a pane that belongs to another daemon or one older than
 protocol 11.
 
+## Ending sessions
+
+`owlterm ctl sessions` lists the sessions with what runs in them and where, so that
+you can tell them apart:
+
+```
+   1  1 pane   detached   zsh in ~
+   2  2 panes  detached   vim todo.md in ~/notes, zsh in ~
+*  7  1 pane   1 window   zsh in ~
+```
+
+A shell's name alone means it is at its prompt with nothing running. A title that a
+program set comes last.
+
+```sh
+owlterm ctl end 1 2          # these
+owlterm ctl end --detached   # every session that no window shows
+```
+
+It prints each session it ended. It keeps a session in which a program runs, also a
+stopped one or one in the background, and a session that a window shows, and says so.
+With `--force` it ends those too; with `--detached --force` still none that a window
+shows. The exit status is 1 if a session you named wasn't ended.
+
+Ending a session is like closing its panes: programs get a hangup, and one that
+ignores it (`nohup`) goes on without a terminal.
+
 ## Windows of their own: `-e` and `--cwd`
 
 App launchers and file managers expect a terminal to end when its command does.
@@ -89,7 +117,8 @@ owlterm ctl dump --pane 2
 
 | Command | What it does |
 |---|---|
-| `sessions` | list sessions; `*` marks the one a window used last |
+| `sessions` | list sessions and what runs in them; `*` marks the one a window used last |
+| `end ID...` or `end --detached` `[--force]` | [end sessions](#ending-sessions) |
 | `list` | list panes with id, size and title; `*` marks the focused one |
 | `split [right\|down]` | split the focused pane, to the right by default |
 | `focus left\|right\|up\|down` | move the focus |

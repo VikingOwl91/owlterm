@@ -212,6 +212,7 @@ fn run_platform(mut paths: Paths, mut args: UiArgs, taken: Option<handover::Take
         None => None,
     };
     let current = net::Current::new(&conn, &target, daemon_host.clone(), home.as_ref());
+    let remote = matches!(target, Target::Quic { .. });
     let _goodbye = Goodbye {
         rt: &rt,
         current: current.clone(),
@@ -257,6 +258,7 @@ fn run_platform(mut paths: Paths, mut args: UiArgs, taken: Option<handover::Take
         visiting,
         daemon_host,
         notices,
+        count_detached: remote && join.is_none() && version >= proto::SESSIONS,
         join,
         standalone,
         fixed_title: args.title.is_some(),

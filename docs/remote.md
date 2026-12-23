@@ -148,6 +148,22 @@ when the window closes. It never starts the remote daemon for you. Your local
 config applies, and every pane is [marked](configuration.md#remote-panes) with the
 address, unless you turned that off.
 
+### Sessions you left there
+
+Every `owlterm --quic ADDR` starts a new session, and leaving or closing the window
+keeps the one it showed. If there are detached ones when you start another, a message
+at the top of the window says how many. See what they are, go back to one, or
+[end them](usage.md#ending-sessions):
+
+```sh
+owlterm ctl --quic homeserver sessions
+owlterm attach --quic homeserver 5
+owlterm ctl --quic homeserver end 1 2 3
+```
+
+`end`, and what runs in each session, need this version on the server too: update it
+there and run `owlterm daemon reload` on it.
+
 ## When the network changes
 
 A remote window stays open when this computer changes networks, for example from
