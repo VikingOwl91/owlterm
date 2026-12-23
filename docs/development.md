@@ -55,7 +55,7 @@ the rest, also in the build without the window.
 |---|---|
 | `tests/common/mod.rs` | a daemon on a socket of its own, and waiting for what a pane shows |
 | `tests/ctl.rs` | start, stop, reload (also refused and forced), QUIC and the steps of `docs/remote.md`, through `owlterm ctl`; `ctl expect` and `ctl wait-for` |
-| `tests/deploy.rs` | `owlterm deploy` with a stand-in for `ssh`, and what the headless binary links |
+| `tests/deploy.rs` | `owlterm deploy` with a stand-in for `ssh`, `owlterm daemon enable` with one for systemd, and what the headless binary links |
 | `tests/window.rs` | windows: keys, sessions, a reload under them (also over QUIC), windows from elsewhere, scrolling, search, vi mode and its links, config reload |
 | `tests/pointer.rs` | windows under a pointer: focus, the wheel, selections, links, the message, programs that take the mouse |
 | `tests/picture.rs` | what only the picture shows: colours, the cursor's shape, opacity, the line under a link, the lines of the focused pane, an output with a scale |
@@ -149,6 +149,7 @@ When you write one:
 | `src/cli.rs` | command line of both |
 | `src/window.rs` | command line of the window |
 | `src/deploy.rs`, `src/setup.rs` | `owlterm deploy`; `owlterm setup` and the hosts it knows |
+| `src/service.rs` | `owlterm daemon enable` and `disable`: the systemd service |
 | `src/proto.rs` | protocol: messages, frames, versions |
 | `src/transport.rs` | Unix socket, QUIC, file paths |
 | `src/pair.rs` | `owlterm pair`: the code, both sides of the exchange, the paired computers |

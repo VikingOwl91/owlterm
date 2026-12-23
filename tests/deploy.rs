@@ -68,3 +68,81 @@ fn the_build_for_servers_links_no_display_library() {
     assert!(links(env!("CARGO_BIN_EXE_owlterm")));
     assert!(!links(env!("CARGO_BIN_EXE_owlterm-headless")));
 }
+
+/// `owlterm daemon enable` with stand-ins for systemd's programs. Whether
+/// the real ones take the unit is not tested here.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_service_starts_the_daemon_and_leaves_one_that_runs() {
+    let scratch = Scratch::new();
+    let ssh = fake_ssh(&scratch, "192.0.2.10");
+    let home = scratch.path("server-home");
+    let bin = env!("CARGO_BIN_EXE_owlterm");
+    let stand_in = |name: &str, body: &str| {
+        let file = scratch.path("bin").join(name);
+        std::fs::write(&file, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    stand_in(
+        "systemctl",
+        &format!(
+            "echo \"$*\" >> \"$HOME/asked\"\ncase \"$*\" in\n\
+             *is-active*) exec '{bin}' daemon status >/dev/null ;;\n\
+             *restart*) exec '{bin}' daemon start --no-quic ;;\nesac"
+        ),
+    );
+    stand_in(
+        "loginctl",
+        "case \"$*\" in\n*show-user*) cat \"$HOME/linger\" ;;\n\
+         *) [ -e \"$HOME/refuses\" ] || echo yes > \"$HOME/linger\" ;;\nesac",
+    );
+    let path = format!(
+        "{}:{}",
+        scratch.path("bin").display(),
+        std::env::var("PATH").unwrap()
+    );
+    let there = |action: &str| {
+        let done = std::process::Command::new(&ssh)
+            .args(["--", "server", &format!("'{bin}' daemon {action}")])
+            .env("PATH", &path)
+            .output()
+            .unwrap();
+        let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+        (
+            done.status.success(),
+            text(&done.stdout) + &text(&done.stderr),
+        )
+    };
+    let unit = home.join(".config/systemd/user/owlterm.service");
+
+    std::fs::write(home.join("refuses"), "").unwrap();
+    let (ok, said) = there("enable --no-quic");
+    assert!(
+        !ok && said.contains("sudo loginctl enable-linger"),
+        "{said}"
+    );
+    assert!(!unit.exists());
+    std::fs::remove_file(home.join("refuses")).unwrap();
+
+    let (ok, said) = there("enable --no-quic --shell /bin/sh");
+    assert!(ok && said.contains("daemon listening on"), "{said}");
+    let text = std::fs::read_to_string(&unit).unwrap();
+    assert!(
+        text.contains("'--no-quic' '--shell' '/bin/sh'\"\n"),
+        "{text}"
+    );
+    let asked = || std::fs::read_to_string(home.join("asked")).unwrap();
+    assert!(asked().contains("--quiet enable owlterm.service\n"));
+    assert_eq!(asked().matches("restart").count(), 1);
+
+    let (ok, said) = there("enable --no-quic");
+    assert!(ok && said.contains("daemon already running"), "{said}");
+    assert_eq!(asked().matches("restart").count(), 1, "it was restarted");
+
+    let (ok, said) = there("disable");
+    assert!(ok && said.contains("The one that runs stays"), "{said}");
+    assert!(!unit.exists());
+    assert!(!asked().contains(" stop "), "it was stopped");
+    let (ok, said) = there("stop");
+    assert!(ok, "{said}");
+}

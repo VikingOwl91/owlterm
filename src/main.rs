@@ -15,6 +15,7 @@ mod pair;
 mod palette;
 mod proto;
 mod ready;
+mod service;
 mod setup;
 // The window's drag preview, checked against the daemon in tests.
 #[cfg(any(feature = "ui", test))]
