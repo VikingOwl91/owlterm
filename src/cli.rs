@@ -2,14 +2,14 @@
 //! window, which `main.rs` adds.
 
 use std::ffi::OsString;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 
 use anyhow::Result;
 use clap::{ArgMatches, Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 
 use crate::transport::{self, Paths, Target};
-use crate::{client, ctl, daemon, deploy, doctor, pair};
+use crate::{client, ctl, daemon, deploy, doctor, pair, setup};
 
 /// A daemon-backed tiling terminal, without its window: the daemon and the
 /// commands that drive it.
@@ -43,6 +43,10 @@ pub enum Cmd {
     Pair(pair::PairArgs),
     /// Install a headless build on a machine over SSH, without root.
     Deploy(deploy::DeployArgs),
+    /// Set up a machine for windows from here, all over SSH: install a
+    /// headless build, start its daemon, pair with it and check that it
+    /// answers. Then `owlterm --quic HOST` opens one.
+    Setup(setup::SetupArgs),
     /// Trust a daemon on another machine over QUIC.
     Remote {
         #[command(subcommand)]
@@ -71,9 +75,10 @@ pub enum RemoteCmd {
 
 #[derive(Args, Clone)]
 pub struct ConnArgs {
-    /// Connect over QUIC to this address instead of the Unix socket.
-    #[arg(long, value_name = "ADDR")]
-    pub quic: Option<SocketAddr>,
+    /// Connect over QUIC instead of the Unix socket: to an IP address, with
+    /// a port if it is not 7271, or to a HOST that `owlterm setup` set up.
+    #[arg(long, value_name = "ADDR|HOST")]
+    pub quic: Option<Place>,
     /// Daemon certificate to pin (default: the one `owlterm pair` or
     /// `owlterm remote trust` stored for ADDR, else this daemon's own).
     #[arg(long, requires = "quic")]
@@ -86,17 +91,42 @@ pub struct ConnArgs {
     token: Option<String>,
 }
 
-impl ConnArgs {
-    pub fn target(&self, paths: &Paths) -> Target {
-        match self.quic {
-            None => Target::Unix(paths.socket.clone()),
-            Some(addr) => Target::Quic {
-                addr,
-                cert: self.cert.clone().unwrap_or_else(|| paths.cert_for(addr)),
-                token: self.token.clone(),
-                token_file: paths.token_for(addr),
+/// Where a daemon is, as given to `--quic`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Place {
+    Addr(SocketAddr),
+    /// As it was given to `owlterm setup`.
+    Host(String),
+}
+
+impl std::str::FromStr for Place {
+    type Err = std::convert::Infallible;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let ip = |s: &str| s.parse::<IpAddr>().ok();
+        Ok(match s.parse() {
+            Ok(addr) => Place::Addr(addr),
+            Err(_) => match ip(s) {
+                Some(ip) => Place::Addr(SocketAddr::new(ip, transport::QUIC_PORT)),
+                None => Place::Host(s.to_owned()),
             },
-        }
+        })
+    }
+}
+
+impl ConnArgs {
+    pub fn target(&self, paths: &Paths) -> Result<Target> {
+        let addr = match &self.quic {
+            None => return Ok(Target::Unix(paths.socket.clone())),
+            Some(Place::Addr(addr)) => *addr,
+            Some(Place::Host(name)) => setup::hosts::find(paths, name)?,
+        };
+        Ok(Target::Quic {
+            addr,
+            cert: self.cert.clone().unwrap_or_else(|| paths.cert_for(addr)),
+            token: self.token.clone(),
+            token_file: paths.token_for(addr),
+        })
     }
 }
 
@@ -208,7 +238,7 @@ pub fn check(
     while let Some(matches) = given {
         let typed = matches!(matches.try_get_one::<String>("token"), Ok(Some(_)))
             && matches.value_source("token") == Some(clap::parser::ValueSource::CommandLine);
-        if typed && !matches!(matches.try_get_one::<SocketAddr>("quic"), Ok(Some(_))) {
+        if typed && !matches!(matches.try_get_one::<Place>("quic"), Ok(Some(_))) {
             return Err(command.error(
                 clap::error::ErrorKind::MissingRequiredArgument,
                 "--token is for a connection over QUIC: give --quic <ADDR> too",
@@ -257,13 +287,14 @@ pub fn run(cmd: Cmd, socket: Option<PathBuf>) -> Result<()> {
         }
         Cmd::Pair(args) => runtime()?.block_on(pair::run(&paths, args)),
         Cmd::Ctl { conn, cmd } => {
-            let ended = runtime()?.block_on(ctl::run(conn.target(&paths), cmd))?;
+            let ended = runtime()?.block_on(ctl::run(conn.target(&paths)?, cmd))?;
             if ended == ctl::Ended::TimedOut {
                 std::process::exit(ctl::Ended::TIMED_OUT);
             }
             Ok(())
         }
         Cmd::Deploy(args) => deploy::run(args),
+        Cmd::Setup(args) => runtime()?.block_on(setup::run(&paths, args)),
     }
 }
 
@@ -445,6 +476,16 @@ mod tests {
         let hidden = tokens(&<Headless as clap::CommandFactory>::command());
         assert!(!hidden.is_empty());
         assert!(hidden.iter().all(|&h| h), "{hidden:?}");
+    }
+
+    #[test]
+    fn a_daemon_has_an_address_or_a_name() {
+        let place = |s: &str| s.parse::<Place>().unwrap();
+        let addr = |s: &str| Place::Addr(s.parse().unwrap());
+        assert_eq!(place("192.0.2.10:7000"), addr("192.0.2.10:7000"));
+        assert_eq!(place("192.0.2.10"), addr("192.0.2.10:7271"));
+        assert_eq!(place("2001:db8::1"), addr("[2001:db8::1]:7271"));
+        assert_eq!(place("me@server"), Place::Host("me@server".into()));
     }
 
     #[test]

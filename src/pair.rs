@@ -372,7 +372,7 @@ pub async fn run(paths: &Paths, args: PairArgs) -> Result<()> {
         None => {
             let code = offer(&paths.socket, args.address).await?;
             outln!("On the other computer, run:\n");
-            outln!("  owlterm pair {}\n", code.encode());
+            outln!("{CODE_LINE}{}\n", code.encode());
             outln!(
                 "The code works once, in the next {} minutes, and gives a shell on this\n\
                  computer. It connects to {}; if the other computer reaches this one\n\
@@ -387,10 +387,22 @@ pub async fn run(paths: &Paths, args: PairArgs) -> Result<()> {
                 std::io::stdin().take(1024).read_to_string(&mut text)?;
             }
             let addr = redeem(paths, &Code::decode(&text)?, args.replace).await?;
-            outln!("paired with {addr}. To open a window there:\n\n  owlterm --quic {addr}");
+            outln!("paired with {addr}. To open a session there:\n\n  owlterm --quic {addr}");
         }
     }
     Ok(())
+}
+
+/// The start of the line that has the code.
+const CODE_LINE: &str = "  owlterm pair ";
+
+/// The code in what `owlterm pair` printed on another computer.
+pub fn code_in(printed: &str) -> Result<Code> {
+    let text = printed
+        .lines()
+        .find_map(|line| line.strip_prefix(CODE_LINE))
+        .context("no code")?;
+    Code::decode(text)
 }
 
 fn ago(since: u64) -> String {
@@ -460,7 +472,8 @@ fn restart_to_listen() -> String {
 fn how_to_listen() -> String {
     let ip = std::env::var("SSH_CONNECTION")
         .ok()
-        .and_then(|c| transport::ssh_server(&c))
+        .and_then(|c| transport::SshEnds::parse(&c))
+        .map(|ends| ends.server)
         .or_else(|| own_address(false));
     let which = if ip.is_some() {
         "That is this computer's address as far as owlterm can tell. If the other computer\n\
@@ -517,7 +530,7 @@ fn own_address(v6: bool) -> Option<IpAddr> {
 
 /// Pairs with the daemon a code is from: checks its certificate, trades the
 /// secret for a token and keeps both for `--quic`. Returns the address.
-async fn redeem(paths: &Paths, code: &Code, replace: bool) -> Result<SocketAddr> {
+pub async fn redeem(paths: &Paths, code: &Code, replace: bool) -> Result<SocketAddr> {
     let addr = code.addr;
     let (endpoint, quic) = transport::dial(addr, only(code.fingerprint)?)
         .await

@@ -7,9 +7,33 @@ connection uses QUIC.
 > the token. By default the daemon only listens on `127.0.0.1:7271`; open it up
 > further only on purpose.
 
+## Setting up a server
+
+If you can log in to it with `ssh`, one command does everything:
+
+```sh
+owlterm setup homeserver       # as for ssh: [USER@]HOST, also from ~/.ssh/config
+owlterm --quic homeserver      # open a session there, from then on
+```
+
+It [installs a headless build](#deploying-a-headless-build), starts the daemon,
+[pairs](#connecting) the two computers and checks that a connection gets through. You
+can run it again at any time.
+
+- The daemon listens only on the address that `ssh` reached, UDP port 7271.
+- If the server is behind NAT, or `ssh` goes through a jump host, give the IP address
+  it is reached at with `--address IP`.
+- A firewall is never changed. If nothing answers, you get the rule to add.
+- A daemon that is already running stays as it is, with its shells.
+- The daemon doesn't start again by itself when the server does: run the command
+  again. When you log out of a server with systemd, its socket goes away, and on some
+  systems the daemon too, unless `loginctl enable-linger` was run there.
+
+The name works wherever `--quic` does, as for `owlterm attach` and `owlterm ctl`.
+
 ## Connecting
 
-On the server, start the daemon on an address you can reach:
+By hand, it goes like this. On the server, start the daemon on an address you can reach:
 
 ```sh
 owlterm daemon start --listen-quic 192.0.2.10:7271
@@ -43,7 +67,8 @@ the command runs; `owlterm pair -` reads it from standard input instead.
 
 Paired computers stay paired when the daemon restarts.
 
-The address is an IP address with a port, not a host name.
+The address is an IP address, with a port if it isn't 7271. Of host names, only those
+given to `owlterm setup` work.
 
 **No answer?** QUIC is UDP, so SSH getting through says nothing about it. The
 server's firewall has to let the port in. With ufw, for one network only:
@@ -57,7 +82,7 @@ change it, `owlterm daemon stop`, which ends its shells, and start it again.
 
 | Option | Without it |
 |---|---|
-| `--quic ADDR` | the local socket is used |
+| `--quic ADDR` or `--quic HOST` | the local socket is used |
 | `--cert FILE` | the certificate `owlterm pair` or `owlterm remote trust` stored for ADDR, else the local daemon's |
 | `--token TOKEN` or `OWLTERM_TOKEN` | the token `owlterm pair` stored for ADDR, else `quic-token` next to the local socket |
 
@@ -122,8 +147,7 @@ installs it in `~/.local/bin/owlterm`, without root:
 owlterm deploy alice@192.0.2.10
 ```
 
-It then prints the commands that start the daemon there and [pair](#connecting) the
-two computers.
+It only installs. [`owlterm setup`](#setting-up-a-server) does the rest too.
 
 - It runs `ssh` (or the program `OWLTERM_SSH` names), so the host's entry in
   `~/.ssh/config`, its keys and its host key checks all apply.
