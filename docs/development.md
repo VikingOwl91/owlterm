@@ -36,8 +36,11 @@ They also fail if any dependency, direct or not, comes from
 [waycrate](https://github.com/waycrate): owlterm uses nothing from there.
 
 A `macOS` job runs `cargo clippy --locked --all-targets -- -D warnings`,
-`cargo test --locked`, and `scripts/package-macos-app.sh` on `macos-15`, both
-with default features and with `--no-default-features`.
+`cargo test --locked`, and `scripts/package-macos-app.sh` on `macos-26-intel`, both
+with default features and with `--no-default-features`. It skips pull requests and
+runs on `main`. It is an Intel Mac because GitHub is short of arm64 ones; only the
+release build uses those. When GitHub has no runner for a job on `main`, or loses
+it, `rerun.yml` starts the job again, up to three times.
 
 A job of its own runs the [tests with a window](#end-to-end-tests), with the cage,
 the wtype and the grim of Ubuntu 24.04.

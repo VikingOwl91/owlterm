@@ -46,13 +46,15 @@ jobs:
       - run: cargo clippy --locked --all-targets ${{ matrix.flags }} -- -D warnings
       - run: cargo test --locked ${{ matrix.flags }}
 
-  # Not on pull requests: macOS runners often sit in the queue and hold up
-  # merges. Pushes to main and weekly.yml still run it.
+  # On Intel: GitHub is short of arm64 Macs, and jobs for them often end
+  # without ever getting a runner. Not on pull requests, so a slow queue
+  # can't hold up merges. Pushes to main and weekly.yml still run it.
   macos:
     name: macOS
     if: github.event_name != 'pull_request'
-    runs-on: macos-15
-    timeout-minutes: 30
+    runs-on: macos-26-intel
+    # Takes 10 to 16 minutes there.
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
