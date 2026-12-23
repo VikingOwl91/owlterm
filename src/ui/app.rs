@@ -180,6 +180,8 @@ pub struct AppCore {
     /// Asked for its session again after the daemon reloaded or the
     /// connection was lost, and not shown it yet.
     rejoining: bool,
+    /// The daemon does not answer.
+    silent: bool,
     grid: (u16, u16),
     frame_pending: bool,
     dirty: bool,
@@ -239,6 +241,7 @@ impl AppCore {
             join: init.join,
             attached: false,
             rejoining: false,
+            silent: false,
             grid: (0, 0),
             frame_pending: false,
             dirty: false,
@@ -292,7 +295,15 @@ impl AppCore {
         match event {
             NetEvent::Msg(msg) => self.on_server(msg, platform),
             NetEvent::Notice(message) => self.notify(message, platform),
-            NetEvent::Lost => self.notify(RECONNECTING.to_owned(), platform),
+            NetEvent::Silent(silent) => {
+                self.silent = silent;
+                self.request_redraw(platform);
+            }
+            NetEvent::Lost => {
+                // The banner says it from now on.
+                self.silent = false;
+                self.notify(RECONNECTING.to_owned(), platform);
+            }
             NetEvent::Rejoined => {
                 self.rejoining = true;
                 self.found(platform);
@@ -307,6 +318,8 @@ impl AppCore {
                 self.foreground.clear();
                 self.pointer.forget();
                 self.rejoining = false;
+                // Said of the daemon it showed before.
+                self.silent = false;
                 self.may_open = false;
                 self.found(platform);
             }
@@ -462,6 +475,7 @@ impl AppCore {
             focused: self.focused,
             hover: self.pointer.hover(),
             remote: self.remote_panes(),
+            silent: self.silent,
         };
         let damage = self.canvas.draw(
             &mut self.glyphs,
