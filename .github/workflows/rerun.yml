@@ -1,0 +1,40 @@
+name: Rerun without a runner
+
+# Starts jobs on main again when GitHub gave them no runner or lost it.
+# A job that failed by itself stays red.
+on:
+  workflow_run:
+    workflows: [CI, Weekly]
+    types: [completed]
+    branches: [main]
+
+permissions: {}
+
+jobs:
+  rerun:
+    if: github.event.workflow_run.conclusion == 'failure' && github.event.workflow_run.run_attempt < 4
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      checks: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RUN_ID: ${{ github.event.workflow_run.id }}
+      ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+    steps:
+      - name: Rerun if every failed job is GitHub's fault
+        run: |
+          set -euo pipefail
+          repo="repos/$GITHUB_REPOSITORY"
+          jobs=$(gh api "$repo/actions/runs/$RUN_ID/attempts/$ATTEMPT/jobs?per_page=100" \
+            --jq '.jobs[] | select(.conclusion != "success" and .conclusion != "skipped") | .id')
+          [ -n "$jobs" ] || exit 0
+          for job in $jobs; do
+            messages=$(gh api "$repo/check-runs/$job/annotations" --jq '.[].message')
+            if ! grep -qE 'not acquired by Runner|lost communication with the server' <<<"$messages"; then
+              echo "job $job failed by itself"
+              exit 0
+            fi
+          done
+          gh api -X POST "$repo/actions/runs/$RUN_ID/rerun-failed-jobs"
