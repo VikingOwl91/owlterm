@@ -123,7 +123,7 @@ missing things is in [docs/limits.md](docs/limits.md).
 - [ ] Permanent host keys (Ed25519 with ML-DSA-44) instead of a certificate per
   start, with `owlterm remote trust`
 - [ ] `owlterm pair`: connect a device with a one-time QR code
-- [ ] `owlterm doctor [--host HOST]`
+- [ ] `owlterm doctor --host HOST`: the same checks against a daemon over QUIC
 - [ ] Sending only what changed on a screen, a QUIC stream per pane, connections that
   survive a change of network
 - [ ] Showing typed text before the server answers, on slow connections

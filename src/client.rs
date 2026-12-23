@@ -119,7 +119,7 @@ fn mismatch(target: &Target, peer: &Bootstrap) -> String {
 
 /// Sends a control request to the daemon on a local socket and reads its
 /// header and status.
-async fn control(socket: &Path, request: Request) -> Result<(Bootstrap, Status)> {
+pub async fn control(socket: &Path, request: Request) -> Result<(Bootstrap, Status)> {
     let mut conn = transport::connect(&Target::Unix(socket.to_path_buf())).await?;
     let mut opening = Bootstrap::OURS.encode().to_vec();
     opening.push(request as u8);

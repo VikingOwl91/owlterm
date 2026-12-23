@@ -76,6 +76,13 @@ target/release/owlterm deploy alice@192.0.2.10
 - The copy is written under a temporary name and renamed into place, and the
   installed binary's `--version` must match the local one.
 
+## Checking
+
+`owlterm doctor` checks this machine: the daemon's socket answers, the certificate
+and the token are there and private, and the protocol ranges of this owlterm and the
+daemon overlap. It prints one line per check and exits with 1 when one fails. It
+does not connect over QUIC yet.
+
 ## How it is secured
 
 - The daemon keeps one Ed25519 key and the self-signed certificate made for it,
