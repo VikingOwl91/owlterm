@@ -387,7 +387,7 @@ pub async fn run(paths: &Paths, args: PairArgs) -> Result<()> {
                 std::io::stdin().take(1024).read_to_string(&mut text)?;
             }
             let addr = redeem(paths, &Code::decode(&text)?, args.replace).await?;
-            outln!("paired with {addr}. To open a window there:\n\n  owlterm --quic {addr}");
+            outln!("paired with {addr}. To open a session there:\n\n  owlterm --quic {addr}");
         }
     }
     Ok(())

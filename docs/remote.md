@@ -13,7 +13,7 @@ If you can log in to it with `ssh`, one command does everything:
 
 ```sh
 owlterm setup homeserver       # as for ssh: [USER@]HOST, also from ~/.ssh/config
-owlterm --quic homeserver      # open a window there, from then on
+owlterm --quic homeserver      # open a session there, from then on
 ```
 
 It [installs a headless build](#deploying-a-headless-build), starts the daemon,

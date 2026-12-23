@@ -82,7 +82,7 @@ pub async fn run(paths: &Paths, args: SetupArgs) -> Result<()> {
     hosts::remember(paths, host, addr)?;
 
     outln!(
-        "\nOpen a window there with:\n\n  owlterm --quic {}",
+        "\nOpen a session there with:\n\n  owlterm --quic {}",
         shell_word(host)
     );
     if running && installed.replaced {

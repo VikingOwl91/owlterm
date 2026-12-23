@@ -100,14 +100,14 @@ fn next_steps(installed: &Installed) -> String {
         "put its IP address here, not a host name"
     };
     let mut text = format!(
-        "To open its terminals in a window here, `owlterm setup {destination}` does the rest.\n\
+        "To open a session there, `owlterm setup {destination}` does the rest.\n\
          By hand:\n\n\
          1. Log in there and start the daemon ({which}):\n\n  \
          ssh {destination}\n  \
          {owlterm} daemon start --listen-quic {addr}\n\n\
          2. Still there, print a pairing code:\n\n  \
          {owlterm} pair\n\n\
-         3. Back here, use the code, then open the window:\n\n  \
+         3. Back here, use the code, then open the session:\n\n  \
          owlterm pair CODE\n  \
          owlterm --quic {addr}\n\n\
          A firewall there has to let UDP port {} in.",
