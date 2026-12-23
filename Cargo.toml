@@ -4,6 +4,20 @@ version = "0.1.0"
 edition = "2024"
 description = "PoC: daemon-backed tiling terminal with native Wayland and macOS UIs"
 license = "GPL-3.0-or-later"
+default-run = "owlterm"
+
+[[bin]]
+name = "owlterm"
+path = "src/main.rs"
+
+# What `owlterm deploy` copies to a server: built and installed together with
+# the window, but without its libraries. Without `ui`, owlterm itself is that.
+[[bin]]
+name = "owlterm-headless"
+path = "src/headless.rs"
+required-features = ["ui"]
+# The same modules as in owlterm, tested there.
+test = false
 
 [features]
 default = ["ui"]

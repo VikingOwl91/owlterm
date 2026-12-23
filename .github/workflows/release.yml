@@ -55,7 +55,7 @@ jobs:
         run: |
           mkdir -p dist
           cargo build --release --locked
-          tar -czf dist/owlterm-x86_64-unknown-linux-gnu.tar.gz -C target/release owlterm
+          tar -czf dist/owlterm-x86_64-unknown-linux-gnu.tar.gz -C target/release owlterm owlterm-headless
           cargo build --release --locked --no-default-features
           tar -czf dist/owlterm-headless-x86_64-unknown-linux-gnu.tar.gz -C target/release owlterm
           cd dist
@@ -93,7 +93,7 @@ jobs:
         run: |
           mkdir -p dist
           cargo build --release --locked
-          tar -czf dist/owlterm-aarch64-apple-darwin.tar.gz -C target/release owlterm
+          tar -czf dist/owlterm-aarch64-apple-darwin.tar.gz -C target/release owlterm owlterm-headless
           scripts/package-macos-app.sh target/release/owlterm target/macos
           tar -czf dist/Owlterm-aarch64-apple-darwin.app.tar.gz -C target/macos Owlterm.app
           cd dist

@@ -32,7 +32,7 @@ owlterm daemon           # run in the foreground
 | `-e CMD...` | run `CMD` in the first pane |
 
 These count when the daemon starts. `daemon start` leaves a daemon that is already
-running as it is.
+running as it is, and says so.
 
 ## Updating with `daemon reload`
 

@@ -101,7 +101,9 @@ fn run_platform(paths: Paths, args: UiArgs) -> Result<()> {
             && !args.no_spawn
             && args.attach.is_none()
         {
-            notices = rt.block_on(client::start_daemon(&paths, Some(&paths.socket), &[]))?;
+            notices = rt
+                .block_on(client::start_daemon(&paths, Some(&paths.socket), &[]))?
+                .notices;
         }
         paths
     } else {

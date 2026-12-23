@@ -420,19 +420,58 @@ async fn ask(conn: &mut Conn, request: Request, place: &str) -> Result<()> {
 
 /// Has the daemon on `socket` make a code.
 async fn offer(socket: &Path, address: Option<SocketAddr>) -> Result<Code> {
-    let mut conn = transport::connect(&Target::Unix(socket.to_path_buf()))
-        .await
-        .context("no daemon to pair with; `owlterm daemon start --listen-quic ADDR` starts one")?;
+    let mut conn = match transport::connect(&Target::Unix(socket.to_path_buf())).await {
+        Ok(conn) => conn,
+        Err(e) if not_running(&e) => bail!(
+            "no daemon is running here to pair with. Start one, then run `owlterm pair` again:\n\n\
+             {}",
+            how_to_listen()
+        ),
+        Err(e) => return Err(e.context("the daemon here does not answer")),
+    };
     ask(&mut conn, Request::PairCode, "here").await?;
     let new = proto::read_msg::<_, PairCodeReply>(&mut conn.rd)
         .await?
         .context("the daemon closed the connection")?
-        .map_err(|why| anyhow!(why))?;
+        .map_err(|why| anyhow!("{why}. {}", restart_to_listen()))?;
     Ok(Code {
         addr: reachable(new.listen, address)?,
         fingerprint: new.fingerprint,
         secret: new.secret,
     })
+}
+
+/// Whether connecting failed because nobody listens on the socket.
+fn not_running(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<std::io::Error>()
+        .is_some_and(|e| matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused))
+}
+
+fn restart_to_listen() -> String {
+    format!(
+        "To have it reached from others, stop it, which ends its shells, and start it on \
+         this computer's address:\n\n  owlterm daemon stop\n{}",
+        how_to_listen()
+    )
+}
+
+/// The command that starts a daemon other computers reach, with this one's
+/// address: the one it was logged in to at, or the one it sends from.
+fn how_to_listen() -> String {
+    let ip = std::env::var("SSH_CONNECTION")
+        .ok()
+        .and_then(|c| transport::ssh_server(&c))
+        .or_else(|| own_address(false));
+    let which = if ip.is_some() {
+        "That is this computer's address as far as owlterm can tell. If the other computer\n\
+         reaches it at another one, use that: an IP address with a port, not a host name."
+    } else {
+        "Put this computer's own address there: an IP address with a port, not a host name."
+    };
+    format!(
+        "  owlterm daemon start --listen-quic {}\n\n{which}",
+        transport::example_listen(ip)
+    )
 }
 
 /// Where another computer finds a daemon that listens on `listen`: at
@@ -447,9 +486,9 @@ fn reachable(listen: SocketAddr, asked: Option<SocketAddr>) -> Result<SocketAddr
     }
     ensure!(
         !listen.ip().is_loopback(),
-        "the daemon listens on {listen}, which only this computer reaches; start it with \
-         `owlterm daemon start --listen-quic ADDR`, or say with --address where the other \
-         computer finds it"
+        "the daemon listens on {listen}, which only this computer reaches. {}\n\n\
+         If something forwards that port, give the address it is reached at with --address.",
+        restart_to_listen()
     );
     if !listen.ip().is_unspecified() {
         return Ok(listen);
