@@ -59,6 +59,27 @@ when the window closes. It never starts the remote daemon for you. Your local
 config applies, and every pane is [marked](configuration.md#remote-panes) with the
 address, unless you turned that off.
 
+## When the network changes
+
+A remote window stays open when this computer changes networks, for example from
+Wi-Fi to a phone's hotspot, or loses the network for a while:
+
+- **A short gap, up to about 30 seconds:** the connection moves to the new network
+  and goes on. What you typed meanwhile arrives.
+- **A longer one:** the window shows `Connection lost, reconnecting...` and tries for
+  60 more seconds. Once it reaches the daemon it shows the same session again. What
+  you type while that line is there is dropped, so that the shell never gets half a
+  command, and the window tells you when something may be missing.
+- **After that** the window closes. The session keeps running: open it with
+  `owlterm attach --quic ADDR`.
+
+A window also closes at once when the daemon refuses it, for example because its
+token was removed, or when the daemon was stopped.
+
+If the daemon's machine crashed and its daemon is up again within that time, the
+window shows the session that has the same number there now, with a new shell. This
+is for windows only: `owlterm ctl` ends with an error when its connection is lost.
+
 ## Without pairing
 
 Copy the daemon's certificate from its data directory, and its token from next to

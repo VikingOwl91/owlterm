@@ -292,6 +292,34 @@ impl Conn {
     }
 }
 
+/// Where the socket of a connection to `addr` is bound: any local address
+/// and port.
+fn any_local(addr: SocketAddr) -> SocketAddr {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    let ip = match addr {
+        SocketAddr::V4(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        SocketAddr::V6(_) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+    };
+    SocketAddr::new(ip, 0)
+}
+
+/// The local address this machine reaches `addr` from now; None without a
+/// network that leads there. Sends nothing: connecting a UDP socket only
+/// looks up the route.
+#[cfg_attr(not(feature = "ui"), allow(dead_code))]
+pub fn route(addr: SocketAddr) -> Option<std::net::IpAddr> {
+    let socket = std::net::UdpSocket::bind(any_local(addr)).ok()?;
+    socket.connect(addr).ok()?;
+    Some(socket.local_addr().ok()?.ip())
+}
+
+/// Moves the connections of `endpoint`, all to `addr`, to a new socket. They
+/// tell their peer at once, which answers to the new address from then on.
+#[cfg_attr(not(feature = "ui"), allow(dead_code))]
+pub fn rebind(endpoint: &quinn::Endpoint, addr: SocketAddr) -> std::io::Result<()> {
+    endpoint.rebind(std::net::UdpSocket::bind(any_local(addr))?)
+}
+
 /// A QUIC connection to `addr`, whose certificate `tls` has to accept.
 pub async fn dial(
     addr: SocketAddr,
@@ -299,13 +327,7 @@ pub async fn dial(
 ) -> Result<(quinn::Endpoint, quinn::Connection)> {
     tls.alpn_protocols = vec![ALPN.to_vec()];
     let quic_tls = quinn::crypto::rustls::QuicClientConfig::try_from(tls)?;
-    let bind: SocketAddr = if addr.is_ipv6() {
-        "[::]:0"
-    } else {
-        "0.0.0.0:0"
-    }
-    .parse()?;
-    let mut endpoint = quinn::Endpoint::client(bind)?;
+    let mut endpoint = quinn::Endpoint::client(any_local(addr))?;
     let mut client_cfg = quinn::ClientConfig::new(Arc::new(quic_tls));
     // quinn drops a connection after 30s of silence; an idle shell is silent.
     let mut transport = quinn::TransportConfig::default();

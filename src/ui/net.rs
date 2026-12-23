@@ -1,16 +1,19 @@
 //! The window's connection to its daemon, on a thread of its own: what
 //! the daemon says goes to the window, what the window says goes out,
 //! and when the daemon replaces itself the window finds it again and
-//! asks for the session it showed.
+//! asks for the session it showed. Over QUIC the connection also follows
+//! this machine to another network, and one that is lost is replaced in
+//! the same way.
 
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use tokio::sync::{mpsc, oneshot};
 
 use crate::client;
-use crate::proto::{self, ClientMsg, ServerMsg, SessionId, TermConfig};
-use crate::transport::{BoxWrite, Conn, Target};
+use crate::proto::{self, ClientMsg, KeyAction, ServerMsg, SessionId, TermConfig};
+use crate::transport::{self, BoxWrite, Conn, Target};
 
 /// Sends `NetEvent`s from the network thread to the UI thread and wakes its
 /// event loop.
@@ -44,8 +47,10 @@ pub enum NetEvent {
     Msg(ServerMsg),
     /// Something to tell in the banner.
     Notice(String),
-    /// The daemon replaced itself and this window asked for its session
-    /// again: the answer is on its way.
+    /// The connection is lost, and the daemon is looked for.
+    Lost,
+    /// This window asked for its session again, after the daemon replaced
+    /// itself or the connection was lost: the answer is on its way.
     Rejoined,
     Closed(String),
 }
@@ -89,6 +94,21 @@ const PAUSE: Duration = Duration::from_millis(100);
 /// How long one try waits for the daemon's answer.
 const PATIENCE: Duration = Duration::from_secs(10);
 
+/// How long a window whose connection was lost looks for its daemon. It
+/// counts from when QUIC gives the connection up, which is after half a
+/// minute of silence.
+const WINDOW: Duration = Duration::from_secs(60);
+/// How long one try to reach it may take. Short: QUIC repeats an unanswered
+/// hello at ever longer intervals, and a new try starts over.
+const TRY: Duration = Duration::from_secs(5);
+/// How long after a try that failed, or without a network, the next is.
+const RETRY: Duration = Duration::from_millis(500);
+/// How often a window looks whether this machine has changed networks.
+const LOOK: Duration = Duration::from_secs(1);
+
+/// What to tell when input may not have reached the shell.
+const INPUT_LOST: &str = "Reconnected: what you typed meanwhile may be missing";
+
 /// What the window has told its daemon that the next one must hear too.
 #[derive(Default)]
 struct Said {
@@ -110,12 +130,56 @@ impl Said {
     }
 }
 
+/// Whether the user would miss `msg` if it got lost.
+fn is_input(msg: &ClientMsg) -> bool {
+    match msg {
+        ClientMsg::Key(key) => key.action != KeyAction::Release,
+        ClientMsg::Input { .. }
+        | ClientMsg::Paste(_)
+        | ClientMsg::Split(_)
+        | ClientMsg::Focus(_)
+        | ClientMsg::Close => true,
+        _ => false,
+    }
+}
+
+/// How many datagrams the daemon has sent on this connection.
+fn received(conn: &quinn::Connection) -> u64 {
+    conn.stats().udp_rx.datagrams
+}
+
 /// What the window wants sent, and what it has said so far.
 struct Outbox {
     out: mpsc::UnboundedReceiver<ClientMsg>,
     said: Said,
     /// What the last connection failed on: it goes first on the next.
     unsent: Option<ClientMsg>,
+    /// What had been `received` when the last input went out over QUIC.
+    /// Nothing more since then: nobody knows whether it arrived.
+    input_at: Option<u64>,
+}
+
+impl Outbox {
+    fn new(out: mpsc::UnboundedReceiver<ClientMsg>) -> Self {
+        Self {
+            out,
+            said: Said::default(),
+            unsent: None,
+            input_at: None,
+        }
+    }
+
+    /// Drops what waits to be sent, except what the next connection must
+    /// hear, and says whether input was among it. What was typed before may
+    /// be lost with the old connection, and the shell must not get the end
+    /// of a command without its middle.
+    fn skip(&mut self) -> bool {
+        let mut input = false;
+        while let Some(msg) = self.unsent.take().or_else(|| self.out.try_recv().ok()) {
+            input |= !self.said.note(&msg) && is_input(&msg);
+        }
+        input
+    }
 }
 
 /// Sends what the window says until told to stop or the connection
@@ -123,6 +187,7 @@ struct Outbox {
 /// the window is gone.
 async fn send(
     mut wr: BoxWrite,
+    quic: Option<quinn::Connection>,
     mut outbox: Outbox,
     notices: UiSender,
     mut stop: oneshot::Receiver<()>,
@@ -136,6 +201,11 @@ async fn send(
             },
         };
         let noted = outbox.said.note(&msg);
+        if let Some(conn) = &quic
+            && is_input(&msg)
+        {
+            outbox.input_at = Some(received(conn));
+        }
         match proto::write_msg(&mut wr, &msg).await {
             Ok(()) => {}
             // Not sent, and said so: dropping it quietly, or ending
@@ -157,24 +227,28 @@ async fn send(
     Some(outbox)
 }
 
-/// Connects to the daemon that took over and asks it for `session`, as
-/// this window showed it.
-async fn rejoin(target: &Target, session: SessionId, said: &Said) -> anyhow::Result<Conn> {
-    let mut failure = None;
+/// Asks for `session` on a new connection, as this window showed it.
+async fn join(conn: &mut Conn, session: SessionId, said: &Said) -> anyhow::Result<()> {
+    if let Some(config) = &said.config {
+        proto::write_msg(&mut conn.wr, &ClientMsg::Config(config.clone())).await?;
+    }
     let (cols, rows) = said.size.unwrap_or((80, 24));
     let join = ClientMsg::Join {
         session,
         cols,
         rows,
     };
+    proto::write_msg(&mut conn.wr, &join).await
+}
+
+/// Connects to the daemon that took over and asks it for `session`.
+async fn rejoin(target: &Target, session: SessionId, said: &Said) -> anyhow::Result<Conn> {
+    let mut failure = None;
     // A connection that fails while it asks is one more try: over QUIC
     // the daemon that leaves may still have answered.
     let ask = async || {
         let mut conn = client::connect(target).await?;
-        if let Some(config) = &said.config {
-            proto::write_msg(&mut conn.wr, &ClientMsg::Config(config.clone())).await?;
-        }
-        proto::write_msg(&mut conn.wr, &join).await?;
+        join(&mut conn, session, said).await?;
         anyhow::Ok(conn)
     };
     for _ in 0..TRIES {
@@ -188,6 +262,76 @@ async fn rejoin(target: &Target, session: SessionId, said: &Said) -> anyhow::Res
     Err(failure.unwrap_or_else(|| anyhow::anyhow!("not tried")))
 }
 
+/// Whether another try would fail in the same way: the daemon answered
+/// and refused, or it is not the one this machine trusts. A wrong token
+/// tried over and over would also lock this address out.
+fn is_final(e: &anyhow::Error) -> bool {
+    e.is::<client::Refused>()
+        || matches!(
+            e.downcast_ref(),
+            Some(quinn::ConnectionError::TransportError(_))
+        )
+}
+
+/// Connects to the daemon at `addr` again after the connection was lost,
+/// for as long as `window`, and asks it for `session`. Also says whether
+/// input was dropped. The daemon may not have noticed yet that the old
+/// connection is gone: the session then has two windows until it does.
+async fn regain(
+    target: &Target,
+    addr: SocketAddr,
+    session: SessionId,
+    outbox: &mut Outbox,
+    window: Duration,
+) -> anyhow::Result<(Conn, bool)> {
+    let until = tokio::time::Instant::now() + window;
+    let mut skipped = false;
+    let mut failure = anyhow::anyhow!("no network");
+    loop {
+        if transport::route(addr).is_some() {
+            let ask = async {
+                let mut conn = client::connect(target).await?;
+                skipped |= outbox.skip();
+                join(&mut conn, session, &outbox.said).await?;
+                anyhow::Ok(conn)
+            };
+            match tokio::time::timeout(TRY, ask).await {
+                Ok(Ok(conn)) => return Ok((conn, skipped)),
+                Ok(Err(e)) if is_final(&e) => return Err(e),
+                Ok(Err(e)) => failure = e,
+                Err(_) => failure = anyhow::anyhow!("it does not answer"),
+            }
+        }
+        if tokio::time::Instant::now() + RETRY >= until {
+            let secs = window.as_secs();
+            return Err(failure.context(format!("not reached within {secs} seconds")));
+        }
+        tokio::time::sleep(RETRY).await;
+    }
+}
+
+/// Keeps a QUIC connection to `addr` alive over a change of network: once
+/// this machine reaches the daemon from another address, or again after it
+/// had no network, the connection moves to a new socket. Without that the
+/// daemon would hear of the new address only with the next packet, which an
+/// idle window sends within ten seconds. Never returns.
+async fn follow(endpoint: &quinn::Endpoint, addr: SocketAddr) {
+    let mut from = transport::route(addr);
+    loop {
+        tokio::time::sleep(LOOK).await;
+        let now = transport::route(addr);
+        if now == from {
+            continue;
+        }
+        from = now;
+        if now.is_some()
+            && let Err(e) = transport::rebind(endpoint, addr)
+        {
+            eprintln!("owlterm: the connection stays on its old socket: {e}");
+        }
+    }
+}
+
 pub async fn network(
     mut conn: Conn,
     target: Target,
@@ -195,29 +339,83 @@ pub async fn network(
     out: mpsc::UnboundedReceiver<ClientMsg>,
     current: Current,
 ) {
-    let mut outbox = Outbox {
-        out,
-        said: Said::default(),
-        unsent: None,
-    };
+    let mut outbox = Outbox::new(out);
     let mut session = None;
+    // The daemon's address, over QUIC.
+    let remote = match &target {
+        Target::Quic { addr, .. } => Some(*addr),
+        Target::Unix(_) => None,
+    };
     loop {
         let (stop, stopped) = oneshot::channel();
-        let sender = tokio::spawn(send(conn.wr, outbox, ui.clone(), stopped));
+        let quic = conn.quic.as_ref().map(|(_, conn)| conn.clone());
+        let sender = tokio::spawn(send(conn.wr, quic, outbox, ui.clone(), stopped));
         let mut reloading = false;
-        let reason = loop {
-            match proto::read_msg::<_, ServerMsg>(&mut conn.rd).await {
-                Ok(Some(ServerMsg::Session(id))) => session = Some(id),
-                Ok(Some(ServerMsg::Reloading)) => reloading = true,
-                Ok(Some(msg)) => {
-                    if !ui.send(NetEvent::Msg(msg)) {
-                        return;
+        // Until the connection ends; None once the window is gone.
+        let read = async {
+            loop {
+                match proto::read_msg::<_, ServerMsg>(&mut conn.rd).await {
+                    Ok(Some(ServerMsg::Session(id))) => session = Some(id),
+                    Ok(Some(ServerMsg::Reloading)) => reloading = true,
+                    Ok(Some(msg)) => {
+                        if !ui.send(NetEvent::Msg(msg)) {
+                            return None;
+                        }
                     }
+                    Ok(None) => return Some("daemon closed the connection".to_owned()),
+                    Err(e) => return Some(format!("connection lost: {e:#}")),
                 }
-                Ok(None) => break "daemon closed the connection".to_owned(),
-                Err(e) => break format!("connection lost: {e:#}"),
             }
         };
+        let moves = async {
+            match (&conn.quic, remote) {
+                // The way to this machine itself never changes.
+                (Some((endpoint, _)), Some(addr)) if !addr.ip().is_loopback() => {
+                    follow(endpoint, addr).await;
+                }
+                _ => std::future::pending().await,
+            }
+        };
+        let ended = tokio::select! {
+            ended = read => ended,
+            () = moves => unreachable!("follows until the connection ends"),
+        };
+        let Some(reason) = ended else { return };
+
+        // Gone silent, or the daemon does not know the connection any more,
+        // as after this machine slept: nobody ended it on purpose.
+        let lost = conn.quic.as_ref().map(|(_, conn)| conn).filter(|conn| {
+            use quinn::ConnectionError::{Reset, TimedOut};
+            matches!(conn.close_reason(), Some(TimedOut | Reset))
+        });
+        if let (Some(old), Some(addr), Some(session), false) = (lost, remote, session, reloading) {
+            if !ui.send(NetEvent::Lost) {
+                return;
+            }
+            let _ = stop.send(());
+            let Ok(Some(back)) = sender.await else { return };
+            outbox = back;
+            let unsure = outbox.input_at.take() == Some(received(old));
+            match regain(&target, addr, session, &mut outbox, WINDOW).await {
+                Ok((new, skipped)) => {
+                    conn = new;
+                    current.is(&conn);
+                    if !ui.send(NetEvent::Rejoined) {
+                        return;
+                    }
+                    if unsure || skipped {
+                        let _ = ui.send(NetEvent::Notice(INPUT_LOST.to_owned()));
+                    }
+                    continue;
+                }
+                Err(e) => {
+                    let reason = format!("connection to {addr} lost, session {session}: {e:#}");
+                    let _ = ui.send(NetEvent::Closed(reason));
+                    return;
+                }
+            }
+        }
+
         // Only a daemon that said so comes back, and only a session it
         // named can be asked for.
         let Some(session) = session.filter(|_| reloading) else {
@@ -252,22 +450,30 @@ pub async fn network(
 mod tests {
     use super::*;
     use crate::proto::{Bootstrap, Request};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
     use tokio::net::{UnixListener, UnixStream};
 
     /// The daemon's side of a window's opening.
     async fn welcome(listener: &UnixListener) -> UnixStream {
         let (mut stream, _) = listener.accept().await.unwrap();
-        let mut opening = [0; 17];
-        stream.read_exact(&mut opening).await.unwrap();
-        assert_eq!(opening[16], Request::Session as u8);
-        let hello = proto::read_msg::<_, ClientMsg>(&mut stream).await.unwrap();
-        assert!(matches!(hello, Some(ClientMsg::Hello { .. })));
-        stream.write_all(&Bootstrap::OURS.encode()).await.unwrap();
-        proto::write_msg(&mut stream, &ServerMsg::Welcome)
-            .await
-            .unwrap();
+        let (mut rd, mut wr) = stream.split();
+        greet(&mut rd, &mut wr, &ServerMsg::Welcome).await;
         stream
+    }
+
+    /// Reads a window's opening and gives it `answer`.
+    async fn greet(
+        rd: &mut (impl AsyncRead + Unpin),
+        wr: &mut (impl AsyncWrite + Unpin),
+        answer: &ServerMsg,
+    ) {
+        let mut opening = [0; 17];
+        rd.read_exact(&mut opening).await.unwrap();
+        assert_eq!(opening[16], Request::Session as u8);
+        let hello = proto::read_msg::<_, ClientMsg>(rd).await.unwrap();
+        assert!(matches!(hello, Some(ClientMsg::Hello { .. })));
+        wr.write_all(&Bootstrap::OURS.encode()).await.unwrap();
+        proto::write_msg(wr, answer).await.unwrap();
     }
 
     /// Ends the daemon's side for good. Dropped alone it lives on for a
@@ -282,7 +488,7 @@ mod tests {
     }
 
     /// The next message of the window, as it is on the wire.
-    async fn said(stream: &mut UnixStream) -> Vec<u8> {
+    async fn said(stream: &mut (impl AsyncRead + Unpin)) -> Vec<u8> {
         let msg = proto::read_msg::<_, ClientMsg>(stream);
         let msg = tokio::time::timeout(Duration::from_secs(5), msg).await;
         bytes(&msg.expect("in time").unwrap().expect("a message"))
@@ -384,23 +590,19 @@ mod tests {
         let (say, out) = mpsc::unbounded_channel();
         let (tx, _events) = mpsc::unbounded_channel();
         let ui = UiSender::new(tx, || {});
-        let outbox = Outbox {
-            out,
-            said: Said::default(),
-            unsent: None,
-        };
+        let outbox = Outbox::new(out);
         let paste = |text: &str| ClientMsg::Paste(text.into());
         // The daemon has closed, and the window does not know yet.
         let (gone, daemon) = UnixStream::pair().unwrap();
         close(daemon);
         say.send(paste("typed")).unwrap();
         let (_stop, stopped) = oneshot::channel();
-        let outbox = send(Box::new(gone), outbox, ui.clone(), stopped).await;
+        let outbox = send(Box::new(gone), None, outbox, ui.clone(), stopped).await;
 
         let (next, mut daemon) = UnixStream::pair().unwrap();
         say.send(paste("later")).unwrap();
         let (_stop, stopped) = oneshot::channel();
-        tokio::spawn(send(Box::new(next), outbox.unwrap(), ui, stopped));
+        tokio::spawn(send(Box::new(next), None, outbox.unwrap(), ui, stopped));
         assert_eq!(said(&mut daemon).await, bytes(&paste("typed")));
         assert_eq!(said(&mut daemon).await, bytes(&paste("later")));
     }
@@ -438,5 +640,177 @@ mod tests {
         let reason = reason.expect("in time");
         assert!(reason.contains("did not come back"), "{reason}");
         std::fs::remove_dir_all(w.dir).unwrap();
+    }
+
+    /// A daemon of this test over QUIC. It gives a connection up after a
+    /// second of silence, and so does the window then: a window that has
+    /// nothing to say loses its connection.
+    struct Remote {
+        endpoint: quinn::Endpoint,
+        target: Target,
+        addr: SocketAddr,
+        dir: std::path::PathBuf,
+    }
+
+    /// The daemon's side of one connection.
+    struct Served {
+        conn: quinn::Connection,
+        rd: quinn::RecvStream,
+        wr: quinn::SendStream,
+    }
+
+    impl Remote {
+        fn new(name: &str) -> Self {
+            transport::install_crypto_provider();
+            let dir =
+                std::env::temp_dir().join(format!("owlterm-net-{}-{name}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let pair = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap();
+            let params = rcgen::CertificateParams::new(vec![transport::SERVER_NAME.to_owned()]);
+            let made = params.unwrap().self_signed(&pair).unwrap();
+            let cert = dir.join("cert");
+            transport::write_private(&cert, made.der()).unwrap();
+            let key = rustls::pki_types::PrivateKeyDer::Pkcs8(pair.serialize_der().into());
+            let mut tls = rustls::ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(vec![made.der().clone()], key)
+                .unwrap();
+            tls.alpn_protocols = vec![transport::ALPN.to_vec()];
+            let tls = quinn::crypto::rustls::QuicServerConfig::try_from(tls).unwrap();
+            let mut config = quinn::ServerConfig::with_crypto(Arc::new(tls));
+            let mut quic = quinn::TransportConfig::default();
+            quic.max_idle_timeout(Some(Duration::from_secs(1).try_into().unwrap()));
+            config.transport_config(Arc::new(quic));
+            let any = "127.0.0.1:0".parse().unwrap();
+            let endpoint = quinn::Endpoint::server(config, any).unwrap();
+            let addr = endpoint.local_addr().unwrap();
+            let target = Target::Quic {
+                addr,
+                cert,
+                token: Some("token".into()),
+                token_file: dir.join("token"),
+            };
+            Self {
+                endpoint,
+                target,
+                addr,
+                dir,
+            }
+        }
+
+        async fn serve(&self, answer: &ServerMsg) -> Served {
+            let conn = self.endpoint.accept().await.unwrap().await.unwrap();
+            let (mut wr, mut rd) = conn.accept_bi().await.unwrap();
+            greet(&mut rd, &mut wr, answer).await;
+            Served { conn, rd, wr }
+        }
+    }
+
+    impl Drop for Remote {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_connection_moves_to_another_socket() {
+        let remote = Remote::new("moves");
+        let (conn, mut daemon) = tokio::join!(
+            client::connect(&remote.target),
+            remote.serve(&ServerMsg::Welcome)
+        );
+        let mut conn = conn.unwrap();
+        let before = daemon.conn.remote_address();
+        let (endpoint, _) = conn.quic.as_ref().unwrap();
+        transport::rebind(endpoint, remote.addr).unwrap();
+        // Heard without the window saying anything.
+        let moved = async {
+            while daemon.conn.remote_address() == before {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let moved = tokio::time::timeout(Duration::from_millis(900), moved).await;
+        moved.expect("the daemon did not hear of the new address");
+        // The same connection goes on in both directions.
+        proto::write_msg(&mut daemon.wr, &ServerMsg::Pong)
+            .await
+            .unwrap();
+        let heard = proto::read_msg::<_, ServerMsg>(&mut conn.rd).await.unwrap();
+        assert!(matches!(heard, Some(ServerMsg::Pong)));
+        let typed = ClientMsg::Paste("typed".into());
+        proto::write_msg(&mut conn.wr, &typed).await.unwrap();
+        assert_eq!(said(&mut daemon.rd).await, bytes(&typed));
+    }
+
+    #[tokio::test]
+    async fn a_lost_connection_is_replaced() {
+        let remote = Remote::new("lost");
+        let (conn, mut daemon) = tokio::join!(
+            client::connect(&remote.target),
+            remote.serve(&ServerMsg::Welcome)
+        );
+        let (tx, mut events) = mpsc::unbounded_channel();
+        let ui = UiSender::new(tx, || {});
+        let (say, out) = mpsc::unbounded_channel();
+        let target = remote.target.clone();
+        tokio::spawn(network(conn.unwrap(), target, ui, out, Current::default()));
+        say.send(ClientMsg::Attach { cols: 80, rows: 24 }).unwrap();
+        said(&mut daemon.rd).await;
+        proto::write_msg(&mut daemon.wr, &ServerMsg::Session(7))
+            .await
+            .unwrap();
+
+        assert!(matches!(heard(&mut events).await, NetEvent::Lost));
+        // While it is away, input is dropped, and a new size is not.
+        say.send(ClientMsg::Paste("typed".into())).unwrap();
+        let (cols, rows) = (132, 43);
+        say.send(ClientMsg::Resize { cols, rows }).unwrap();
+        let mut daemon = remote.serve(&ServerMsg::Welcome).await;
+        let join = ClientMsg::Join {
+            session: 7,
+            cols,
+            rows,
+        };
+        assert_eq!(said(&mut daemon.rd).await, bytes(&join));
+        assert!(matches!(heard(&mut events).await, NetEvent::Rejoined));
+        let NetEvent::Notice(notice) = heard(&mut events).await else {
+            panic!("the dropped input was not told");
+        };
+        assert_eq!(notice, INPUT_LOST);
+        // And it goes on as before.
+        let later = ClientMsg::Paste("later".into());
+        say.send(later.clone()).unwrap();
+        assert_eq!(said(&mut daemon.rd).await, bytes(&later));
+
+        // A daemon that ends the connection itself is not looked for.
+        daemon.conn.close(0u32.into(), b"daemon shutdown");
+        assert!(matches!(heard(&mut events).await, NetEvent::Closed(_)));
+    }
+
+    #[tokio::test]
+    async fn a_refused_window_does_not_ask_again() {
+        let remote = Remote::new("refused");
+        let no = ServerMsg::Error("wrong token".into());
+        let (_say, out) = mpsc::unbounded_channel();
+        let mut outbox = Outbox::new(out);
+        let limit = Duration::from_secs(20);
+        let (tried, _daemon) = tokio::join!(
+            regain(&remote.target, remote.addr, 7, &mut outbox, limit),
+            remote.serve(&no)
+        );
+        let e = tried.err().expect("refused");
+        assert_eq!(format!("{e:#}"), "daemon refused: wrong token");
+    }
+
+    #[tokio::test]
+    async fn a_daemon_that_stays_away_is_given_up() {
+        let remote = Remote::new("away");
+        remote.endpoint.close(0u32.into(), b"");
+        let (_say, out) = mpsc::unbounded_channel();
+        let mut outbox = Outbox::new(out);
+        let limit = Duration::from_secs(1);
+        let tried = regain(&remote.target, remote.addr, 7, &mut outbox, limit).await;
+        let e = format!("{:#}", tried.err().expect("nobody there"));
+        assert!(e.starts_with("not reached within 1 seconds"), "{e}");
     }
 }
