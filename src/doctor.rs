@@ -27,7 +27,7 @@ pub async fn run(paths: &Paths) -> bool {
         .map_err(|e| format!("{e:#}"));
     let checks = [
         socket_check(paths, &answer),
-        certificate_check(paths),
+        certificate_check(&paths.cert),
         token_check(paths),
         protocol_check(&answer),
     ];
@@ -62,11 +62,13 @@ fn plural(count: u32, noun: &str) -> String {
     format!("{count} {noun}{}", if count == 1 { "" } else { "s" })
 }
 
-fn certificate_check(paths: &Paths) -> Check {
-    let outcome = match std::fs::read(&paths.cert) {
+/// The certificate the daemon with these paths writes: in its data directory
+/// for the default socket, beside the socket for one given with `--socket`.
+fn certificate_check(cert: &Path) -> Check {
+    let outcome = match std::fs::read(cert) {
         Err(e) => Err(format!(
             "no certificate at {}: {e}. The daemon writes it when it listens over QUIC.",
-            paths.cert.display()
+            cert.display()
         )),
         Ok(der) => {
             // The same test a client applies when it pins the certificate.
@@ -74,12 +76,12 @@ fn certificate_check(paths: &Paths) -> Check {
             match roots.add(rustls::pki_types::CertificateDer::from(der.clone())) {
                 Ok(()) => Ok(format!(
                     "{} is a certificate of {} bytes that clients can pin",
-                    paths.cert.display(),
+                    cert.display(),
                     der.len()
                 )),
                 Err(e) => Err(format!(
                     "{} is not a certificate clients can pin: {e}",
-                    paths.cert.display()
+                    cert.display()
                 )),
             }
         }
@@ -242,17 +244,28 @@ mod tests {
         let paths = Paths::new(Some(dir.join("s")));
         let key = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
         private_file(&paths.cert, key.cert.der());
-        assert!(certificate_check(&paths).outcome.is_ok());
+        assert!(certificate_check(&paths.cert).outcome.is_ok());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_default_daemon_keeps_its_certificate_in_the_data_directory() {
+        // Only where the paths are worked out: nothing is written there.
+        let paths = Paths::new(None);
+        assert_eq!(paths.cert, transport::data_dir().join("quic-cert.der"));
+        assert_eq!(paths.key, transport::data_dir().join("quic-key.der"));
+        let beside = Paths::new(Some(scratch("cert-beside").join("s")));
+        assert_eq!(beside.cert.parent(), beside.socket.parent());
+        std::fs::remove_dir_all(beside.socket.parent().unwrap()).unwrap();
     }
 
     #[test]
     fn the_certificate_fails_when_missing_or_garbage() {
         let dir = scratch("cert-bad");
         let paths = Paths::new(Some(dir.join("s")));
-        assert!(certificate_check(&paths).outcome.is_err(), "missing");
+        assert!(certificate_check(&paths.cert).outcome.is_err(), "missing");
         private_file(&paths.cert, b"not a certificate");
-        assert!(certificate_check(&paths).outcome.is_err(), "garbage");
+        assert!(certificate_check(&paths.cert).outcome.is_err(), "garbage");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

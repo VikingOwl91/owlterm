@@ -15,19 +15,29 @@ On the server, start the daemon on an address you can reach:
 owlterm daemon start --listen-quic 192.0.2.10:7271
 ```
 
-Copy its certificate and token, both next to the daemon's socket:
+Copy the daemon's certificate from its data directory, and its token from next to
+its socket:
 
 ```sh
-scp 'server:/run/user/1000/owlterm/quic-*' .
+scp 'server:~/.local/share/owlterm/quic-cert.der' .
+scp 'server:/run/user/1000/owlterm/quic-token' .
+```
+
+Then trust the certificate for that address. Trust is never given on first use: the
+command connects once with the certificate, and stores it only if the daemon answers
+with it:
+
+```sh
+owlterm remote trust --quic 192.0.2.10:7271 --cert quic-cert.der
 ```
 
 Then open a window:
 
 ```sh
 export OWLTERM_TOKEN=$(cat quic-token)
-owlterm --quic 192.0.2.10:7271 --cert quic-cert.der            # a new session
-owlterm attach --quic 192.0.2.10:7271 --cert quic-cert.der 3   # one that is running
-owlterm ctl --quic 192.0.2.10:7271 --cert quic-cert.der sessions
+owlterm --quic 192.0.2.10:7271                 # a new session
+owlterm attach --quic 192.0.2.10:7271 3        # one that is running
+owlterm ctl --quic 192.0.2.10:7271 sessions
 ```
 
 The address is an IP address with a port, not a host name.
@@ -35,7 +45,7 @@ The address is an IP address with a port, not a host name.
 | Option | Without it |
 |---|---|
 | `--quic ADDR` | the local socket is used |
-| `--cert FILE` | `quic-cert.der` next to the local socket |
+| `--cert FILE` | the certificate `owlterm remote trust` stored for ADDR, else the local daemon's |
 | `--token TOKEN` or `OWLTERM_TOKEN` | `quic-token` next to the local socket |
 
 Prefer `OWLTERM_TOKEN`: other users can see command-line arguments in the process
@@ -55,9 +65,15 @@ does not connect over QUIC yet.
 
 ## How it is secured
 
-- The daemon makes a new self-signed certificate on every start. Clients accept
-  exactly that one, and nothing skips verification. After a restart or a
-  `daemon reload` you have to copy it again.
+- The daemon keeps one Ed25519 key and the self-signed certificate made for it,
+  in `quic-key.der` and `quic-cert.der` in its data directory
+  (`$XDG_DATA_HOME/owlterm`, or `~/.local/share/owlterm`). The runtime directory
+  is cleared at logout, so they are not kept there. They survive a restart and a
+  `daemon reload`, so a client that trusts the certificate keeps connecting. A
+  `--socket` instance keeps its files next to its socket instead.
+- A client accepts exactly the certificate it trusts, and nothing skips
+  verification. A daemon with another key is refused until you run
+  `owlterm remote trust --replace` with its new certificate.
 - Every connection must also present the token, a random value. It survives a
   reload but not a restart. After five wrong ones, an address has to wait until a
   minute after the first, even with the right token.
