@@ -9,7 +9,7 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot};
 
 use crate::client;
 use crate::proto::{self, ClientMsg, KeyAction, ServerMsg, SessionId, TermConfig};
@@ -47,6 +47,9 @@ pub enum NetEvent {
     Msg(ServerMsg),
     /// Something to tell in the banner.
     Notice(String),
+    /// The daemon does not answer (true), or does again. The connection
+    /// still stands, and what is typed goes out once it can.
+    Silent(bool),
     /// The connection is lost, and the daemon is looked for.
     Lost,
     /// This window asked for its session again, after the daemon replaced
@@ -105,6 +108,14 @@ const TRY: Duration = Duration::from_secs(5);
 const RETRY: Duration = Duration::from_millis(500);
 /// How often a window looks whether this machine has changed networks.
 const LOOK: Duration = Duration::from_secs(1);
+
+/// After how much silence the daemon is asked whether it is there: an idle
+/// session has nothing else to say.
+const ASK: Duration = Duration::from_secs(2);
+/// How long it has for the answer before the window says that it is silent.
+const ANSWER: Duration = Duration::from_secs(1);
+/// How often a window looks whether it heard something.
+const LISTEN: Duration = Duration::from_millis(250);
 
 /// What to tell when input may not have reached the shell.
 const INPUT_LOST: &str = "Reconnected: what you typed meanwhile may be missing";
@@ -182,13 +193,14 @@ impl Outbox {
     }
 }
 
-/// Sends what the window says until told to stop or the connection
+/// Sends what the window says, and a ping when `ask` wants one, until told to stop or the connection
 /// fails, and gives the outbox back for the next connection. None once
 /// the window is gone.
 async fn send(
     mut wr: BoxWrite,
     quic: Option<quinn::Connection>,
     mut outbox: Outbox,
+    ask: Arc<Notify>,
     notices: UiSender,
     mut stop: oneshot::Receiver<()>,
 ) -> Option<Outbox> {
@@ -197,6 +209,7 @@ async fn send(
             Some(msg) => msg,
             None => tokio::select! {
                 msg = outbox.out.recv() => msg?,
+                () = ask.notified() => ClientMsg::Ping,
                 _ = &mut stop => break,
             },
         };
@@ -332,6 +345,35 @@ async fn follow(endpoint: &quinn::Endpoint, addr: SocketAddr) {
     }
 }
 
+/// Tells the window when the daemon falls silent, and when it is heard
+/// again. An idle session is silent too, so it has to answer a ping first.
+/// Any datagram counts, also one that only confirms the ping. Never returns.
+async fn listen(conn: &quinn::Connection, ask: &Notify, ui: &UiSender) {
+    use tokio::time::Instant;
+    let mut heard = (received(conn), Instant::now());
+    let mut asked: Option<Instant> = None;
+    let mut silent = false;
+    loop {
+        tokio::time::sleep(LISTEN).await;
+        let now = received(conn);
+        if now != heard.0 {
+            heard = (now, Instant::now());
+            asked = None;
+            if std::mem::take(&mut silent) {
+                ui.send(NetEvent::Silent(false));
+            }
+        } else if let Some(asked) = asked {
+            if !silent && asked.elapsed() >= ANSWER {
+                silent = true;
+                ui.send(NetEvent::Silent(true));
+            }
+        } else if heard.1.elapsed() >= ASK {
+            ask.notify_one();
+            asked = Some(Instant::now());
+        }
+    }
+}
+
 pub async fn network(
     mut conn: Conn,
     target: Target,
@@ -349,7 +391,9 @@ pub async fn network(
     loop {
         let (stop, stopped) = oneshot::channel();
         let quic = conn.quic.as_ref().map(|(_, conn)| conn.clone());
-        let sender = tokio::spawn(send(conn.wr, quic, outbox, ui.clone(), stopped));
+        let ask = Arc::new(Notify::new());
+        let sender = send(conn.wr, quic, outbox, ask.clone(), ui.clone(), stopped);
+        let sender = tokio::spawn(sender);
         let mut reloading = false;
         // Until the connection ends; None once the window is gone.
         let read = async {
@@ -376,8 +420,15 @@ pub async fn network(
                 _ => std::future::pending().await,
             }
         };
+        let hears = async {
+            match &conn.quic {
+                Some((_, conn)) => listen(conn, &ask, &ui).await,
+                None => std::future::pending().await,
+            }
+        };
         let ended = tokio::select! {
             ended = read => ended,
+            () = hears => unreachable!("listens until the connection ends"),
             () = moves => unreachable!("follows until the connection ends"),
         };
         let Some(reason) = ended else { return };
@@ -597,12 +648,28 @@ mod tests {
         close(daemon);
         say.send(paste("typed")).unwrap();
         let (_stop, stopped) = oneshot::channel();
-        let outbox = send(Box::new(gone), None, outbox, ui.clone(), stopped).await;
+        let ask = Arc::new(Notify::new());
+        let outbox = send(
+            Box::new(gone),
+            None,
+            outbox,
+            ask.clone(),
+            ui.clone(),
+            stopped,
+        )
+        .await;
 
         let (next, mut daemon) = UnixStream::pair().unwrap();
         say.send(paste("later")).unwrap();
         let (_stop, stopped) = oneshot::channel();
-        tokio::spawn(send(Box::new(next), None, outbox.unwrap(), ui, stopped));
+        tokio::spawn(send(
+            Box::new(next),
+            None,
+            outbox.unwrap(),
+            ask,
+            ui,
+            stopped,
+        ));
         assert_eq!(said(&mut daemon).await, bytes(&paste("typed")));
         assert_eq!(said(&mut daemon).await, bytes(&paste("later")));
     }
@@ -642,9 +709,9 @@ mod tests {
         std::fs::remove_dir_all(w.dir).unwrap();
     }
 
-    /// A daemon of this test over QUIC. It gives a connection up after a
-    /// second of silence, and so does the window then: a window that has
-    /// nothing to say loses its connection.
+    /// A daemon of this test over QUIC. It gives a connection up after
+    /// `idle` of silence, and so does the window then: with a second, a
+    /// window that has nothing to say loses its connection.
     struct Remote {
         endpoint: quinn::Endpoint,
         target: Target,
@@ -661,6 +728,10 @@ mod tests {
 
     impl Remote {
         fn new(name: &str) -> Self {
+            Self::with_idle(name, Duration::from_secs(1))
+        }
+
+        fn with_idle(name: &str, idle: Duration) -> Self {
             transport::install_crypto_provider();
             let dir =
                 std::env::temp_dir().join(format!("owlterm-net-{}-{name}", std::process::id()));
@@ -679,7 +750,7 @@ mod tests {
             let tls = quinn::crypto::rustls::QuicServerConfig::try_from(tls).unwrap();
             let mut config = quinn::ServerConfig::with_crypto(Arc::new(tls));
             let mut quic = quinn::TransportConfig::default();
-            quic.max_idle_timeout(Some(Duration::from_secs(1).try_into().unwrap()));
+            quic.max_idle_timeout(Some(idle.try_into().unwrap()));
             config.transport_config(Arc::new(quic));
             let any = "127.0.0.1:0".parse().unwrap();
             let endpoint = quinn::Endpoint::server(config, any).unwrap();
@@ -785,6 +856,69 @@ mod tests {
         // A daemon that ends the connection itself is not looked for.
         daemon.conn.close(0u32.into(), b"daemon shutdown");
         assert!(matches!(heard(&mut events).await, NetEvent::Closed(_)));
+    }
+
+    /// Passes datagrams between a window and the daemon at `to` while
+    /// `open` holds true, and drops them otherwise. Returns its address.
+    async fn relay(to: SocketAddr, open: tokio::sync::watch::Receiver<bool>) -> SocketAddr {
+        let front = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let back = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        back.connect(to).await.unwrap();
+        let addr = front.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut window = None;
+            let (mut a, mut b) = ([0; 65536], [0; 65536]);
+            loop {
+                tokio::select! {
+                    Ok((n, from)) = front.recv_from(&mut a) => {
+                        window = Some(from);
+                        if *open.borrow() {
+                            let _ = back.send(&a[..n]).await;
+                        }
+                    }
+                    Ok(n) = back.recv(&mut b) => {
+                        if let Some(window) = window && *open.borrow() {
+                            let _ = front.send_to(&b[..n], window).await;
+                        }
+                    }
+                }
+            }
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn a_silent_daemon_is_told_and_an_idle_one_is_not() {
+        let mut remote = Remote::with_idle("silent", Duration::from_secs(20));
+        let (open, opened) = tokio::sync::watch::channel(true);
+        let through = relay(remote.addr, opened).await;
+        if let Target::Quic { addr, .. } = &mut remote.target {
+            *addr = through;
+        }
+        let (conn, mut daemon) = tokio::join!(
+            client::connect(&remote.target),
+            remote.serve(&ServerMsg::Welcome)
+        );
+        let (tx, mut events) = mpsc::unbounded_channel();
+        let ui = UiSender::new(tx, || {});
+        let (say, out) = mpsc::unbounded_channel();
+        let target = remote.target.clone();
+        tokio::spawn(network(conn.unwrap(), target, ui, out, Current::default()));
+
+        // Idle, it is asked now and then, and QUIC confirms that by itself.
+        for _ in 0..2 {
+            assert_eq!(said(&mut daemon.rd).await, bytes(&ClientMsg::Ping));
+        }
+        assert!(events.try_recv().is_err(), "an idle session was told");
+
+        open.send(false).unwrap();
+        assert!(matches!(heard(&mut events).await, NetEvent::Silent(true)));
+        let typed = ClientMsg::Paste("typed".into());
+        say.send(typed.clone()).unwrap();
+        open.send(true).unwrap();
+        // The same connection goes on, with what was typed meanwhile.
+        assert!(matches!(heard(&mut events).await, NetEvent::Silent(false)));
+        while said(&mut daemon.rd).await != bytes(&typed) {}
     }
 
     #[tokio::test]
