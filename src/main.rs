@@ -21,6 +21,7 @@ macro_rules! outln {
 mod client;
 mod ctl;
 mod daemon;
+mod doctor;
 mod links;
 mod palette;
 mod proto;
@@ -74,6 +75,10 @@ enum Cmd {
     },
     /// Run or manage the daemon that owns the terminals.
     Daemon(DaemonArgs),
+    /// Check this machine for what a window needs to reach its daemon: the
+    /// socket, the certificate, the token and the protocol range. Exits 1
+    /// when a check fails.
+    Doctor,
     /// Drive the daemon from the command line, without a window.
     Ctl {
         #[command(flatten)]
@@ -259,6 +264,12 @@ fn main() -> Result<()> {
                 daemon::name_process();
             }
             runtime()?.block_on(daemon_cmd(paths, cli.socket, args))
+        }
+        Some(Cmd::Doctor) => {
+            if !runtime()?.block_on(doctor::run(&paths)) {
+                std::process::exit(1);
+            }
+            Ok(())
         }
         Some(Cmd::Ctl { conn, cmd }) => {
             let ended = runtime()?.block_on(ctl::run(conn.target(&paths), cmd))?;
