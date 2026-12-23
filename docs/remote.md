@@ -65,7 +65,10 @@ A remote window stays open when this computer changes networks, for example from
 Wi-Fi to a phone's hotspot, or loses the network for a while:
 
 - **A short gap, up to about 30 seconds:** the connection moves to the new network
-  and goes on. What you typed meanwhile arrives.
+  and goes on. What you typed meanwhile arrives. After about 3 seconds without an
+  answer the focused pane shows `No connection` in its top right corner, until the
+  daemon answers again. An idle session does not show it: the window asks the daemon
+  every few seconds whether it is there.
 - **A longer one:** the window shows `Connection lost, reconnecting...` and tries for
   60 more seconds. Once it reaches the daemon it shows the same session again. What
   you type while that line is there is dropped, so that the shell never gets half a

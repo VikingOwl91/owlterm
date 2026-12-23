@@ -353,6 +353,11 @@ fn badge_row(screen: &Screen) -> u32 {
     u32::from(marker && screen.rows > 1)
 }
 
+/// What the focused pane says while the daemon does not answer. It lies over
+/// the text and not in a line of its own like the banner: a short gap must
+/// not resize the programs.
+const SILENT: &str = "No connection";
+
 /// What changes without a new screen.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Overlay {
@@ -364,6 +369,8 @@ pub struct Overlay {
     pub hover: Option<(PaneId, Cells)>,
     /// The panes that run on another machine, and through what.
     pub remote: Vec<(PaneId, String)>,
+    /// The daemon does not answer: the focused pane says so.
+    pub silent: bool,
 }
 
 impl Overlay {
@@ -521,7 +528,11 @@ impl Canvas {
                 shape: look.cursor,
                 overlay,
                 mark: look.mark.zip(overlay.remote(rect.id)),
+                silent: focused && overlay.silent,
             };
+            let silent_changed = previous
+                .as_ref()
+                .is_some_and(|d| focused && d.overlay.silent != overlay.silent);
             // The mark lies over every row, and the badge moves with the
             // scroll marker.
             let remote_changed = previous
@@ -543,6 +554,8 @@ impl Canvas {
                     row_changed(old, screen, r as u16)
                         || remote_changed
                         || (badge_moved && r < 2)
+                        // On the badge's row or the one below it.
+                        || (silent_changed && r < 3)
                         || (cursor_changed && cursor_row(r))
                         || hover_changed(r as u16)
                 })
@@ -803,6 +816,8 @@ struct Pane<'a> {
     overlay: &'a Overlay,
     /// It runs on another machine: how to mark that, and through what.
     mark: Option<(Mark, &'a str)>,
+    /// It says that the daemon does not answer.
+    silent: bool,
 }
 
 impl Pane<'_> {
@@ -849,23 +864,46 @@ impl Pane<'_> {
 
     /// The part of the pane's mark in row `r`'s band, over the text.
     fn draw_mark(&self, frame: &mut Frame, glyphs: &mut Glyphs, r: u32, line: u32) {
+        let badge = self.mark.is_some_and(|(mark, _)| mark.badge);
+        let silent_row = (badge_row(self.screen) + u32::from(badge)).min(self.rows - 1);
+        if self.silent && r == silent_row {
+            self.draw_label(frame, glyphs, r, SILENT, (BANNER_BG, BANNER_FG));
+        }
         let Some((mark, through)) = self.mark else {
             return;
         };
         let (cw, ch) = (glyphs.cell_w, glyphs.cell_h);
-        // A cell of margin on each side of the label.
-        let room = (self.cols as usize).saturating_sub(2).min(MAX_BADGE);
-        if mark.badge && r == badge_row(self.screen) && room > 0 {
-            let label = fit(through, room);
-            let cells = label.chars().count() as u32 + 2;
-            let (x, y) = (self.x0 + (self.cols - cells) * cw, self.y0 + r * ch);
-            frame.fill(x, y, cells * cw, ch, mark.color);
-            draw_line(frame, glyphs, x + cw, y, &label, text_on(mark.color));
+        if mark.badge && r == badge_row(self.screen) && !(self.silent && r == silent_row) {
+            let colors = (mark.color, text_on(mark.color));
+            self.draw_label(frame, glyphs, r, through, colors);
         }
         if mark.frame {
             let (w, h) = (self.cols * cw, self.rows * ch);
             frame.outline(self.x0, self.y0, w, h, 2 * line, mark.color);
         }
+    }
+
+    /// `text` at the end of row `r`, on a background: `colors` has that
+    /// and the text's.
+    fn draw_label(
+        &self,
+        frame: &mut Frame,
+        glyphs: &mut Glyphs,
+        r: u32,
+        text: &str,
+        (background, color): (u32, u32),
+    ) {
+        // A cell of margin on each side of the label.
+        let room = (self.cols as usize).saturating_sub(2).min(MAX_BADGE);
+        if room == 0 {
+            return;
+        }
+        let (cw, ch) = (glyphs.cell_w, glyphs.cell_h);
+        let label = fit(text, room);
+        let cells = label.chars().count() as u32 + 2;
+        let (x, y) = (self.x0 + (self.cols - cells) * cw, self.y0 + r * ch);
+        frame.fill(x, y, cells * cw, ch, background);
+        draw_line(frame, glyphs, x + cw, y, &label, color);
     }
 
     /// The cursor block, glyphs and underlines of row `r`.
@@ -1076,6 +1114,7 @@ mod tests {
         focused: true,
         hover: None,
         remote: Vec::new(),
+        silent: false,
     };
 
     fn screen(pane: PaneId, lines: &[&str], cursor: (u16, u16)) -> Screen {
@@ -1297,6 +1336,23 @@ mod tests {
         assert_ne!(at(&canvas, 7 * cw, ch / 2), mark);
         assert_eq!(at(&canvas, 7 * cw, ch + ch / 2), mark);
 
+        // Without an answer from the daemon it says so below the badge, and
+        // nothing of that is left after.
+        let silent = Overlay {
+            silent: true,
+            ..remote.clone()
+        };
+        canvas.draw(&mut glyphs, &badge, Some(&layout), &screens, None, &remote);
+        let before = canvas.px.clone();
+        canvas.draw(&mut glyphs, &badge, Some(&layout), &screens, None, &silent);
+        assert_eq!(at(&canvas, 7 * cw, ch / 2), mark, "the badge stays");
+        assert_eq!(at(&canvas, 0, ch + 1), OPAQUE | BANNER_BG);
+        full.invalidate();
+        full.draw(&mut glyphs, &badge, Some(&layout), &screens, None, &silent);
+        assert!(canvas.px == full.px, "partial redraw differs");
+        canvas.draw(&mut glyphs, &badge, Some(&layout), &screens, None, &remote);
+        assert!(canvas.px == before, "the hint left a trace");
+
         // Back on this machine, nothing of the mark is left.
         canvas.draw(&mut glyphs, &both, Some(&layout), &screens, None, &remote);
         canvas.draw(&mut glyphs, &both, Some(&layout), &screens, None, &ON);
@@ -1418,6 +1474,7 @@ mod tests {
             focused: false,
             hover: None,
             remote: Vec::new(),
+            silent: false,
         };
         let hollow = draw(&mut glyphs, CursorShape::Beam, unfocused);
         let edge = hollow.px[((ch + ch / 2) * hollow.width + 2 * cw) as usize];
