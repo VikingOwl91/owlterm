@@ -45,6 +45,16 @@ Paired computers stay paired when the daemon restarts.
 
 The address is an IP address with a port, not a host name.
 
+**No answer?** QUIC is UDP, so SSH getting through says nothing about it. The
+server's firewall has to let the port in. With ufw, for one network only:
+
+```sh
+sudo ufw allow from 192.0.2.0/24 to any port 7271 proto udp
+```
+
+A server with several addresses answers only at the one its daemon listens on. To
+change it, `owlterm daemon stop`, which ends its shells, and start it again.
+
 | Option | Without it |
 |---|---|
 | `--quic ADDR` | the local socket is used |
@@ -134,16 +144,20 @@ goes before the token from pairing.
 installs it in `~/.local/bin/owlterm`, without root:
 
 ```sh
-cargo build --release --no-default-features
-target/release/owlterm deploy alice@192.0.2.10
+owlterm deploy alice@192.0.2.10
 ```
+
+It then prints the commands that start the daemon there and [pair](#connecting) the
+two computers.
 
 - It runs `ssh` (or the program `OWLTERM_SSH` names), so the host's entry in
   `~/.ssh/config`, its keys and its host key checks all apply.
 - It refuses a host whose platform (OS and CPU) is not the one this binary was
   built for. Copy a binary built for that platform with `--binary PATH`.
-- Without `--binary` it copies the running owlterm, which must have been built
-  with `--no-default-features`.
+- Without `--binary` it copies `owlterm-headless`, which `cargo build` and
+  `cargo install` put next to `owlterm`. If you copy `owlterm` somewhere else by
+  hand, copy that one too. An owlterm built with `--no-default-features` has no
+  window and copies itself.
 - `--dir DIR` installs elsewhere: an absolute path, or one under `~/`.
 - The copy is written under a temporary name and renamed into place, and the
   installed binary's `--version` must match the local one.

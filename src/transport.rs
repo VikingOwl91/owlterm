@@ -19,6 +19,7 @@ pub type BoxWrite = Box<dyn AsyncWrite + Send + Unpin>;
 
 pub const ALPN: &[u8] = b"owlterm/1";
 pub const DEFAULT_QUIC_ADDR: &str = "127.0.0.1:7271";
+const QUIC_PORT: u16 = 7271;
 pub const SERVER_NAME: &str = "localhost";
 
 pub fn install_crypto_provider() {
@@ -354,6 +355,21 @@ fn any_local(addr: SocketAddr) -> SocketAddr {
     SocketAddr::new(ip, 0)
 }
 
+/// The server's address in an `SSH_CONNECTION`: `CLIENT PORT SERVER PORT`.
+/// None if other computers do not reach it, as through a tunnel.
+pub fn ssh_server(connection: &str) -> Option<std::net::IpAddr> {
+    let ip: std::net::IpAddr = connection.split_whitespace().nth(2)?.parse().ok()?;
+    let ip = ip.to_canonical();
+    (!ip.is_loopback() && !ip.is_unspecified()).then_some(ip)
+}
+
+/// What to show after `--listen-quic`: `ip`, or else an address that stands
+/// for one.
+pub fn example_listen(ip: Option<std::net::IpAddr>) -> SocketAddr {
+    let ip = ip.unwrap_or(std::net::Ipv4Addr::new(192, 0, 2, 10).into());
+    SocketAddr::new(ip, QUIC_PORT)
+}
+
 /// The local address this machine reaches `addr` from now; None without a
 /// network that leads there. Sends nothing: connecting a UDP socket only
 /// looks up the route.
@@ -385,11 +401,26 @@ pub async fn dial(
     transport.keep_alive_interval(Some(std::time::Duration::from_secs(10)));
     client_cfg.transport_config(Arc::new(transport));
     endpoint.set_default_client_config(client_cfg);
-    let conn = endpoint
-        .connect(addr, SERVER_NAME)?
-        .await
-        .with_context(|| format!("QUIC handshake with {addr}"))?;
+    let conn = endpoint.connect(addr, SERVER_NAME)?.await.map_err(|e| {
+        let why = match e {
+            quinn::ConnectionError::TimedOut => no_answer(addr),
+            _ => format!("QUIC handshake with {addr}"),
+        };
+        anyhow::Error::new(e).context(why)
+    })?;
     Ok((endpoint, conn))
+}
+
+/// UDP says nothing about why: a closed port and a firewall look the same.
+fn no_answer(addr: SocketAddr) -> String {
+    format!(
+        "no answer from {addr}. Check on that computer that\n  \
+         - its daemon runs and listens on this address: `owlterm pair` there names it, \
+         and\n    `owlterm daemon stop` ends it, with its shells, to start it on another one\n  \
+         - its firewall lets UDP port {} in; that SSH gets through does not show it, SSH \
+         is TCP",
+        addr.port()
+    )
 }
 
 pub async fn connect(target: &Target) -> Result<Conn> {
@@ -574,6 +605,29 @@ pub fn remove_own(path: &Path, data: &[u8]) {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn an_ssh_connection_names_the_server() {
+        let server = |s| ssh_server(s).map(|ip| ip.to_string());
+        assert_eq!(
+            server("192.0.2.7 50000 192.0.2.10 22").unwrap(),
+            "192.0.2.10"
+        );
+        assert_eq!(
+            server("2001:db8::7 5 2001:db8::10 22").unwrap(),
+            "2001:db8::10"
+        );
+        for none in [
+            "",
+            "::1 5 ::1 22",
+            "127.0.0.1 5 127.0.0.1 22",
+            "a b fe80::1%eth0 22",
+        ] {
+            assert_eq!(server(none), None, "{none:?}");
+        }
+        assert_eq!(example_listen(None).port(), QUIC_PORT);
+        assert!(DEFAULT_QUIC_ADDR.ends_with(&format!(":{QUIC_PORT}")));
+    }
 
     #[test]
     fn the_fallback_directory_must_be_ours() {

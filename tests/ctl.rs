@@ -172,6 +172,19 @@ fn two_starts_at_once_make_one_daemon() {
 }
 
 #[test]
+fn a_second_start_says_that_its_options_do_not_count() {
+    let scratch = Scratch::new();
+    let start = ["daemon", "start", "--shell", "/bin/sh", "--listen-quic"];
+    let start = |addr: &str| scratch.ok(&[&start[..], &[addr]].concat());
+    let first = start("127.0.0.1:0");
+    assert!(first.starts_with("daemon listening on"), "{first}");
+    let second = start("127.0.0.2:0");
+    assert!(second.starts_with("daemon already running on"), "{second}");
+    assert!(second.contains("--listen-quic"), "{second}");
+    scratch.ok(&["daemon", "stop"]);
+}
+
+#[test]
 fn a_daemon_starts_again_where_one_stopped() {
     let scratch = Scratch::new();
     for round in 0..10 {
@@ -322,7 +335,14 @@ fn a_code_is_not_told_to_another_daemon() {
 #[test]
 fn there_is_no_code_for_a_daemon_out_of_reach() {
     let scratch = Scratch::new();
-    assert!(scratch.run(&["pair"]).stderr.contains("no daemon"));
+    let refused = scratch.run(&["pair"]).stderr;
+    assert!(refused.contains("no daemon is running"), "{refused}");
+    assert!(
+        refused.contains("\n  owlterm daemon start --listen-quic "),
+        "{refused}"
+    );
+    assert!(refused.contains("not a host name"), "{refused}");
+    assert!(!refused.contains("Caused by"), "{refused}");
     let daemon = scratch.daemon(&[]);
     let refused = scratch.run(&["pair"]);
     assert!(refused.stderr.contains("over QUIC"), "{}", refused.stderr);
@@ -330,6 +350,7 @@ fn there_is_no_code_for_a_daemon_out_of_reach() {
     let _daemon = scratch.daemon(&["--listen-quic", &free_addr()]);
     let refused = scratch.run(&["pair"]);
     assert!(refused.stderr.contains("--address"), "{}", refused.stderr);
+    assert!(refused.stderr.contains("daemon stop"), "{}", refused.stderr);
 }
 
 /// The steps of docs/remote.md, from a place that has nothing of the

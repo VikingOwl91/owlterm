@@ -177,6 +177,11 @@ impl Scratch {
         cmd
     }
 
+    /// A path in this test's directory.
+    pub fn path(&self, name: &str) -> PathBuf {
+        self.dir.join(name)
+    }
+
     /// owlterm on this test's socket.
     pub fn owlterm(&self) -> Command {
         let mut cmd = self.command(env!("CARGO_BIN_EXE_owlterm"));
