@@ -81,6 +81,30 @@ enum Cmd {
         #[command(subcommand)]
         cmd: ctl::CtlCmd,
     },
+    /// Trust a daemon on another machine over QUIC.
+    Remote {
+        #[command(subcommand)]
+        cmd: RemoteCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum RemoteCmd {
+    /// Trust the certificate of a daemon, copied from its machine, for
+    /// --quic at that address. Connects once to check it answers. Nothing
+    /// is trusted on first use.
+    Trust {
+        /// The daemon's address, as for --quic.
+        #[arg(long, value_name = "ADDR")]
+        quic: SocketAddr,
+        /// The daemon's certificate (quic-cert.der in its data directory).
+        #[arg(long, value_name = "FILE")]
+        cert: PathBuf,
+        /// Trust a different certificate for ADDR, for example after the
+        /// daemon's identity was removed.
+        #[arg(long)]
+        replace: bool,
+    },
 }
 
 #[derive(Args, Clone)]
@@ -88,7 +112,8 @@ pub struct ConnArgs {
     /// Connect over QUIC to this address instead of the Unix socket.
     #[arg(long, value_name = "ADDR")]
     quic: Option<SocketAddr>,
-    /// Daemon certificate to pin (default: next to the socket).
+    /// Daemon certificate to pin (default: the one `owlterm remote trust`
+    /// stored for ADDR, else this daemon's own).
     #[arg(long, requires = "quic")]
     cert: Option<PathBuf>,
     /// QUIC access token (default: read from next to the socket). That
@@ -104,7 +129,7 @@ impl ConnArgs {
             None => Target::Unix(paths.socket.clone()),
             Some(addr) => Target::Quic {
                 addr,
-                cert: self.cert.clone().unwrap_or_else(|| paths.cert.clone()),
+                cert: self.cert.clone().unwrap_or_else(|| paths.cert_for(addr)),
                 token: self.token.clone(),
                 token_file: paths.token.clone(),
             },
@@ -259,6 +284,20 @@ fn main() -> Result<()> {
                 daemon::name_process();
             }
             runtime()?.block_on(daemon_cmd(paths, cli.socket, args))
+        }
+        Some(Cmd::Remote {
+            cmd:
+                RemoteCmd::Trust {
+                    quic,
+                    cert,
+                    replace,
+                },
+        }) => {
+            let (path, stored) =
+                runtime()?.block_on(transport::trust(quic, &cert, &paths, replace))?;
+            let state = if stored { "trusted" } else { "already trusted" };
+            outln!("{state} {quic}: {}", path.display());
+            Ok(())
         }
         Some(Cmd::Ctl { conn, cmd }) => {
             let ended = runtime()?.block_on(ctl::run(conn.target(&paths), cmd))?;

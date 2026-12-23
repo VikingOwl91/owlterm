@@ -80,32 +80,76 @@ fn owned_by(dir: &Path, uid: u32) -> Result<()> {
     Ok(())
 }
 
+/// `$XDG_DATA_HOME/owlterm`, or `~/.local/share/owlterm`. Unlike the runtime
+/// directory it survives a logout and a reboot, which the identity must.
+pub fn data_dir() -> PathBuf {
+    let base = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")));
+    match base {
+        Some(base) => base.join("owlterm"),
+        None => runtime_dir(),
+    }
+}
+
+/// Where a daemon's files are kept. A `--socket` instance keeps everything
+/// next to its socket, so one override moves the whole instance.
 #[derive(Clone, Debug)]
 pub struct Paths {
     pub socket: PathBuf,
+    /// The directory of the identity and of the certificates trusted by
+    /// `owlterm remote trust`.
+    pub identity: PathBuf,
     pub cert: PathBuf,
     pub key: PathBuf,
     pub token: PathBuf,
 }
 
 impl Paths {
-    /// Everything lives next to the socket, so one `--socket` override moves
-    /// the whole daemon instance.
+    /// The default socket keeps its identity in the data directory: the
+    /// runtime directory is cleared at logout or reboot, and a client that
+    /// trusts the identity would have to be told again.
     pub fn new(socket: Option<PathBuf>) -> Self {
+        let default = socket.is_none();
         let socket = socket.unwrap_or_else(|| runtime_dir().join(socket_name()));
         let dir = socket.parent().map(Path::to_path_buf).unwrap_or_default();
+        let identity = if default { data_dir() } else { dir.clone() };
         Self {
-            cert: dir.join("quic-cert.der"),
-            key: dir.join("quic-key.der"),
+            cert: identity.join("quic-cert.der"),
+            key: identity.join("quic-key.der"),
+            identity,
             token: dir.join("quic-token"),
             socket,
         }
+    }
+
+    /// The certificate a client pins for `addr`: the one trusted for it by
+    /// `owlterm remote trust`, else this daemon's own.
+    pub fn cert_for(&self, addr: SocketAddr) -> PathBuf {
+        let trusted = self.trusted_path(addr);
+        if trusted.exists() {
+            trusted
+        } else {
+            self.cert.clone()
+        }
+    }
+
+    /// Where the certificate trusted for `addr` is kept.
+    pub fn trusted_path(&self, addr: SocketAddr) -> PathBuf {
+        let name: String = addr
+            .to_string()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+            .collect();
+        self.identity.join("trusted").join(format!("{name}.der"))
     }
 
     /// The same paths from the root, good in any working directory.
     pub fn absolute(self) -> std::io::Result<Self> {
         Ok(Self {
             socket: std::path::absolute(self.socket)?,
+            identity: std::path::absolute(self.identity)?,
             cert: std::path::absolute(self.cert)?,
             key: std::path::absolute(self.key)?,
             token: std::path::absolute(self.token)?,
@@ -351,10 +395,57 @@ pub fn quic_server(addr: SocketAddr, paths: &Paths) -> Result<quinn::Endpoint> {
     // that has it. The certificate goes first, so a key on disk always has
     // its certificate beside it.
     if fresh {
+        ensure_private_dir(&paths.identity)?;
         write_private(&paths.cert, &cert)?;
         write_private(&paths.key, &key_der)?;
     }
     Ok(endpoint)
+}
+
+/// Creates `dir` as 0700 if missing; an existing one must be ours alone.
+fn ensure_private_dir(dir: &Path) -> Result<()> {
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+        .with_context(|| format!("creating {}", dir.display()))?;
+    owned_by(dir, uid())
+}
+
+/// Trusts the certificate in `cert` for `addr`, the one `owlterm remote trust`
+/// stores. Nothing is trusted on first use: the file is one the user copied
+/// from the daemon's machine, and a handshake with it must succeed before it
+/// is kept. Another certificate already trusted for `addr` is kept too, unless
+/// `replace`. Returns the stored path and whether it was stored just now.
+pub async fn trust(
+    addr: SocketAddr,
+    cert: &Path,
+    paths: &Paths,
+    replace: bool,
+) -> Result<(PathBuf, bool)> {
+    let der = std::fs::read(cert).with_context(|| format!("reading {}", cert.display()))?;
+    let conn = connect(&Target::Quic {
+        addr,
+        cert: cert.to_path_buf(),
+        token: Some(String::new()),
+        token_file: paths.token.clone(),
+    })
+    .await
+    .with_context(|| format!("{addr} does not answer with this certificate"))?;
+    drop(conn);
+    let path = paths.trusted_path(addr);
+    if let Ok(old) = std::fs::read(&path) {
+        if old == der {
+            return Ok((path, false));
+        }
+        ensure!(
+            replace,
+            "{addr} is trusted with another certificate; pass --replace to trust this one"
+        );
+    }
+    ensure_private_dir(path.parent().unwrap_or(Path::new(".")))?;
+    write_private(&path, &der)?;
+    Ok((path, true))
 }
 
 /// Removes the file at `path` if it still holds `data`: another daemon in
@@ -502,6 +593,42 @@ mod tests {
         .await;
         assert!(refused.is_err(), "a different key must not be accepted");
         drop((server_a, server_b));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn trust_stores_a_certificate_that_answers_and_keeps_the_one_trusted() {
+        let dir = std::env::temp_dir().join(format!("owlterm-trust-{}", std::process::id()));
+        for sub in ["server", "client"] {
+            std::fs::create_dir_all(dir.join(sub)).unwrap();
+        }
+        let server_paths = Paths::new(Some(dir.join("server/s")));
+        let any: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let server = quic_server(any, &server_paths).unwrap();
+        serve(&server);
+        let addr = server.local_addr().unwrap();
+        let cert = dir.join("cert.der");
+        std::fs::copy(&server_paths.cert, &cert).unwrap();
+        let client = Paths::new(Some(dir.join("client/s")));
+
+        let (path, stored) = trust(addr, &cert, &client, false).await.unwrap();
+        assert!(stored);
+        assert_eq!(path, client.trusted_path(addr));
+        assert_eq!(client.cert_for(addr), path, "the trusted one is pinned");
+        // The same certificate again is not stored anew.
+        assert!(!trust(addr, &cert, &client, false).await.unwrap().1);
+        // Another certificate for that address is refused unless replaced.
+        std::fs::write(&path, b"another").unwrap();
+        assert!(trust(addr, &cert, &client, false).await.is_err());
+        assert!(trust(addr, &cert, &client, true).await.unwrap().1);
+        assert_eq!(std::fs::read(&path).unwrap(), std::fs::read(&cert).unwrap());
+        // Nothing is stored for an address that does not answer with it.
+        let nobody = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let silent = nobody.local_addr().unwrap();
+        drop(nobody);
+        assert!(trust(silent, &cert, &client, false).await.is_err());
+        assert!(!client.trusted_path(silent).exists());
+        drop(server);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
