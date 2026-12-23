@@ -46,6 +46,9 @@ missing things is in [docs/limits.md](docs/limits.md).
   light theme. What reading the code and the contrast of the built-in colours gave
   is in [docs/limits.md](docs/limits.md#accessibility).
 
+- [ ] `owlterm doctor --host HOST --ssh` against a server with firewalld, and with
+  other firewalls that turn a packet away instead of dropping it. Tried between
+  network namespaces on one Linux machine.
 - [ ] `ctl expect` and `ctl wait-for` over QUIC, and `wait-for` against a daemon
   older than protocol 16. The tests run them on the local socket of a current
   daemon.
@@ -127,6 +130,5 @@ missing things is in [docs/limits.md](docs/limits.md).
 - [ ] Permanent host keys (Ed25519 with ML-DSA-44) instead of a certificate per
   start, with `owlterm remote trust`
 - [ ] A QR code of `owlterm pair`, for a client with a camera
-- [ ] `owlterm doctor --host HOST`: the same checks against a daemon over QUIC
 - [ ] Sending only what changed on a screen, a QUIC stream per pane
 - [ ] `owlterm-client` as a library crate, for a mobile client

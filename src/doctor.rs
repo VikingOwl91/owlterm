@@ -1,7 +1,10 @@
 //! `owlterm doctor`: checks on this machine that a window and its daemon
 //! need before they can reach each other: the socket, the certificate, the
-//! token and the protocol range. All checks are local. `--host` would ask the
-//! same questions of a daemon elsewhere, and is not built yet.
+//! token and the protocol range. `remote` has the checks of `--host`, for a
+//! daemon on another machine.
+
+mod login;
+pub mod remote;
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;

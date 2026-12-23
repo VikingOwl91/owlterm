@@ -200,17 +200,14 @@ fn no_way_in(installed: &Installed, listens: SocketAddr, reach: SocketAddr) -> S
     let from = installed
         .ends
         .map_or_else(|| "YOUR-IP".to_owned(), |ends| ends.client.to_string());
-    let family = if reach.is_ipv4() { "ipv4" } else { "ipv6" };
     let port = reach.port();
     let mut text = format!(
         "the daemon runs on {host}, but {reach} does not answer. Most likely a firewall \
-         there\nkeeps UDP port {port} closed. With ufw, this lets this computer in:\n\n  \
-         sudo ufw allow from {from} to any port {port} proto udp\n\n\
-         With firewalld:\n\n  \
-         sudo firewall-cmd --permanent --add-rich-rule='rule family={family} source \
-         address={from} port port={port} protocol=udp accept'\n  \
-         sudo firewall-cmd --reload\n\n\
+         there\nkeeps UDP port {port} closed. With ufw, this lets this computer in:\n\n{}\n\n\
+         With firewalld:\n\n{}\n\n\
          Then run `owlterm setup {}` again.",
+        Firewall::Ufw.rule(&from, reach),
+        Firewall::Firewalld.rule(&from, reach),
         shell_word(host)
     );
     if listens.ip() != reach.ip() {
@@ -222,6 +219,33 @@ fn no_way_in(installed: &Installed, listens: SocketAddr, reach: SocketAddr) -> S
         ));
     }
     text
+}
+
+/// The firewalls we can name a rule for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Firewall {
+    Ufw,
+    Firewalld,
+}
+
+impl Firewall {
+    /// The commands that let `from` reach the daemon at `to`.
+    pub fn rule(self, from: &str, to: SocketAddr) -> String {
+        let port = to.port();
+        match self {
+            Firewall::Ufw => {
+                format!("  sudo ufw allow from {from} to any port {port} proto udp")
+            }
+            Firewall::Firewalld => {
+                let family = if to.is_ipv4() { "ipv4" } else { "ipv6" };
+                format!(
+                    "  sudo firewall-cmd --permanent --add-rich-rule='rule family={family} \
+                     source address={from} port port={port} protocol=udp accept'\n  \
+                     sudo firewall-cmd --reload"
+                )
+            }
+        }
+    }
 }
 
 /// The hosts that were set up, so that `--quic` takes their names. A line
@@ -259,6 +283,12 @@ pub mod hosts {
         transport::write_private(&new, text.as_bytes())?;
         std::fs::rename(&new, file(paths))?;
         Ok(())
+    }
+
+    /// The name `addr` was set up by, the latest if there are several.
+    pub fn name_of(paths: &Paths, addr: SocketAddr) -> Result<Option<String>> {
+        let known = read(paths)?.into_iter().rev().find(|(a, _)| *a == addr);
+        Ok(known.map(|(_, name)| name))
     }
 
     pub fn find(paths: &Paths, name: &str) -> Result<SocketAddr> {
@@ -316,6 +346,9 @@ mod tests {
         hosts::remember(&paths, "server", addr(3)).unwrap();
         assert_eq!(hosts::find(&paths, "server").unwrap(), addr(3));
         assert_eq!(hosts::find(&paths, "a@other").unwrap(), addr(2));
+        let name = |n| hosts::name_of(&paths, addr(n)).unwrap();
+        assert_eq!(name(3).as_deref(), Some("server"));
+        assert_eq!(name(1), None);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

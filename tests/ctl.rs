@@ -333,6 +333,36 @@ fn a_code_is_not_told_to_another_daemon() {
 }
 
 #[test]
+fn doctor_says_why_a_daemon_elsewhere_does_not_let_us_in() {
+    let (server, laptop) = (Scratch::new(), Scratch::new());
+    let addr = free_addr();
+    let daemon = server.daemon(&["--listen-quic", &addr]);
+    let finds = |ok: bool, what: &[&str]| {
+        let done = laptop.run(&["doctor", "--host", &addr]);
+        assert_eq!(done.ok, ok, "{}{}", done.stdout, done.stderr);
+        for what in what {
+            assert!(done.stdout.contains(what), "no {what:?}: {}", done.stdout);
+        }
+    };
+    finds(false, &["not paired with it", "a daemon answers at"]);
+    laptop.ok(&["pair", &pairing_code(&server, &addr)]);
+    finds(true, &["lets this computer in"]);
+
+    let listed = server.ok(&["pair", "--list"]);
+    server.ok(&["pair", "--remove", listed.split('\t').next().unwrap()]);
+    finds(false, &["bad token", "no longer knows this computer"]);
+
+    daemon.stop();
+    finds(false, &["nothing listens on UDP port"]);
+
+    for file in ["quic-key.der", "quic-cert.der"] {
+        std::fs::remove_file(server.socket().with_file_name(file)).unwrap();
+    }
+    let _daemon = server.daemon(&["--listen-quic", &addr]);
+    finds(false, &["another key", "owlterm pair --replace CODE"]);
+}
+
+#[test]
 fn there_is_no_code_for_a_daemon_out_of_reach() {
     let scratch = Scratch::new();
     let refused = scratch.run(&["pair"]).stderr;

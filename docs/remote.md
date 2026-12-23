@@ -101,7 +101,9 @@ The address is an IP address, with a port if it isn't 7271. Of host names, only 
 given to `owlterm setup` work.
 
 **No answer?** QUIC is UDP, so SSH getting through says nothing about it. The
-server's firewall has to let the port in. With ufw, for one network only:
+server's firewall has to let the port in. [`owlterm doctor --host
+ADDR`](#a-server-that-doesnt-answer) helps to find out if that is it. With ufw, for one
+network only:
 
 ```sh
 sudo ufw allow from 192.0.2.0/24 to any port 7271 proto udp
@@ -258,8 +260,36 @@ It only installs. [`owlterm setup`](#setting-up-a-server) does the rest too.
 
 `owlterm doctor` checks this machine: the daemon's socket answers, the certificate
 and the token are there and private, and the protocol ranges of this owlterm and the
-daemon overlap. It prints one line per check and exits with 1 when one fails. It
-does not connect over QUIC yet.
+daemon overlap. It prints one line per check and exits with 1 when one fails.
+
+### A server that doesn't answer
+
+```sh
+owlterm doctor --host homeserver          # or an address, as for --quic
+owlterm doctor --host homeserver --ssh    # also logs in there and looks
+```
+
+This finds out why a connection fails and prints the commands that mend it. It only
+looks and changes nothing, here or there.
+
+Without `--ssh` it connects as a window would. It tells apart
+
+- a computer that isn't paired, or whose access was taken away
+- a server with another key than the one this computer trusts
+- an owlterm there that is too old or too new for this one, or lacks features
+- a server that says nothing listens on the port, one that is silent there but
+  answers on the SSH port (22), and one that doesn't answer at all.
+
+From outside, a port that a firewall keeps closed looks the same whether or not a
+daemon runs behind it. `--ssh` settles that. It logs in with `ssh`, which may ask for
+your password, and looks at
+
+- whether your daemon runs there, and on which addresses it listens
+- whether it still runs an older owlterm than the one installed there
+- whether ufw or firewalld is on. It can't see their rules, as that takes root.
+
+A server that was set up is logged in to by the name you gave to `owlterm setup`,
+another one by its IP address. `--ssh` can look around on Linux servers only.
 
 ## How it is secured
 

@@ -146,3 +146,66 @@ fn a_service_starts_the_daemon_and_leaves_one_that_runs() {
     let (ok, said) = there("stop");
     assert!(ok, "{said}");
 }
+
+/// `owlterm doctor --host ADDR --ssh` against a daemon that only its own
+/// computer reaches, and one that an update left behind.
+#[cfg(target_os = "linux")]
+#[test]
+fn doctor_looks_at_the_daemon_over_ssh() {
+    let scratch = Scratch::new();
+    let ssh = fake_ssh(&scratch, "192.0.2.10");
+    let owlterm = scratch.path("server-home/installed-owlterm");
+    std::fs::copy(env!("CARGO_BIN_EXE_owlterm"), &owlterm).unwrap();
+    let free = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let addr = free.local_addr().unwrap().to_string();
+    drop(free);
+    let there = |args: &str| {
+        let done = std::process::Command::new(&ssh)
+            .args(["--", "server", &format!("'{}' {args}", owlterm.display())])
+            .output()
+            .unwrap();
+        let errors = String::from_utf8_lossy(&done.stderr).into_owned();
+        assert!(done.status.success(), "{args}: {errors}");
+        String::from_utf8_lossy(&done.stdout).into_owned()
+    };
+    let doctor = || {
+        let mut doctor = scratch.owlterm();
+        doctor
+            .env("OWLTERM_SSH", &ssh)
+            .args(["doctor", "--host", &addr, "--ssh"]);
+        let done = doctor.output().unwrap();
+        let printed = String::from_utf8_lossy(&done.stdout).into_owned();
+        (done.status.success(), printed)
+    };
+    there(&format!(
+        "daemon start --shell /bin/sh --listen-quic {addr}"
+    ));
+
+    // It looks without a trace: the code from before still works.
+    let offer = there(&format!("pair --address {addr}"));
+    let (ok, said) = doctor();
+    assert!(!ok && said.contains("not paired"), "{said}");
+    assert!(said.contains(&format!("on {addr}\n")), "{said}");
+    let code = offer
+        .lines()
+        .find_map(|line| line.strip_prefix("  owlterm pair "))
+        .unwrap();
+    scratch.ok(&["pair", code]);
+    let (ok, said) = doctor();
+    assert!(ok && said.contains("it runs the owlterm that is"), "{said}");
+
+    // As an update leaves it: another file by the same name.
+    let new = owlterm.with_extension("new");
+    let mut bytes = std::fs::read(&owlterm).unwrap();
+    bytes.push(0);
+    std::fs::write(&new, bytes).unwrap();
+    std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::rename(&new, &owlterm).unwrap();
+    let (ok, said) = doctor();
+    assert!(ok && said.contains("still runs another owlterm"), "{said}");
+    assert!(
+        said.ends_with(&format!("{} daemon reload\n", owlterm.display())),
+        "{said}"
+    );
+    there("daemon stop");
+}
