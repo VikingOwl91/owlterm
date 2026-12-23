@@ -738,6 +738,12 @@ impl Display<'_> {
     /// this types a comment, which a shell does nothing with, until the
     /// pane shows one.
     pub fn reaches(&self, pane: u32) {
+        self.reaches_in(self.scratch, pane);
+    }
+
+    /// The same for a pane of the daemon of `scratch`, which the window
+    /// shows from elsewhere.
+    pub fn reaches_in(&self, scratch: &Scratch, pane: u32) {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let mark = format!("#key{}", NEXT.fetch_add(1, Ordering::Relaxed));
         let deadline = Instant::now() + PATIENCE;
@@ -745,13 +751,13 @@ impl Display<'_> {
             self.types(&mark);
             let tried = Instant::now();
             while tried.elapsed() < Duration::from_millis(500) {
-                if self.scratch.dump(pane).contains(&mark) {
+                if scratch.dump(pane).contains(&mark) {
                     // Until the shell has a new line: a key is on its way
                     // through the window when wtype is done, and what
                     // `ctl send` types next could overtake it.
                     self.presses(&[], "Return");
                     return eventually("the prompt after the comment", || {
-                        let shown = self.scratch.dump(pane);
+                        let shown = scratch.dump(pane);
                         let last = shown.lines().rfind(|line| !line.is_empty());
                         last.is_some_and(|line| !line.contains(&mark)).then_some(())
                     });

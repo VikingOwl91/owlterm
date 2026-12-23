@@ -12,6 +12,8 @@ pub enum Shortcut {
     Focus(Direction),
     Copy,
     Paste,
+    /// Back from a daemon elsewhere to the session shown before.
+    Leave,
     #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
     Search,
 }
@@ -22,7 +24,7 @@ impl Shortcut {
     pub fn repeats(self) -> bool {
         !matches!(
             self,
-            Shortcut::Split(_) | Shortcut::Close | Shortcut::Search
+            Shortcut::Split(_) | Shortcut::Close | Shortcut::Leave | Shortcut::Search
         )
     }
 }
@@ -49,6 +51,7 @@ pub fn match_shortcut(key: Key, mods: Mods) -> Option<Shortcut> {
             'e' => Shortcut::Split(SplitDir::Horizontal),
             'o' => Shortcut::Split(SplitDir::Vertical),
             'w' => Shortcut::Close,
+            'd' => Shortcut::Leave,
             'c' => Shortcut::Copy,
             'v' => Shortcut::Paste,
             'h' => Shortcut::Focus(Direction::Left),

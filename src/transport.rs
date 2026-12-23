@@ -12,6 +12,8 @@ use anyhow::{Context, Result, anyhow, ensure};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{UnixListener, UnixSocket, UnixStream};
 
+use crate::proto::{Place, SessionId};
+
 pub type BoxRead = Box<dyn AsyncRead + Send + Unpin>;
 pub type BoxWrite = Box<dyn AsyncWrite + Send + Unpin>;
 
@@ -258,6 +260,54 @@ pub enum Target {
         token: Option<String>,
         token_file: PathBuf,
     },
+}
+
+#[cfg_attr(not(feature = "ui"), allow(dead_code))]
+impl Target {
+    /// The daemon's address, over QUIC.
+    pub fn addr(&self) -> Option<SocketAddr> {
+        match self {
+            Target::Quic { addr, .. } => Some(*addr),
+            Target::Unix(_) => None,
+        }
+    }
+
+    /// `session` of this daemon, for a window to show and mark as on `host`;
+    /// None for one on a local socket.
+    pub fn place(
+        &self,
+        session: Option<SessionId>,
+        host: Option<String>,
+    ) -> std::io::Result<Option<Place>> {
+        let Target::Quic {
+            addr,
+            cert,
+            token,
+            token_file,
+        } = self
+        else {
+            return Ok(None);
+        };
+        Ok(Some(Place {
+            addr: *addr,
+            cert: std::path::absolute(cert)?,
+            token: token.clone(),
+            token_file: std::path::absolute(token_file)?,
+            session,
+            host,
+        }))
+    }
+}
+
+impl From<Place> for Target {
+    fn from(place: Place) -> Target {
+        Target::Quic {
+            addr: place.addr,
+            cert: place.cert,
+            token: place.token,
+            token_file: place.token_file,
+        }
+    }
 }
 
 pub struct Conn {
