@@ -15,6 +15,8 @@ mod state;
 mod tail;
 mod xtversion;
 
+pub use guesses::WRONG as WRONG_TOKEN;
+
 use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, SocketAddr};
 use std::os::fd::AsRawFd;

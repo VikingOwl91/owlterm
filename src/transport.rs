@@ -385,7 +385,6 @@ pub fn example_listen(ip: Option<std::net::IpAddr>) -> SocketAddr {
 /// The local address this machine reaches `addr` from now; None without a
 /// network that leads there. Sends nothing: connecting a UDP socket only
 /// looks up the route.
-#[cfg_attr(not(feature = "ui"), allow(dead_code))]
 pub fn route(addr: SocketAddr) -> Option<std::net::IpAddr> {
     let socket = std::net::UdpSocket::bind(any_local(addr)).ok()?;
     socket.connect(addr).ok()?;
@@ -430,7 +429,8 @@ fn no_answer(addr: SocketAddr) -> String {
          - its daemon runs and listens on this address: `owlterm pair` there names it, \
          and\n    `owlterm daemon stop` ends it, with its shells, to start it on another one\n  \
          - its firewall lets UDP port {} in; that SSH gets through does not show it, SSH \
-         is TCP",
+         is TCP\n\
+         `owlterm doctor --host {addr}` narrows it down",
         addr.port()
     )
 }

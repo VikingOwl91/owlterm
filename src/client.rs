@@ -29,6 +29,17 @@ impl std::error::Error for Refused {}
 /// Hello go out in one write, the daemon's header and Welcome come back.
 pub async fn connect(target: &Target) -> Result<Conn> {
     let mut conn = transport::connect(target).await?;
+    let peer = hail(&mut conn).await?;
+    if Bootstrap::OURS.agree(&peer).is_none() {
+        return Err(Refused(mismatch(target, &peer)).into());
+    }
+    welcome(&mut conn, &peer).await?;
+    Ok(conn)
+}
+
+/// The first half of `connect`: says everything at once and returns the
+/// daemon's header.
+pub async fn hail(conn: &mut Conn) -> Result<Bootstrap> {
     let mut opening = Bootstrap::OURS.encode().to_vec();
     opening.push(Request::Session as u8);
     conn.wr.write_all(&opening).await?;
@@ -36,13 +47,15 @@ pub async fn connect(target: &Target) -> Result<Conn> {
         token: conn.token.clone(),
     };
     proto::write_msg(&mut conn.wr, &hello).await?;
-    let peer = Bootstrap::read(&mut conn.rd).await?;
-    let Some(agreed) = Bootstrap::OURS.agree(&peer) else {
-        return Err(Refused(mismatch(target, &peer)).into());
-    };
-    conn.agreed = Some(agreed);
+    Bootstrap::read(&mut conn.rd).await
+}
+
+/// The second half: whether the daemon, which speaks a protocol of ours,
+/// takes the token.
+pub async fn welcome(conn: &mut Conn, peer: &Bootstrap) -> Result<()> {
+    conn.agreed = Bootstrap::OURS.agree(peer);
     match proto::read_msg::<_, ServerMsg>(&mut conn.rd).await? {
-        Some(ServerMsg::Welcome) => Ok(conn),
+        Some(ServerMsg::Welcome) => Ok(()),
         Some(ServerMsg::Error(e)) => Err(Refused(format!("daemon refused: {e}")).into()),
         Some(other) => bail!("unexpected handshake reply: {other:?}"),
         None => bail!("daemon closed the connection during the handshake"),

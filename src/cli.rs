@@ -27,10 +27,10 @@ struct Headless {
 pub enum Cmd {
     /// Run or manage the daemon that owns the terminals.
     Daemon(DaemonArgs),
-    /// Check this machine for what a window needs to reach its daemon: the
-    /// socket, the certificate, the token and the protocol range. Exits 1
-    /// when a check fails.
-    Doctor,
+    /// Check what a window needs to reach its daemon, here or with --host on
+    /// another machine, and say what to do about what is wrong. Changes
+    /// nothing. Exits 1 when a check fails.
+    Doctor(DoctorArgs),
     /// Drive the daemon from the command line, without a window.
     Ctl {
         #[command(flatten)]
@@ -52,6 +52,18 @@ pub enum Cmd {
         #[command(subcommand)]
         cmd: RemoteCmd,
     },
+}
+
+#[derive(Args)]
+pub struct DoctorArgs {
+    /// Check the connection to the daemon at an IP address, or on a HOST that
+    /// `owlterm setup` set up, as given to --quic.
+    #[arg(long, value_name = "ADDR|HOST")]
+    host: Option<Place>,
+    /// Also log in to the host over SSH and look there: whether its daemon
+    /// runs, where it listens and if it is the installed owlterm.
+    #[arg(long, requires = "host")]
+    ssh: bool,
 }
 
 #[derive(Subcommand)]
@@ -272,8 +284,13 @@ pub fn run(cmd: Cmd, socket: Option<PathBuf>) -> Result<()> {
             }
             runtime()?.block_on(daemon_cmd(paths, socket, args))
         }
-        Cmd::Doctor => {
-            if !runtime()?.block_on(doctor::run(&paths)) {
+        Cmd::Doctor(args) => {
+            let runtime = runtime()?;
+            let well = match &args.host {
+                None => runtime.block_on(doctor::run(&paths)),
+                Some(place) => runtime.block_on(doctor::remote::run(&paths, place, args.ssh))?,
+            };
+            if !well {
                 std::process::exit(1);
             }
             Ok(())
