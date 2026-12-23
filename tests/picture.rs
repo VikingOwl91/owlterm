@@ -1,5 +1,6 @@
 //! What only the picture shows: colours, the cursor's shape, a window
-//! that lets through what is behind it, the line under a link. On the
+//! that lets through what is behind it, the line under a link, typed text
+//! that the daemon does not know of yet. On the
 //! compositor without a screen that `window.rs` uses, with grim to take
 //! the picture. They run when asked to, as those do:
 //!
@@ -15,6 +16,9 @@
 
 mod common;
 
+use std::time::Duration;
+
+use common::slow::Slow;
 use common::{Cell, Picture, Scratch, eventually};
 
 const BACKGROUND: u32 = 0x102030;
@@ -307,4 +311,74 @@ fn a_window_follows_the_scale_of_its_output() {
     eventually("the cells it had", || {
         (scratch.size(1) == plain).then_some(())
     });
+}
+
+/// Over a slow connection a window shows typed text before the daemon has
+/// it, but none that the program does not show, as a password.
+#[test]
+#[ignore = "starts a compositor: OWLTERM_E2E_COMPOSITOR=cage and --ignored"]
+fn typed_text_shows_before_the_daemon_has_it() {
+    let scratch = Scratch::new();
+    scratch.config(&colours(BACKGROUND, ""));
+    let free = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let addr = free.local_addr().unwrap().to_string();
+    drop(free);
+    let _daemon = scratch.daemon(&["--listen-quic", &addr]);
+    let slow = Slow::new(&addr, Duration::from_millis(30));
+    let display = scratch.display();
+    let _window = display.window(&["ui", "--no-spawn", "--quic", &slow.addr]);
+    scratch.has_sessions(&[(1, 1, 1)]);
+    display.reaches(1);
+    let output = display.shot().size();
+    // A block with nothing in it: the cursor, at the end of the text.
+    let cursor_at = |picture: &Picture, col| {
+        let at = |col| covered(picture, scratch.cell(output, col, 0));
+        if at(col) == (true, true, true) {
+            Ok(())
+        } else {
+            Err(format!("no cursor in column {col}"))
+        }
+    };
+    let first_line = |line: &str| {
+        eventually("the first line", || {
+            (scratch.dump(1).trim_end() == line).then_some(())
+        });
+    };
+
+    scratch.send(1, "clear\\n");
+    first_line("$");
+    // The shell shows this one, so the window goes ahead with the next.
+    display.types("e");
+    first_line("$ e");
+    display.sees(|picture| cursor_at(picture, 3));
+    slow.holds(|| {
+        display.types("cho");
+        display.sees(|picture| cursor_at(picture, 6));
+        assert_eq!(scratch.dump(1).trim_end(), "$ e");
+        display.presses(&[], "BackSpace");
+        display.sees(|picture| cursor_at(picture, 5));
+    });
+    first_line("$ ech");
+    display.sees(|picture| cursor_at(picture, 5));
+
+    let asks = "clear; stty -echo; printf Password:; read p; stty echo; clear; echo $((6*7))-$p";
+    display.types(&format!("o; {asks}"));
+    display.presses(&[], "Return");
+    first_line("Password:");
+    display.sees(|picture| cursor_at(picture, 9));
+    // With the network as it is, and with what is typed on its way.
+    display.types("hun");
+    let hidden = || {
+        for _ in 0..5 {
+            cursor_at(&display.shot(), 9).unwrap();
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    hidden();
+    slow.holds(|| {
+        display.types("ter");
+        hidden();
+    });
+    display.presses(&[], "Return");
+    scratch.shows(1, "42-hunter");
 }

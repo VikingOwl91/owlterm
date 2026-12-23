@@ -174,7 +174,7 @@ impl AppCore {
     }
 
     /// Tells the daemon where the drag's end is, before a copy.
-    pub fn sync_drag(&self) {
+    pub fn sync_drag(&mut self) {
         if let Some(drag) = self.pointer.drag {
             self.send(ClientMsg::SelectTo {
                 pane: drag.pane,

@@ -129,5 +129,4 @@ missing things is in [docs/limits.md](docs/limits.md).
 - [ ] A QR code of `owlterm pair`, for a client with a camera
 - [ ] `owlterm doctor --host HOST`: the same checks against a daemon over QUIC
 - [ ] Sending only what changed on a screen, a QUIC stream per pane
-- [ ] Showing typed text before the server answers, on slow connections
 - [ ] `owlterm-client` as a library crate, for a mobile client

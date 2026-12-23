@@ -13,12 +13,13 @@ use super::net::{Current, NetEvent, UiSender};
 use super::pointer::{self, PointerShape};
 use super::render::{self, Canvas, Glyphs};
 use super::shortcuts::{self, Shortcut};
+use super::typed::{self, Typed};
 use super::{FONT_SIZE, handover, host};
 use crate::links;
 use crate::palette::Palette;
 use crate::proto::{
-    self, Bootstrap, ClientMsg, CursorShape, KeyAction, KeyInput, Layout, Mods, PaneId, Program,
-    Screen, ServerMsg, SessionId,
+    self, Bootstrap, ClientMsg, CursorShape, KeyAction, KeyInput, Layout, Mods, MouseAction,
+    PaneId, Program, Screen, ServerMsg, SessionId,
 };
 
 /// How often to look whether the config file changed: a stat call.
@@ -43,6 +44,8 @@ pub enum TimerKind {
     Autoscroll,
     /// The compositor had time to give a window that took over the keyboard.
     TakeOver,
+    /// The screen must show by now what was typed.
+    Typed,
 }
 
 /// What a window hands on that only its platform knows.
@@ -132,6 +135,8 @@ pub struct Init {
     pub taken: Option<handover::Taken>,
     pub ui: UiSender,
     pub shown: Current,
+    /// The daemon is reached over QUIC.
+    pub remote: bool,
     pub visiting: bool,
     pub daemon_host: Option<String>,
     pub notices: Vec<String>,
@@ -215,6 +220,8 @@ pub struct AppCore {
     canvas: Canvas,
     pub layout: Option<Layout>,
     pub screens: HashMap<PaneId, Screen>,
+    /// Typed text that the daemon has not shown yet.
+    typed: Typed,
     title: String,
     /// Set by --title: the window keeps it.
     fixed_title: bool,
@@ -222,6 +229,8 @@ pub struct AppCore {
     net: mpsc::UnboundedSender<ClientMsg>,
     /// Shows a daemon elsewhere, and goes back when told so here.
     visiting: bool,
+    /// That daemon, or the window's own, is reached over QUIC.
+    remote: bool,
     leave: mpsc::UnboundedSender<()>,
     options: handover::Options,
     ui: UiSender,
@@ -301,11 +310,13 @@ impl AppCore {
             canvas: Canvas::default(),
             layout: None,
             screens: HashMap::new(),
+            typed: Typed::new(init.remote),
             title: String::new(),
             fixed_title: init.fixed_title,
             standalone: init.standalone,
             net: init.net,
             visiting: init.visiting,
+            remote: init.remote,
             leave: init.leave,
             options: init.options,
             ui: init.ui,
@@ -348,8 +359,21 @@ impl AppCore {
         (pad, top + pad, cw, ch)
     }
 
-    pub fn send(&self, msg: ClientMsg) {
+    pub fn send(&mut self, msg: ClientMsg) {
+        let now = Instant::now();
+        let ping = match &msg {
+            ClientMsg::Key(input) => self.typed.key(input, now),
+            // These can move the cursor, or the focus to another pane.
+            ClientMsg::Paste(_) | ClientMsg::Split(_) | ClientMsg::Focus(_) | ClientMsg::Close => {
+                self.typed.other(now)
+            }
+            ClientMsg::Mouse(input) if input.action == MouseAction::Press => self.typed.other(now),
+            _ => false,
+        };
         let _ = self.net.send(msg);
+        if ping {
+            let _ = self.net.send(ClientMsg::Ping);
+        }
     }
 
     pub fn on_net_event(&mut self, event: NetEvent, platform: &mut impl Platform) {
@@ -363,10 +387,14 @@ impl AppCore {
             NetEvent::Lost => {
                 // The banner says it from now on.
                 self.silent = false;
+                // What is typed from now on is dropped.
+                self.typed.reset(false);
                 self.notify(RECONNECTING.to_owned(), platform);
             }
             NetEvent::Rejoined => {
                 self.rejoining = true;
+                self.typed.reset(self.remote);
+                self.focus_typed();
                 self.found(platform);
             }
             NetEvent::Reloaded => match handover::is_outdated() {
@@ -383,6 +411,9 @@ impl AppCore {
             }
             NetEvent::Moved { visiting, host } => {
                 self.visiting = visiting;
+                // Visits go over QUIC, and start from a daemon here.
+                self.remote = visiting;
+                self.typed.reset(visiting);
                 self.daemon_host = host;
                 // The other daemon numbers its panes from 1 as well: none
                 // of what is known here is about them.
@@ -496,10 +527,12 @@ impl AppCore {
                     .retain(|id, _| layout.panes.iter().any(|r| r.id == *id));
                 self.layout = Some(layout);
                 self.rejoining = false;
+                self.focus_typed();
                 self.update_hover(platform);
             }
             ServerMsg::Screen(screen) => {
                 let pane = screen.pane;
+                self.typed.screen(&screen, Instant::now());
                 self.screens.insert(pane, screen);
                 if self.layout.as_ref().and_then(|l| l.focused) == Some(pane) {
                     self.restart_blink(platform);
@@ -543,6 +576,13 @@ impl AppCore {
                     self.notify(e, platform);
                 }
             }
+            // To the ping behind what was typed.
+            ServerMsg::Pong => {
+                if self.typed.answered(Instant::now()) {
+                    let _ = self.net.send(ClientMsg::Ping);
+                }
+                platform.schedule_timer(TimerKind::Typed, typed::SETTLE);
+            }
             ServerMsg::Rehandshake(theirs) => {
                 if let Some(ours) = theirs.reply() {
                     self.send(ClientMsg::Rehandshake(ours));
@@ -564,6 +604,13 @@ impl AppCore {
         self.request_redraw(platform);
         self.take_over(platform);
         self.hand_over(platform);
+    }
+
+    /// Typed text goes to the focused pane.
+    fn focus_typed(&mut self) {
+        let focused = self.layout.as_ref().and_then(|l| l.focused);
+        let screen = focused.and_then(|id| self.screens.get(&id));
+        self.typed.focus(focused, screen);
     }
 
     fn update_title(&mut self, platform: &mut impl Platform) {
@@ -629,6 +676,13 @@ impl AppCore {
             remote: self.remote_panes(),
             silent: self.silent,
         };
+        // Drawn in place of the screen, and taken out again: all else goes by
+        // what the daemon sent.
+        let focused = self.layout.as_ref().and_then(|l| l.focused);
+        let guess = focused
+            .and_then(|id| self.screens.get(&id))
+            .and_then(|screen| self.typed.over(screen, self.silent));
+        let sent = guess.and_then(|guess| self.screens.insert(guess.pane, guess));
         let damage = self.canvas.draw(
             &mut self.glyphs,
             &look,
@@ -637,6 +691,9 @@ impl AppCore {
             banner.as_deref(),
             &overlay,
         );
+        if let Some(sent) = sent {
+            self.screens.insert(sent.pane, sent);
+        }
 
         let complete = self
             .layout
@@ -762,7 +819,13 @@ impl AppCore {
                     self.sync_drag();
                     self.send(ClientMsg::Copy);
                 }
-                Shortcut::Paste => platform.paste(),
+                Shortcut::Paste => {
+                    // It may go out without passing here.
+                    if self.typed.other(Instant::now()) {
+                        self.send(ClientMsg::Ping);
+                    }
+                    platform.paste();
+                }
                 Shortcut::Search => self.send(ClientMsg::Key(KeyInput {
                     key: proto::Key::Char('f'),
                     shifted: Some('F'),
@@ -785,6 +848,7 @@ impl AppCore {
             Some(input) => {
                 self.may_open |= action == KeyAction::Press;
                 self.send(ClientMsg::Key(input));
+                self.request_redraw(platform);
             }
             None if action == KeyAction::Press => self.swallow(raw_code),
             None => {}
@@ -792,7 +856,7 @@ impl AppCore {
     }
 
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    pub fn on_paste(&self, text: String) {
+    pub fn on_paste(&mut self, text: String) {
         self.send(ClientMsg::Paste(text));
     }
 
@@ -852,6 +916,10 @@ impl AppCore {
                     self.check_config(false, platform);
                 }
             },
+            TimerKind::Typed => {
+                self.typed.settle(Instant::now());
+                self.request_redraw(platform);
+            }
             TimerKind::TakeOver => {
                 self.waited = Some(true);
                 self.take_over(platform);

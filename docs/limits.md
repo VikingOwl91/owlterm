@@ -20,6 +20,10 @@ owlterm is a proof of concept. This is what is missing or may surprise you.
 - If new output moves the current search match, it is no longer the current one.
   The other matches stay highlighted.
 
+- Over a slow connection, only what you type at a prompt shows before the server
+  answers, see [Remote windows](remote.md#typing-over-a-slow-connection). Characters
+  other than Latin, Greek and Cyrillic ones wait for it too.
+
 ## Scripting
 
 - `ctl expect` sees a pane's screen at the moments it looks, not its output:
