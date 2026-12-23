@@ -133,7 +133,7 @@ pub fn start(state: State, ui: UiSender) {
 
 fn succeed(state: &State) -> Result<()> {
     let binary = daemon::binary()?;
-    let (ours, theirs) = UnixStream::pair()?;
+    let (ours, theirs) = sockets()?;
     let mut command = Command::new(binary.program());
     command
         .arg0("owlterm")
@@ -150,10 +150,18 @@ fn succeed(state: &State) -> Result<()> {
     done
 }
 
+/// The socket between the two processes: the old one's end, then the new
+/// one's. The old one's patience is set while both ends are open: macOS
+/// refuses it once the other is closed, as by a process that ended at once.
+fn sockets() -> Result<(UnixStream, UnixStream)> {
+    let (ours, theirs) = UnixStream::pair()?;
+    ours.set_write_timeout(Some(PATIENCE))?;
+    ours.set_read_timeout(Some(PATIENCE))?;
+    Ok((ours, theirs))
+}
+
 /// Sends `state` and waits until the new window shows it.
 fn hand_on(mut new: UnixStream, state: &[u8]) -> Result<()> {
-    new.set_write_timeout(Some(PATIENCE))?;
-    new.set_read_timeout(Some(PATIENCE))?;
     // One that ended already has maybe said why.
     let _ = new
         .write_all(state)
@@ -267,7 +275,7 @@ mod tests {
     #[test]
     fn the_old_window_goes_only_when_told_that_the_new_one_shows() {
         let answered = |answer: &dyn Fn(Old)| {
-            let (ours, theirs) = UnixStream::pair().unwrap();
+            let (ours, theirs) = sockets().unwrap();
             answer(Old(theirs));
             hand_on(ours, b"state").map_err(|e| format!("{e:#}"))
         };
