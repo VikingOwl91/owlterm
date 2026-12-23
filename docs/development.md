@@ -141,6 +141,7 @@ When you write one:
 | `src/main.rs` | command line |
 | `src/proto.rs` | protocol: messages, frames, versions |
 | `src/transport.rs` | Unix socket, QUIC, file paths |
+| `src/pair.rs` | `owlterm pair`: the code, both sides of the exchange, the paired computers |
 | `src/client.rs` | connecting and starting a daemon, for `ctl` and the window |
 | `src/ctl.rs` | `owlterm ctl`, and its waits |
 | `src/links.rs` | links on a screen: the daemon finds them, the window opens them |
@@ -168,12 +169,14 @@ oldest and newest protocol that side speaks, and a capability bitmask. The clien
 adds a byte for what it wants: a session, or a request such as status or reload.
 Sessions then exchange length-prefixed [postcard](https://docs.rs/postcard) frames,
 the same over both transports. A QUIC connection carries one stream, and its first
-message must present the token.
+message must present the token. Only a request to pair needs none: it brings the
+secret of a pairing code.
 
 When you change the protocol in `src/proto.rs`:
 
 - **Something new that older builds can do without:** raise `PROTOCOL`, and check the
   agreed version before using it.
+- **A new request beside the session, such as pairing:** a capability bit is enough.
 - **Something older builds can't read:** raise `MIN_PROTOCOL` as well. That changes
   the socket name, so old daemons keep running beside the new ones. Any change to an
   existing message's fields counts.

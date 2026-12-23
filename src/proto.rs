@@ -38,7 +38,10 @@ pub const ACTIVITY: u16 = 16;
 /// any message's fields is such a change, as one build speaks one shape.
 pub const MIN_PROTOCOL: u16 = 9;
 /// Optional features, one bit each; a connection uses those both sides set.
-pub const CAPABILITIES: u64 = 0;
+pub const CAPABILITIES: u64 = CAP_PAIR;
+/// Knows `Request::PairCode` and `Request::Pair`. They stand beside the framed
+/// protocol, so they need no version of it.
+pub const CAP_PAIR: u64 = 1;
 const MAX_FRAME: usize = 16 << 20;
 /// The largest window, in cells. A screen of this size fits a frame even
 /// with every cell a character of four bytes in colours of its own, and
@@ -161,6 +164,13 @@ pub enum Request {
     /// do not come along. Answered with `ReloadReply`s. Local socket
     /// only (`RELOAD`).
     Reload = 4,
+    /// The daemon makes a code for `owlterm pair`; answered with a
+    /// `pair::PairCodeReply` frame. Local socket only (`CAP_PAIR`).
+    PairCode = 5,
+    /// A `pair::PairRequest` frame follows, answered with a
+    /// `pair::PairReply`: the one request that needs no token. QUIC only
+    /// (`CAP_PAIR`).
+    Pair = 6,
 }
 
 /// A daemon's answer to `Reload`. `going: false` is a refusal, with why.
@@ -205,6 +215,8 @@ impl Request {
             2 => Some(Request::Status),
             3 => Some(Request::ShutdownIfIdle),
             4 => Some(Request::Reload),
+            5 => Some(Request::PairCode),
+            6 => Some(Request::Pair),
             _ => None,
         }
     }

@@ -32,6 +32,8 @@ postcard = { version = "1", default-features = false, features = ["use-std"] }
 tokio = { version = "1", features = ["full"] }
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs", "log"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
+# For SHA-256; rustls brings it along.
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "aws_lc_rs"] }
 alacritty_terminal = "0.26"
 nix = { version = "0.30", features = ["term"] }

@@ -111,8 +111,11 @@ impl Paths {
     /// runtime directory is cleared at logout or reboot, and a client that
     /// trusts the identity would have to be told again.
     pub fn new(socket: Option<PathBuf>) -> Self {
-        let default = socket.is_none();
-        let socket = socket.unwrap_or_else(|| runtime_dir().join(socket_name()));
+        let usual = runtime_dir().join(socket_name());
+        let socket = socket.unwrap_or_else(|| usual.clone());
+        // By its path: a daemon that reloads names its socket, and must not
+        // look for its identity elsewhere than before.
+        let default = socket == usual;
         let dir = socket.parent().map(Path::to_path_buf).unwrap_or_default();
         let identity = if default { data_dir() } else { dir.clone() };
         Self {
@@ -143,6 +146,27 @@ impl Paths {
             .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
             .collect();
         self.identity.join("trusted").join(format!("{name}.der"))
+    }
+
+    /// Where the token that pairing with `addr` gave is kept.
+    pub fn paired_token(&self, addr: SocketAddr) -> PathBuf {
+        self.trusted_path(addr).with_extension("token")
+    }
+
+    /// The file with the token for `addr`: the one from `owlterm pair`, else
+    /// this daemon's own.
+    pub fn token_for(&self, addr: SocketAddr) -> PathBuf {
+        let paired = self.paired_token(addr);
+        if paired.exists() {
+            paired
+        } else {
+            self.token.clone()
+        }
+    }
+
+    /// The computers paired with this daemon.
+    pub fn paired(&self) -> PathBuf {
+        self.identity.join("paired")
     }
 
     /// The same paths from the root, good in any working directory.
@@ -268,6 +292,33 @@ impl Conn {
     }
 }
 
+/// A QUIC connection to `addr`, whose certificate `tls` has to accept.
+pub async fn dial(
+    addr: SocketAddr,
+    mut tls: rustls::ClientConfig,
+) -> Result<(quinn::Endpoint, quinn::Connection)> {
+    tls.alpn_protocols = vec![ALPN.to_vec()];
+    let quic_tls = quinn::crypto::rustls::QuicClientConfig::try_from(tls)?;
+    let bind: SocketAddr = if addr.is_ipv6() {
+        "[::]:0"
+    } else {
+        "0.0.0.0:0"
+    }
+    .parse()?;
+    let mut endpoint = quinn::Endpoint::client(bind)?;
+    let mut client_cfg = quinn::ClientConfig::new(Arc::new(quic_tls));
+    // quinn drops a connection after 30s of silence; an idle shell is silent.
+    let mut transport = quinn::TransportConfig::default();
+    transport.keep_alive_interval(Some(std::time::Duration::from_secs(10)));
+    client_cfg.transport_config(Arc::new(transport));
+    endpoint.set_default_client_config(client_cfg);
+    let conn = endpoint
+        .connect(addr, SERVER_NAME)?
+        .await
+        .with_context(|| format!("QUIC handshake with {addr}"))?;
+    Ok((endpoint, conn))
+}
+
 pub async fn connect(target: &Target) -> Result<Conn> {
     match target {
         Target::Unix(path) => {
@@ -306,28 +357,10 @@ pub async fn connect(target: &Target) -> Result<Conn> {
                 std::fs::read(cert).with_context(|| format!("reading cert {}", cert.display()))?;
             let mut roots = rustls::RootCertStore::empty();
             roots.add(rustls::pki_types::CertificateDer::from(cert_der))?;
-            let mut tls = rustls::ClientConfig::builder()
+            let tls = rustls::ClientConfig::builder()
                 .with_root_certificates(roots)
                 .with_no_client_auth();
-            tls.alpn_protocols = vec![ALPN.to_vec()];
-            let quic_tls = quinn::crypto::rustls::QuicClientConfig::try_from(tls)?;
-            let bind: SocketAddr = if addr.is_ipv6() {
-                "[::]:0"
-            } else {
-                "0.0.0.0:0"
-            }
-            .parse()?;
-            let mut endpoint = quinn::Endpoint::client(bind)?;
-            let mut client_cfg = quinn::ClientConfig::new(Arc::new(quic_tls));
-            // quinn drops a connection after 30s of silence; an idle shell is silent.
-            let mut transport = quinn::TransportConfig::default();
-            transport.keep_alive_interval(Some(std::time::Duration::from_secs(10)));
-            client_cfg.transport_config(Arc::new(transport));
-            endpoint.set_default_client_config(client_cfg);
-            let conn = endpoint
-                .connect(*addr, SERVER_NAME)?
-                .await
-                .with_context(|| format!("QUIC handshake with {addr}"))?;
+            let (endpoint, conn) = dial(*addr, tls).await?;
             // The server's accept_bi only fires once we write, and the
             // bootstrap header always goes first, so opening here is enough.
             let (send, recv) = conn.open_bi().await?;
@@ -342,7 +375,7 @@ pub async fn connect(target: &Target) -> Result<Conn> {
     }
 }
 
-fn hostname() -> Option<String> {
+pub fn hostname() -> Option<String> {
     let mut buf = [0u8; 256];
     // SAFETY: buf is writable for its length.
     if unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) } != 0 {
@@ -403,7 +436,7 @@ pub fn quic_server(addr: SocketAddr, paths: &Paths) -> Result<quinn::Endpoint> {
 }
 
 /// Creates `dir` as 0700 if missing; an existing one must be ours alone.
-fn ensure_private_dir(dir: &Path) -> Result<()> {
+pub fn ensure_private_dir(dir: &Path) -> Result<()> {
     std::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
@@ -444,8 +477,16 @@ pub async fn trust(
         );
     }
     ensure_private_dir(path.parent().unwrap_or(Path::new(".")))?;
+    // A token from pairing was for the daemon trusted before, not this one.
+    let _ = std::fs::remove_file(paths.paired_token(addr));
     write_private(&path, &der)?;
     Ok((path, true))
+}
+
+pub fn random_hex() -> String {
+    use rand::Rng;
+    let bytes: [u8; 16] = rand::rng().random();
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// Removes the file at `path` if it still holds `data`: another daemon in
@@ -483,6 +524,17 @@ mod tests {
             assert!(owned_by(&dir, uid()).is_err(), "{mode:o}");
         }
         std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn the_default_socket_by_its_path_keeps_the_identity_where_it_is() {
+        let usual = Paths::new(None);
+        // As a daemon that reloads finds its files again.
+        let named = Paths::new(Some(usual.socket.clone()));
+        assert_eq!(named.identity, usual.identity);
+        assert_eq!(named.cert, usual.cert);
+        let other = Paths::new(Some("/elsewhere/s".into()));
+        assert_eq!(other.identity, Path::new("/elsewhere"));
     }
 
     #[tokio::test]

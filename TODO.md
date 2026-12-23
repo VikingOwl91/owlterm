@@ -122,7 +122,7 @@ missing things is in [docs/limits.md](docs/limits.md).
 - [ ] `owlterm deploy [USER@]HOST`: install a headless build over SSH, without root
 - [ ] Permanent host keys (Ed25519 with ML-DSA-44) instead of a certificate per
   start, with `owlterm remote trust`
-- [ ] `owlterm pair`: connect a device with a one-time QR code
+- [ ] A QR code of `owlterm pair`, for a client with a camera
 - [ ] `owlterm doctor --host HOST`: the same checks against a daemon over QUIC
 - [ ] Sending only what changed on a screen, a QUIC stream per pane, connections that
   survive a change of network
