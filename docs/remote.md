@@ -56,6 +56,13 @@ when the window closes. It never starts the remote daemon for you. Your local
 config applies, and every pane is [marked](configuration.md#remote-panes) with the
 address, unless you turned that off.
 
+## Checking
+
+`owlterm doctor` checks this machine: the daemon's socket answers, the certificate
+and the token are there and private, and the protocol ranges of this owlterm and the
+daemon overlap. It prints one line per check and exits with 1 when one fails. It
+does not connect over QUIC yet.
+
 ## How it is secured
 
 - The daemon keeps one Ed25519 key and the self-signed certificate made for it,
