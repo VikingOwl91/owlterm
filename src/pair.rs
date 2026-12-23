@@ -430,6 +430,21 @@ async fn ask(conn: &mut Conn, request: Request, place: &str) -> Result<()> {
     Ok(())
 }
 
+async fn new_code(conn: &mut Conn) -> Result<PairCodeReply> {
+    ask(conn, Request::PairCode, "here").await?;
+    proto::read_msg(&mut conn.rd)
+        .await?
+        .context("the daemon closed the connection")
+}
+
+/// The address the daemon on `socket` listens on. It says so with a code
+/// only, so one that was made before no longer works.
+pub async fn listens(socket: &Path) -> Result<SocketAddr> {
+    let mut conn = transport::connect(&Target::Unix(socket.to_path_buf())).await?;
+    let new = new_code(&mut conn).await?.map_err(|why| anyhow!(why))?;
+    Ok(new.listen)
+}
+
 /// Has the daemon on `socket` make a code.
 async fn offer(socket: &Path, address: Option<SocketAddr>) -> Result<Code> {
     let mut conn = match transport::connect(&Target::Unix(socket.to_path_buf())).await {
@@ -441,10 +456,8 @@ async fn offer(socket: &Path, address: Option<SocketAddr>) -> Result<Code> {
         ),
         Err(e) => return Err(e.context("the daemon here does not answer")),
     };
-    ask(&mut conn, Request::PairCode, "here").await?;
-    let new = proto::read_msg::<_, PairCodeReply>(&mut conn.rd)
+    let new = new_code(&mut conn)
         .await?
-        .context("the daemon closed the connection")?
         .map_err(|why| anyhow!("{why}. {}", restart_to_listen()))?;
     Ok(Code {
         addr: reachable(new.listen, address)?,

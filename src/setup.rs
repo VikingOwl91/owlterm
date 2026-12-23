@@ -14,14 +14,16 @@ use clap::Args;
 
 use crate::deploy::{self, DeployArgs, Installed, sh_quote, shell_word};
 use crate::transport::{self, Paths, Target};
-use crate::{client, pair};
+use crate::{client, pair, service};
 
 /// How long an address gets to answer. In one that does, all of it takes a
 /// few round trips.
 const PATIENCE: Duration = Duration::from_secs(8);
-/// What the start script says of a user whose programs do not outlive the
-/// login.
-const NO_LINGER: &str = "owlterm-setup: no linger";
+/// What the start script says before the name of a user whose programs do
+/// not outlive the login.
+const NO_LINGER: &str = "owlterm-setup: no linger for ";
+/// What it says if the daemon starts again when the host does.
+const AT_BOOT: &str = "owlterm-setup: starts at boot";
 
 #[derive(Args)]
 pub struct SetupArgs {
@@ -51,13 +53,17 @@ pub async fn run(paths: &Paths, args: SetupArgs) -> Result<()> {
 
     let said = deploy::on_host(host, &start_script(&installed.path, listen))
         .with_context(|| format!("starting the daemon on {host}"))?;
-    let running = said
-        .lines()
-        .any(|l| l.starts_with("daemon already running"));
+    let running = said.lines().any(|l| l.starts_with(service::RUNNING));
     if running {
         outln!("a daemon was already running there and stays as it is");
     } else {
         outln!("started its daemon on {listen}");
+    }
+    let at_boot = said.lines().any(|l| l == AT_BOOT);
+    if at_boot && running {
+        outln!("from its next reboot on, {host} starts the daemon by itself");
+    } else if at_boot {
+        outln!("{host} starts it by itself after a reboot, and keeps it when you log out");
     }
 
     let addr = if gets_in(paths, reach).await {
@@ -91,28 +97,47 @@ pub async fn run(paths: &Paths, args: SetupArgs) -> Result<()> {
              the new one and keeps its shells:\n\n  ssh {host} {owlterm} daemon reload"
         );
     }
-    if said.lines().any(|l| l == NO_LINGER) {
+    if at_boot {
+        outln!("\nTo have it no longer start by itself:\n\n  ssh {host} {owlterm} daemon disable");
+    }
+    if let Some(user) = said.lines().find_map(|l| l.strip_prefix(NO_LINGER)) {
         outln!(
-            "\nOnce you are logged out of {host}, systemd there removes the daemon's socket, and\n\
-             on some systems ends the daemon. This keeps both:\n\n  ssh {host} loginctl enable-linger"
+            "\nThe daemon does not start again when {host} does. Once you are logged out,\n\
+             systemd there also removes its socket, and on some systems ends it. Both need\n\
+             lingering, which an administrator there has to turn on for you:\n\n  \
+             ssh -t {host} sudo loginctl enable-linger {user}\n\n\
+             Then run `owlterm setup {}` again.",
+            shell_word(host)
         );
     }
     Ok(())
 }
 
-/// Starts the daemon as from a login, for the PATH its shells inherit.
+/// Starts the daemon as from a login, for the PATH its shells inherit: as a
+/// service where systemd runs those for a user, so that it also starts at
+/// boot, else in the background. That needs lingering, which most hosts let
+/// a user turn on without root.
 fn start_script(path: &str, listen: SocketAddr) -> String {
-    let start = format!("{} daemon start --listen-quic {listen}", sh_quote(path));
-    let start = sh_quote(&start);
+    let daemon = |action: &str| {
+        let daemon = sh_quote(path);
+        sh_quote(&format!("{daemon} daemon {action} --listen-quic {listen}"))
+    };
     format!(
-        r#"case "$SHELL" in
-*/sh|*/bash|*/zsh|*/fish|*/dash|*/ksh) "$SHELL" -l -c {start} ;;
-*) sh -c {start} ;;
-esac || exit
-if [ "$(loginctl show-user "$(id -un)" -p Linger --value 2>/dev/null)" = no ]; then
-echo {}
+        r#"login() ( {login} )
+linger() {{ loginctl show-user "$(id -un)" -p Linger --value 2>/dev/null; }}
+if systemctl --user show-environment >/dev/null 2>&1; then
+loginctl --no-ask-password enable-linger >/dev/null 2>&1
+[ "$(linger)" = yes ] && login {enable} && echo {at_boot} && exit
+fi
+login {start} || exit
+if [ "$(linger)" = no ]; then
+echo {no_linger}"$(id -un)"
 fi"#,
-        sh_quote(NO_LINGER)
+        login = service::IN_LOGIN_SHELL,
+        enable = daemon("enable"),
+        start = daemon("start"),
+        at_boot = sh_quote(AT_BOOT),
+        no_linger = sh_quote(NO_LINGER),
     )
 }
 

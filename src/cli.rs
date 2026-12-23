@@ -9,7 +9,7 @@ use anyhow::Result;
 use clap::{ArgMatches, Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 
 use crate::transport::{self, Paths, Target};
-use crate::{client, ctl, daemon, deploy, doctor, pair, setup};
+use crate::{client, ctl, daemon, deploy, doctor, pair, service, setup};
 
 /// A daemon-backed tiling terminal, without its window: the daemon and the
 /// commands that drive it.
@@ -195,6 +195,13 @@ pub enum DaemonAction {
         #[arg(long)]
         force: bool,
     },
+    /// Have systemd start the daemon at every boot, and now if none runs.
+    /// With the options given, such as --listen-quic; one that runs keeps
+    /// its own address. Turns on lingering, so that the daemon stays when
+    /// you log out. Linux only.
+    Enable,
+    /// Undo `enable`. A daemon that runs goes on.
+    Disable,
     /// The forms of saved state this build reads, for a daemon about to
     /// hand itself over to it.
     #[command(hide = true)]
@@ -398,6 +405,23 @@ async fn daemon_cmd(paths: Paths, socket: Option<PathBuf>, args: DaemonArgs) -> 
             outln!("daemon stopped");
             Ok(())
         }
+        DaemonAction::Enable => {
+            if args.run.standalone {
+                anyhow::bail!("--standalone is not for a daemon that starts at boot");
+            }
+            let quic = (!args.run.no_quic).then_some(args.run.listen_quic);
+            let mut run = args.run;
+            // Good for the directory systemd starts it in.
+            run.working_directory = run.working_directory.map(std::path::absolute).transpose()?;
+            service::enable(&paths, quic, |listen_quic| {
+                daemon_run_flags(&DaemonRunArgs {
+                    listen_quic,
+                    ..run.clone()
+                })
+            })
+            .await
+        }
+        DaemonAction::Disable => service::disable(&paths),
         DaemonAction::Reload { force } => {
             let done = client::reload(&paths.socket, force).await?;
             outln!(
