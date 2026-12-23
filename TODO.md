@@ -35,6 +35,9 @@ missing things is in [docs/limits.md](docs/limits.md).
 - [ ] The steps in `docs/remote.md` between two machines. The tests follow them on
   one, from a place that only has copies of the certificate and the token; a
   network between two machines is what they leave out.
+- [ ] A window over QUIC while its computer really changes from one Wi-Fi to another
+  or sleeps, on Linux and macOS. Tried so far between network namespaces on one
+  Linux machine; `cargo test` covers it on loopback only.
 - [ ] A window over QUIC that the compositor closes after a reload of its daemon:
   the daemon should hear of it at once. The window closes the connection it has
   now, but no test shows that it matters: cage closes no window, and a window
@@ -123,7 +126,6 @@ missing things is in [docs/limits.md](docs/limits.md).
   start, with `owlterm remote trust`
 - [ ] A QR code of `owlterm pair`, for a client with a camera
 - [ ] `owlterm doctor --host HOST`: the same checks against a daemon over QUIC
-- [ ] Sending only what changed on a screen, a QUIC stream per pane, connections that
-  survive a change of network
+- [ ] Sending only what changed on a screen, a QUIC stream per pane
 - [ ] Showing typed text before the server answers, on slow connections
 - [ ] `owlterm-client` as a library crate, for a mobile client

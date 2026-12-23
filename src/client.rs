@@ -12,6 +12,19 @@ use crate::proto::{self, Bootstrap, ClientMsg, Request, ServerMsg, SessionInfo, 
 use crate::ready;
 use crate::transport::{self, Conn, Paths, Target};
 
+/// The daemon answered, and does not take this client: asking again gets
+/// the same answer.
+#[derive(Debug)]
+pub struct Refused(String);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Refused {}
+
 /// Connects and opens a session: the bootstrap header, the request and
 /// Hello go out in one write, the daemon's header and Welcome come back.
 pub async fn connect(target: &Target) -> Result<Conn> {
@@ -25,12 +38,12 @@ pub async fn connect(target: &Target) -> Result<Conn> {
     proto::write_msg(&mut conn.wr, &hello).await?;
     let peer = Bootstrap::read(&mut conn.rd).await?;
     let Some(agreed) = Bootstrap::OURS.agree(&peer) else {
-        bail!("{}", mismatch(target, &peer));
+        return Err(Refused(mismatch(target, &peer)).into());
     };
     conn.agreed = Some(agreed);
     match proto::read_msg::<_, ServerMsg>(&mut conn.rd).await? {
         Some(ServerMsg::Welcome) => Ok(conn),
-        Some(ServerMsg::Error(e)) => bail!("daemon refused: {e}"),
+        Some(ServerMsg::Error(e)) => Err(Refused(format!("daemon refused: {e}")).into()),
         Some(other) => bail!("unexpected handshake reply: {other:?}"),
         None => bail!("daemon closed the connection during the handshake"),
     }

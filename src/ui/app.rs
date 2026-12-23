@@ -97,6 +97,9 @@ fn runs_through(job: &[Program], remote: &[String], host: Option<&String>) -> Op
         .or_else(|| host.cloned())
 }
 
+/// The banner while a lost connection is replaced.
+const RECONNECTING: &str = "Connection lost, reconnecting...";
+
 /// The window background from the config.
 fn window_bg(config: &config::Config) -> u32 {
     config
@@ -173,8 +176,8 @@ pub struct AppCore {
     /// The session `owlterm attach` opens; a new one if None.
     join: Option<SessionId>,
     attached: bool,
-    /// Asked for its session again after the daemon reloaded, and not
-    /// shown it yet.
+    /// Asked for its session again after the daemon reloaded or the
+    /// connection was lost, and not shown it yet.
     rejoining: bool,
     grid: (u16, u16),
     frame_pending: bool,
@@ -283,7 +286,14 @@ impl AppCore {
         match event {
             NetEvent::Msg(msg) => self.on_server(msg, platform),
             NetEvent::Notice(message) => self.notify(message, platform),
-            NetEvent::Rejoined => self.rejoining = true,
+            NetEvent::Lost => self.notify(RECONNECTING.to_owned(), platform),
+            NetEvent::Rejoined => {
+                self.rejoining = true;
+                if let Some(i) = self.notices.iter().position(|n| n == RECONNECTING) {
+                    self.notices.remove(i);
+                    self.banner_changed(platform);
+                }
+            }
             NetEvent::Closed(reason) => {
                 // A standalone daemon ends with its command; nothing to report.
                 if !self.standalone {
@@ -699,6 +709,11 @@ impl AppCore {
         } else if !self.notices.is_empty() {
             self.notices.remove(0);
         }
+        self.banner_changed(platform);
+    }
+
+    /// Without a banner, its line goes back to the grid.
+    fn banner_changed(&mut self, platform: &mut impl Platform) {
         if self.configured {
             self.update_grid(platform);
         }
