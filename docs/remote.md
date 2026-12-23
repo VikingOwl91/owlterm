@@ -48,9 +48,12 @@ address, unless you turned that off.
 
 ## How it is secured
 
-- The daemon makes a new self-signed certificate on every start. Clients accept
-  exactly that one, and nothing skips verification. After a restart or a
-  `daemon reload` you have to copy it again.
+- The daemon keeps one Ed25519 key and the self-signed certificate made for it,
+  in `quic-key.der` and `quic-cert.der` next to the socket. They survive a restart
+  and a `daemon reload`, so a client that has the certificate keeps connecting.
+  Clients accept exactly that one, and nothing skips verification. A new key,
+  for example from a fresh runtime directory, is refused until you copy its
+  certificate again.
 - Every connection must also present the token, a random value. It survives a
   reload but not a restart. After five wrong ones, an address has to wait until a
   minute after the first, even with the right token.

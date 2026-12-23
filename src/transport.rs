@@ -84,6 +84,7 @@ fn owned_by(dir: &Path, uid: u32) -> Result<()> {
 pub struct Paths {
     pub socket: PathBuf,
     pub cert: PathBuf,
+    pub key: PathBuf,
     pub token: PathBuf,
 }
 
@@ -95,6 +96,7 @@ impl Paths {
         let dir = socket.parent().map(Path::to_path_buf).unwrap_or_default();
         Self {
             cert: dir.join("quic-cert.der"),
+            key: dir.join("quic-key.der"),
             token: dir.join("quic-token"),
             socket,
         }
@@ -105,6 +107,7 @@ impl Paths {
         Ok(Self {
             socket: std::path::absolute(self.socket)?,
             cert: std::path::absolute(self.cert)?,
+            key: std::path::absolute(self.key)?,
             token: std::path::absolute(self.token)?,
         })
     }
@@ -306,18 +309,34 @@ fn hostname() -> Option<String> {
     (!host.is_empty()).then(|| host.to_owned())
 }
 
-/// A fresh self-signed cert per daemon start. Clients pin it by reading the
-/// DER file, so no verification is ever skipped. Returns what is in that
-/// file as well.
-pub fn quic_server(addr: SocketAddr, paths: &Paths) -> Result<(quinn::Endpoint, Vec<u8>)> {
-    install_crypto_provider();
+/// The daemon's identity: an Ed25519 key and the self-signed certificate
+/// made for it. Both stay next to the socket, so a restart presents the same
+/// certificate and a client that pinned it keeps connecting. Returns the key,
+/// the certificate's DER, and whether they were made just now.
+fn identity(paths: &Paths) -> Result<(rcgen::KeyPair, Vec<u8>, bool)> {
+    if let (Ok(key), Ok(cert)) = (std::fs::read(&paths.key), std::fs::read(&paths.cert))
+        && let Ok(pair) = rcgen::KeyPair::try_from(key.as_slice())
+    {
+        return Ok((pair, cert, false));
+    }
     let mut names = vec![SERVER_NAME.to_owned()];
     if let Some(host) = hostname() {
         names.push(host);
     }
-    let ck = rcgen::generate_simple_self_signed(names)?;
-    let cert = ck.cert.der().clone();
-    let key = rustls::pki_types::PrivateKeyDer::Pkcs8(ck.signing_key.serialize_der().into());
+    let pair = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519)?;
+    let cert = rcgen::CertificateParams::new(names)?.self_signed(&pair)?;
+    Ok((pair, cert.der().to_vec(), true))
+}
+
+/// A QUIC endpoint with the identity of `paths`, made on the first start and
+/// kept after. Clients pin the certificate by reading the DER file, so no
+/// verification is ever skipped; a changed key is refused by them.
+pub fn quic_server(addr: SocketAddr, paths: &Paths) -> Result<quinn::Endpoint> {
+    install_crypto_provider();
+    let (pair, cert, fresh) = identity(paths)?;
+    let cert = rustls::pki_types::CertificateDer::from(cert);
+    let key_der = pair.serialize_der();
+    let key = rustls::pki_types::PrivateKeyDer::Pkcs8(key_der.clone().into());
 
     let mut tls = rustls::ServerConfig::builder()
         .with_no_client_auth()
@@ -328,10 +347,14 @@ pub fn quic_server(addr: SocketAddr, paths: &Paths) -> Result<(quinn::Endpoint, 
     let cfg = quinn::ServerConfig::with_crypto(Arc::new(quic_tls));
     let endpoint =
         quinn::Endpoint::server(cfg, addr).with_context(|| format!("binding QUIC on {addr}"))?;
-    // Not before the address is ours: the file may belong to the daemon
-    // that has it.
-    write_private(&paths.cert, &cert)?;
-    Ok((endpoint, cert.to_vec()))
+    // Not before the address is ours: the files may belong to the daemon
+    // that has it. The certificate goes first, so a key on disk always has
+    // its certificate beside it.
+    if fresh {
+        write_private(&paths.cert, &cert)?;
+        write_private(&paths.key, &key_der)?;
+    }
+    Ok(endpoint)
 }
 
 /// Removes the file at `path` if it still holds `data`: another daemon in
@@ -383,21 +406,102 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// Completes the handshakes of `ep`, as the daemon's accept loop does.
+    fn serve(ep: &quinn::Endpoint) {
+        let ep = ep.clone();
+        tokio::spawn(async move {
+            while let Some(incoming) = ep.accept().await {
+                tokio::spawn(async move {
+                    let _ = incoming.await;
+                });
+            }
+        });
+    }
+
+    fn pinned_client(addr: SocketAddr, cert: &Path, token: &Path) -> Target {
+        Target::Quic {
+            addr,
+            cert: cert.to_path_buf(),
+            token: Some("test".into()),
+            token_file: token.to_path_buf(),
+        }
+    }
+
     #[tokio::test]
-    async fn a_daemon_without_an_address_leaves_the_certificate_of_the_other() {
+    async fn a_daemon_without_an_address_leaves_the_identity_of_the_other() {
         let dir = std::env::temp_dir().join(format!("owlterm-cert-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let paths = Paths::new(Some(dir.join("s")));
         let any = "127.0.0.1:0".parse().unwrap();
-        let (first, ours) = quic_server(any, &paths).unwrap();
+        let first = quic_server(any, &paths).unwrap();
+        let (ours, our_key) = (
+            std::fs::read(&paths.cert).unwrap(),
+            std::fs::read(&paths.key).unwrap(),
+        );
         assert!(quic_server(first.local_addr().unwrap(), &paths).is_err());
         assert_eq!(std::fs::read(&paths.cert).unwrap(), ours);
-        // Nor does one remove what another wrote.
-        let (_second, theirs) = quic_server(any, &paths).unwrap();
-        remove_own(&paths.cert, &ours);
-        assert!(paths.cert.exists());
-        remove_own(&paths.cert, &theirs);
-        assert!(!paths.cert.exists());
+        assert_eq!(std::fs::read(&paths.key).unwrap(), our_key);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_restart_keeps_the_identity_and_a_pinned_client_reconnects() {
+        let dir = std::env::temp_dir().join(format!("owlterm-restart-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths = Paths::new(Some(dir.join("s")));
+        let any: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let first = quic_server(any, &paths).unwrap();
+        serve(&first);
+        let pin = dir.join("pinned.der");
+        std::fs::copy(&paths.cert, &pin).unwrap();
+        let target = pinned_client(first.local_addr().unwrap(), &pin, &paths.token);
+        connect(&target).await.expect("before the restart");
+        // The daemon goes; the next one starts from the same files.
+        drop(first);
+        let second = quic_server(any, &paths).unwrap();
+        serve(&second);
+        assert_eq!(
+            std::fs::read(&pin).unwrap(),
+            std::fs::read(&paths.cert).unwrap()
+        );
+        let target = pinned_client(second.local_addr().unwrap(), &pin, &paths.token);
+        connect(&target).await.expect("after the restart");
+        drop(second);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_changed_key_is_refused_by_a_client_that_trusts_the_old_one() {
+        let dir = std::env::temp_dir().join(format!("owlterm-changed-{}", std::process::id()));
+        for sub in ["a", "b"] {
+            std::fs::create_dir_all(dir.join(sub)).unwrap();
+        }
+        let (a, b) = (
+            Paths::new(Some(dir.join("a/s"))),
+            Paths::new(Some(dir.join("b/s"))),
+        );
+        let any: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let server_a = quic_server(any, &a).unwrap();
+        let server_b = quic_server(any, &b).unwrap();
+        serve(&server_a);
+        serve(&server_b);
+        let pin = dir.join("pinned.der");
+        std::fs::copy(&a.cert, &pin).unwrap();
+        connect(&pinned_client(
+            server_a.local_addr().unwrap(),
+            &pin,
+            &a.token,
+        ))
+        .await
+        .expect("the trusted identity");
+        let refused = connect(&pinned_client(
+            server_b.local_addr().unwrap(),
+            &pin,
+            &a.token,
+        ))
+        .await;
+        assert!(refused.is_err(), "a different key must not be accepted");
+        drop((server_a, server_b));
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
